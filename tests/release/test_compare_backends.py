@@ -14,10 +14,15 @@ Nullifications this file catches:
   -> test_two_wheels_without_the_same_c_extension_refuse_by_name
 * file contents being compared instead of names (RECORD hashes and the WHEEL generator
   line differ by design) -> test_identical_wheels_match_even_when_record_and_generator_differ
+* the real reader returning nothing for a real `_C`
+  -> test_the_real_reader_finds_pyinit_in_the_built_c
+* a missing LLVM tool read as "no symbols" -> test_a_missing_llvm_tool_refuses_by_name
 """
 
 import importlib.util
+import os
 import pathlib
+import shutil
 import sys
 import tempfile
 import zipfile
@@ -91,6 +96,54 @@ def test_two_wheels_without_the_same_c_extension_refuse_by_name():
     problems = _compare(dict(BASE), other)
     # One line names both: the file-list lines name each alone, so they cannot pass it.
     assert any("_C.abi3.so" in p and "_C.pyd" in p for p in problems), problems
+
+
+def _llvm_bin():
+    """`$LLVM_BIN`, PATH, or Xcode's toolchain; None when no llvm-nm is found."""
+    for base in (os.environ.get("LLVM_BIN"), None,
+                 "/Applications/Xcode.app/Contents/Developer/Toolchains/"
+                 "XcodeDefault.xctoolchain/usr/bin"):
+        found = shutil.which("llvm-nm", path=base) if base else shutil.which("llvm-nm")
+        if found:
+            return str(pathlib.Path(found).parent)
+    return None
+
+
+def test_the_real_reader_finds_pyinit_in_the_built_c():
+    built = sorted((REPO / "torchnative" / "python" / "torch").glob("_C*.so"))
+    if not built:
+        raise _skip.Skip("no built torch/_C in torchnative/python/torch (install_shim.sh not run)")
+    tools = _llvm_bin()
+    if tools is None:
+        raise _skip.Skip("llvm-nm not found (PATH, $LLVM_BIN or Xcode)")
+    saved = os.environ.get("LLVM_BIN")
+    os.environ["LLVM_BIN"] = tools
+    try:
+        syms = compare_backends.real_symbols(built[0].read_bytes())
+    finally:
+        if saved is None:
+            os.environ.pop("LLVM_BIN")
+        else:
+            os.environ["LLVM_BIN"] = saved
+    # Mach-O prefixes an underscore, ELF does not.
+    assert any(s.lstrip("_") == "PyInit__C" for s in syms), sorted(syms)[:20]
+
+
+def test_a_missing_llvm_tool_refuses_by_name():
+    saved = os.environ.get("LLVM_BIN")
+    with tempfile.TemporaryDirectory() as empty:
+        os.environ["LLVM_BIN"] = empty
+        try:
+            compare_backends.real_symbols(b"\x7fELF" + b"\0" * 60)
+        except SystemExit as e:
+            assert "llvm-nm not found" in str(e), e
+        else:
+            raise AssertionError("a missing llvm-nm did not refuse")
+        finally:
+            if saved is None:
+                os.environ.pop("LLVM_BIN")
+            else:
+                os.environ["LLVM_BIN"] = saved
 
 
 def _main():
