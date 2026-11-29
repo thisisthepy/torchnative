@@ -434,6 +434,22 @@ def test_the_ios_example_stubs_the_missing_multiprocessing_modules_before_import
                 raise AssertionError(f"{fn} did not refuse")
 
 
+def test_the_ios_common_task_failure_carries_the_python_traceback():
+    """Run 46262192482 reported only `PyImportError: This platform lacks a functioning
+    sem_open implementation`: the Kotlin side prints the exception's message, so the
+    caller that reached multiprocessing.synchronize was invisible (#437). The app's
+    Python snippet re-raises with the formatted traceback on one line, so the
+    COMMON_TASK_FAILED line names where it came from."""
+    kt = (pathlib.Path(__file__).resolve().parents[2] / "examples/ios/src/iosMain/kotlin"
+          "/org/thisisthepy/torchnative/example/CommonTask.ios.kt").read_text()
+    snippet = kt.split('"""', 2)[1]
+    lines = [line.split("|", 1)[1] for line in snippet.splitlines() if "|" in line]
+    code = "\n".join(lines)
+    assert "traceback.format_exc()" in code, code
+    assert "common_task.run_json(" in code.split("try:", 1)[-1], code
+    assert 'replace("\\n", " | ")' in code, code
+
+
 def test_the_windows_job_runs_the_windows_example_on_the_shim_after_the_gate():
     """Issue #437: `examples/windows/run.py` runs on the windows runner (leader,
     2026-11-27: "examples/windows (CI's windows runner; same shape as linux)").

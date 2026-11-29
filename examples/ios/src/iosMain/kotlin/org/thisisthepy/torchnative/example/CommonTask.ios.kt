@@ -39,14 +39,19 @@ fun runCommonTaskIfRequested() {
         try {
             Python3.initialize()
             // The model goes to the app's own Caches directory: HF's default under HOME is not
-            // writable in an iOS app.
+            // writable in an iOS app. A failure is re-raised with its traceback on one line:
+            // the catch below prints only the message (run 46262192482, #437).
             val hfHome = "${directory(NSCachesDirectory)}/hf-home"
             Python3.exec(
                 """
                 |import os
+                |import traceback
                 |os.environ["HF_HOME"] = ${pyString(hfHome)}
-                |from tn_example import common_task
-                |_tn_result = common_task.run_json(${pyString(device)}, emit=lambda text: None)
+                |try:
+                |    from tn_example import common_task
+                |    _tn_result = common_task.run_json(${pyString(device)}, emit=lambda text: None)
+                |except BaseException:
+                |    raise RuntimeError(traceback.format_exc().replace("\n", " | ")) from None
                 """.trimMargin(),
             )
             val globals = Python3.import("__main__").dict
