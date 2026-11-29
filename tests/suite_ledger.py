@@ -336,7 +336,25 @@ def run_suite(python, suite, log_path, env, timeout, own_session=False):
     return rc, seconds, timed_out
 
 
+def _progress_fd():
+    """`TORCHNATIVE_GATE_PROGRESS_FD`, or 0 when that descriptor is not open now.
+
+    Read before anything is opened. A child started with the variable but not the
+    descriptor (subprocess closes it) would otherwise write progress into whatever
+    file next takes that number: run 46295185611 put a GATE PROGRESS line into a
+    suite's log (tests/gate/test_ledger_parallel.py)."""
+    fd = _env_int("TORCHNATIVE_GATE_PROGRESS_FD", 0)
+    if fd <= 0:
+        return 0
+    try:
+        os.fstat(fd)
+    except OSError:
+        return 0
+    return fd
+
+
 def main(argv=None):
+    progress_fd = _progress_fd()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--logs", required=True,
                     help="directory to write one <suite>.log per suite into")
@@ -544,8 +562,6 @@ def main(argv=None):
             sys.stdout.flush()
             printed[name] = tally(text)
             position[0] += 1
-
-    progress_fd = _env_int("TORCHNATIVE_GATE_PROGRESS_FD", 0)
 
     def progress(text):
         if progress_fd > 0:
