@@ -54,6 +54,12 @@ BF16_W = 1 + 3 * 2**-8 - 2**-30   # bf16(f32(x)) = 1.015625, bf16(x) = 1.0078125
 # Upstream rounds a scalar f64 -> f16 once on aarch64, Linux included (run
 # 45973604649, #447); these witnesses are scalars (add.Scalar and the like).
 _F16_ONCE = platform.machine().lower() in ("arm64", "aarch64")
+# But add/sub/rsub.Scalar's operand is a wrapped number, a 0-d float64 tensor
+# that the copy kernel narrows, and upstream's Linux aarch64 copy kernel goes
+# through float: upstream cpu add.Scalar(zeros(f16), w) = 0.03125 there (run
+# 46211249757, #447). On macOS arm64 the copy kernel rounds once.
+_CPU_WRAPPED = (sys.platform.startswith("linux")
+                           and platform.machine().lower() == "aarch64")
 
 
 def _mps_or_skip(what):
@@ -204,7 +210,8 @@ def test_the_cpu_answers_are_unchanged():
     keys = ("add.Scalar", "sub.Scalar", "rsub.Scalar", "add.Scalar/alpha",
             "rsub.Scalar/alpha", "bf16/add.Scalar")
     for k in ("add.Scalar", "sub.Scalar", "rsub.Scalar"):
-        assert ref[k] == ONCE, "upstream cpu %s moved: %r (was %r)" % (k, ref[k], ONCE)
+        want = TWICE if _CPU_WRAPPED else ONCE
+        assert ref[k] == want, "upstream cpu %s moved: %r (was %r)" % (k, ref[k], want)
     _compare(keys, _shim(None), ref, "cpu")
 
 

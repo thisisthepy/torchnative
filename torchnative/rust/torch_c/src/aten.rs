@@ -18420,6 +18420,14 @@ fn scalar_operand_narrower(tag: TorchDType, device: &Device) -> fn(f64) -> f64 {
     if tag == TorchDType::Float16 && crate::device::is_metal(device) {
         return |x| half::f16::from_f32(x as f32).to_f64();
     }
+    // Off Metal the operand is a wrapped number: upstream makes it a 0-d
+    // float64 tensor and the copy kernel narrows it, so it takes the *tensor*
+    // cast rule. That differs from c10's scalar rule on Linux aarch64 only,
+    // where upstream cpu gave add.Scalar(zeros(f16), w) = 0.03125 (run
+    // 46211249757, #447); elsewhere the two rules are the same function.
+    if tag == TorchDType::Float16 {
+        return |x| candle_core::c10_f16_from_f64_cast(x).to_f64();
+    }
     float_narrower(tag)
 }
 
@@ -39306,6 +39314,24 @@ mod host_const_tests {
     /// from the scalar path on Linux aarch64 only: upstream's wheel there narrows the
     /// tensor through `float` (`_to_copy` gave 0.03125, run 45934950589) while its
     /// scalar rounds once (`full` gave 0.031280517578125, run 45973604649), #447.
+    /// The python-float operand of `add.Scalar` on the CPU is a wrapped number and takes
+    /// the tensor cast rule: through `float` on Linux aarch64 (upstream cpu gave 0.03125,
+    /// run 46211249757, #447), once on every other aarch64, and through `float` off aarch64,
+    /// where c10's two rules coincide.
+    #[test]
+    fn the_cpu_scalar_operand_takes_the_wrapped_number_cast() {
+        const X: f64 = 0.031265258789971995;
+        let got = crate::aten::scalar_operand_narrower(TorchDType::Float16, &Device::Cpu)(X);
+        let want = if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            0.03125
+        } else if cfg!(target_arch = "aarch64") {
+            0.031280517578125
+        } else {
+            0.03125
+        };
+        assert_eq!(got, want, "add.Scalar operand on cpu");
+    }
+
     #[test]
     fn a_float64_tensor_cast_to_float16_follows_upstreams_copy_kernel() {
         const X: f64 = 0.031265258789971995;
