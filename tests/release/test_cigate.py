@@ -450,6 +450,68 @@ def test_the_ios_common_task_failure_carries_the_python_traceback():
     assert 'replace("\\n", " | ")' in code, code
 
 
+def test_the_ios_example_reports_torch_distributed_unavailable_before_transformers():
+    """Run 46278374671: transformers 5.24.1's modeling_utils imports
+    torch.distributed.checkpoint when `torch.distributed.is_available()`, and that chain
+    reaches torch.distributed.elastic.multiprocessing's `from multiprocessing import
+    synchronize`, an ImportError on iOS (no sem_open) (#437). On iOS, before transformers
+    is imported, the common task makes `torch.distributed.is_available()` answer False,
+    which is true there; elsewhere it is left alone."""
+    import importlib.abc
+    import importlib.util
+    import types
+
+    path = (pathlib.Path(__file__).resolve().parents[2] / "examples/ios/src/commonMain/python"
+            "/src/main/tn_example/common_task.py")
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    class _Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, target=None, spec=None):
+            if name == "transformers":
+                seen["available"] = sys.modules["torch.distributed"].is_available()
+                raise _Stop
+            return None
+
+    for platform_name, want in (("ios", False), ("darwin", True)):
+        spec = importlib.util.spec_from_file_location("_tn_ios_common_task", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fake = types.ModuleType("torch")
+        fake._C = types.SimpleNamespace(_aten_implemented=lambda: [])
+        dist = types.ModuleType("torch.distributed")
+        dist.is_available = lambda: True
+        fake.distributed = dist
+        names = ("torch", "torch.distributed", "transformers")
+        saved = {n: sys.modules.pop(n, None) for n in names}
+        saved_env = os.environ.get("TORCH_USE_RTLD_GLOBAL")
+        sys.modules["torch"], sys.modules["torch.distributed"] = fake, dist
+        saved_platform = sys.platform
+        finder = _Finder()
+        sys.meta_path.insert(0, finder)
+        seen.clear()
+        try:
+            sys.platform = platform_name
+            try:
+                module.run("cpu", lambda _text: None)
+            except _Stop:
+                pass
+        finally:
+            sys.platform = saved_platform
+            sys.meta_path.remove(finder)
+            for n in names:
+                sys.modules.pop(n, None)
+                if saved[n] is not None:
+                    sys.modules[n] = saved[n]
+            os.environ.pop("TORCH_USE_RTLD_GLOBAL", None)
+            if saved_env is not None:
+                os.environ["TORCH_USE_RTLD_GLOBAL"] = saved_env
+        assert seen, f"{platform_name}: run() never reached import transformers"
+        assert seen["available"] is want, (platform_name, seen["available"])
+
+
 def test_the_windows_job_runs_the_windows_example_on_the_shim_after_the_gate():
     """Issue #437: `examples/windows/run.py` runs on the windows runner (leader,
     2026-11-27: "examples/windows (CI's windows runner; same shape as linux)").

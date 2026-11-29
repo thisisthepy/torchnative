@@ -48,6 +48,20 @@ def _stub_missing_multiprocessing() -> None:
             sys.modules[module_name] = stub
 
 
+def _distributed_unavailable() -> bool:
+    return False
+
+
+def _no_distributed_on_ios() -> None:
+    """torch.distributed cannot work on iOS: its elastic and checkpoint modules import
+    `multiprocessing.synchronize`, an ImportError without sem_open. transformers imports
+    torch.distributed.checkpoint whenever `torch.distributed.is_available()` (run
+    46278374671, #437), so on iOS that answers False, before transformers is imported."""
+    import torch.distributed
+
+    setattr(torch.distributed, "is_available", _distributed_unavailable)
+
+
 def run(device: str = "cpu", emit: Callable[[str], None] = print) -> dict[str, object]:
     """Run the common task on `device`; `emit` receives each streamed piece of text."""
     if sys.platform == "ios":
@@ -62,6 +76,8 @@ def run(device: str = "cpu", emit: Callable[[str], None] = print) -> dict[str, o
 
     if not hasattr(torch._C, "_aten_implemented"):
         raise RuntimeError("the torch imported here is not torchnative's (no torch._C._aten_implemented)")
+    if sys.platform == "ios":
+        _no_distributed_on_ios()
     from transformers import (AutoModelForCausalLM, AutoTokenizer, BatchEncoding, PreTrainedModel,
                               PreTrainedTokenizerBase, TextStreamer)
 
