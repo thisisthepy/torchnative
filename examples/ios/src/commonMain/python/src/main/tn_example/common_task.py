@@ -22,6 +22,32 @@ NEW_TOKENS = 32
 REFERENCE = os.path.join(os.path.dirname(__file__), "reference.json")
 
 
+def _refuse_on_ios(name: str) -> Callable[..., object]:
+    def refuse(*_args: object, **_kwargs: object) -> object:
+        raise OSError(f"{name} is not available on iOS (CPython there has no fork "
+                      "and no POSIX shared memory)")
+    return refuse
+
+
+def _stub_missing_multiprocessing() -> None:
+    """iOS's CPython has no `_multiprocessing` or `_posixshmem`. Upstream's
+    torch/multiprocessing imports multiprocessing.resource_tracker, which imports both
+    on posix, so `import torch` dies (run 46247364999, #437). Only a module that is
+    really missing is stubbed, and every function in the stub refuses by name."""
+    import importlib
+    import types
+
+    for module_name, functions in (("_multiprocessing", ("sem_unlink",)),
+                                   ("_posixshmem", ("shm_open", "shm_unlink"))):
+        try:
+            importlib.import_module(module_name)
+        except ModuleNotFoundError:
+            stub = types.ModuleType(module_name)
+            for fn in functions:
+                setattr(stub, fn, _refuse_on_ios(f"{module_name}.{fn}"))
+            sys.modules[module_name] = stub
+
+
 def run(device: str = "cpu", emit: Callable[[str], None] = print) -> dict[str, object]:
     """Run the common task on `device`; `emit` receives each streamed piece of text."""
     if sys.platform == "ios":
@@ -31,6 +57,7 @@ def run(device: str = "cpu", emit: Callable[[str], None] = print) -> dict[str, o
         # finds nothing (run 46233427486, #437). The library is an empty stub here, and
         # TORCH_USE_RTLD_GLOBAL is upstream's own switch for a build without it.
         os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+        _stub_missing_multiprocessing()
     import torch
 
     if not hasattr(torch._C, "_aten_implemented"):

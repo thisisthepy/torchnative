@@ -366,6 +366,74 @@ def test_the_ios_example_skips_the_global_deps_dlopen_before_importing_torch():
         assert seen["env"] == want, (platform_name, seen["env"])
 
 
+def test_the_ios_example_stubs_the_missing_multiprocessing_modules_before_importing_torch():
+    """iOS's CPython has no `_multiprocessing` or `_posixshmem` (no fork, no POSIX shm).
+    Upstream's `torch/multiprocessing/__init__.py` imports
+    `multiprocessing.resource_tracker`, which imports both on posix, so `import torch`
+    dies with "No module named '_multiprocessing'" (run 46247364999, #437). On iOS
+    only, and only when the module is really missing, the common task installs stubs
+    whose functions refuse by name (AGENTS.md section 18)."""
+    import importlib.abc
+    import importlib.util
+
+    path = (pathlib.Path(__file__).resolve().parents[2] / "examples/ios/src/commonMain/python"
+            "/src/main/tn_example/common_task.py")
+    names = ("_multiprocessing", "_posixshmem")
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    class _Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, target=None, spec=None):
+            if name in names:
+                raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+            if name == "torch":
+                seen["mods"] = {n: sys.modules.get(n) for n in names}
+                raise _Stop
+            return None
+
+    for platform_name in ("ios", "darwin"):
+        spec = importlib.util.spec_from_file_location("_tn_ios_common_task", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        saved = {n: sys.modules.pop(n, None) for n in names + ("torch",)}
+        saved_env = os.environ.get("TORCH_USE_RTLD_GLOBAL")
+        saved_platform = sys.platform
+        finder = _Finder()
+        sys.meta_path.insert(0, finder)
+        seen.clear()
+        try:
+            sys.platform = platform_name
+            try:
+                module.run("cpu", lambda _text: None)
+            except _Stop:
+                pass
+        finally:
+            sys.platform = saved_platform
+            sys.meta_path.remove(finder)
+            for n in names + ("torch",):
+                sys.modules.pop(n, None)
+                if saved[n] is not None:
+                    sys.modules[n] = saved[n]
+            os.environ.pop("TORCH_USE_RTLD_GLOBAL", None)
+            if saved_env is not None:
+                os.environ["TORCH_USE_RTLD_GLOBAL"] = saved_env
+        assert seen, f"{platform_name}: run() never reached import torch"
+        mods = seen["mods"]
+        if platform_name != "ios":
+            assert mods == {n: None for n in names}, (platform_name, mods)
+            continue
+        assert all(mods[n] is not None for n in names), mods
+        for fn in (mods["_posixshmem"].shm_unlink, mods["_multiprocessing"].sem_unlink):
+            try:
+                fn("x")
+            except OSError as e:
+                assert "iOS" in str(e), e
+            else:
+                raise AssertionError(f"{fn} did not refuse")
+
+
 def test_the_windows_job_runs_the_windows_example_on_the_shim_after_the_gate():
     """Issue #437: `examples/windows/run.py` runs on the windows runner (leader,
     2026-11-27: "examples/windows (CI's windows runner; same shape as linux)").
