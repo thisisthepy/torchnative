@@ -315,6 +315,57 @@ def test_the_ios_example_step_has_a_pinned_uv_before_it_publishes_to_maven_local
     assert not re.search(r"pip install\b.*\buv\b", script), "the script installs its own unpinned uv"
 
 
+def test_the_ios_example_skips_the_global_deps_dlopen_before_importing_torch():
+    """In the app, python-multiplatform's install-python.sh moves every `.so` into
+    `Frameworks/` and leaves a `.fwork` placeholder, so upstream's `_load_global_deps()`
+    finds no `torch/lib/libtorch_global_deps.so` and `import torch` dies (run
+    46233427486, #437). Upstream's `TORCH_USE_RTLD_GLOBAL` skips that dlopen; the iOS
+    common task must set it on iOS, before `import torch`, and nowhere else."""
+    import importlib.abc
+    import importlib.util
+
+    path = (pathlib.Path(__file__).resolve().parents[2] / "examples/ios/src/commonMain/python"
+            "/src/main/tn_example/common_task.py")
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    class _Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, target=None, spec=None):
+            if name == "torch":
+                seen["env"] = os.environ.get("TORCH_USE_RTLD_GLOBAL")
+                raise _Stop
+            return None
+
+    for platform_name, want in (("ios", "1"), ("darwin", None)):
+        spec = importlib.util.spec_from_file_location("_tn_ios_common_task", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        saved_env = os.environ.pop("TORCH_USE_RTLD_GLOBAL", None)
+        saved_torch = sys.modules.pop("torch", None)
+        saved_platform = sys.platform
+        finder = _Finder()
+        sys.meta_path.insert(0, finder)
+        seen.clear()
+        try:
+            sys.platform = platform_name
+            try:
+                module.run("cpu", lambda _text: None)
+            except _Stop:
+                pass
+        finally:
+            sys.platform = saved_platform
+            sys.meta_path.remove(finder)
+            os.environ.pop("TORCH_USE_RTLD_GLOBAL", None)
+            if saved_env is not None:
+                os.environ["TORCH_USE_RTLD_GLOBAL"] = saved_env
+            if saved_torch is not None:
+                sys.modules["torch"] = saved_torch
+        assert seen, f"{platform_name}: run() never reached import torch"
+        assert seen["env"] == want, (platform_name, seen["env"])
+
+
 def test_the_windows_job_runs_the_windows_example_on_the_shim_after_the_gate():
     """Issue #437: `examples/windows/run.py` runs on the windows runner (leader,
     2026-11-27: "examples/windows (CI's windows runner; same shape as linux)").

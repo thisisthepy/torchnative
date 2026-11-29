@@ -12,6 +12,7 @@ device that cannot run raises; nothing falls back to the CPU silently.
 
 import json
 import os
+import sys
 import time
 from typing import Callable, cast
 
@@ -23,6 +24,13 @@ REFERENCE = os.path.join(os.path.dirname(__file__), "reference.json")
 
 def run(device: str = "cpu", emit: Callable[[str], None] = print) -> dict[str, object]:
     """Run the common task on `device`; `emit` receives each streamed piece of text."""
+    if sys.platform == "ios":
+        # The app's install-python.sh moves every `.so` into Frameworks/ and leaves a
+        # `.fwork` placeholder, as iOS loads no loose binaries. Upstream's
+        # `_load_global_deps()` opens torch/lib/libtorch_global_deps.so by that path and
+        # finds nothing (run 46233427486, #437). The library is an empty stub here, and
+        # TORCH_USE_RTLD_GLOBAL is upstream's own switch for a build without it.
+        os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
     import torch
 
     if not hasattr(torch._C, "_aten_implemented"):
