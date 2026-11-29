@@ -13514,6 +13514,26 @@ fn contiguous_blocked(t: &Tensor) -> candle_core::Result<Tensor> {
 /// dispatched tensor travels. The value is a constant this crate just made up
 /// from a Python scalar, and it travels host -> device, which is the direction
 /// `.to(device)` already goes.
+/// One narrowing step of a host constant. A Python scalar becomes `float16`
+/// through c10's *scalar* conversion, which rounds `f64 -> f16` once on every
+/// aarch64; a float64 *tensor* cast (`fast_to`) takes `c10_f16_from_f64_cast`,
+/// which goes through `float` on Linux aarch64. Upstream's Linux aarch64 wheel
+/// gives `full((2,), 0.031265258789971995, dtype=float16)` = 0.031280517578125
+/// (run 46106357626, #447), so a constant must not take the tensor rule.
+fn host_step(t: Tensor, step: candle_core::DType) -> candle_core::Result<Tensor> {
+    if t.dtype() == candle_core::DType::F64
+        && step == candle_core::DType::F16
+        && matches!(t.device(), Device::Cpu)
+    {
+        let shape = t.shape().clone();
+        let values: Vec<f64> = t.flatten_all()?.to_vec1()?;
+        let narrowed: Vec<half::f16> =
+            values.into_iter().map(candle_core::c10_f16_from_f64).collect();
+        return Tensor::from_vec(narrowed, shape, &Device::Cpu);
+    }
+    t.fast_to(step)
+}
+
 fn host_const<T: candle_core::WithDType>(
     value: T,
     steps: &[candle_core::DType],
@@ -13521,7 +13541,7 @@ fn host_const<T: candle_core::WithDType>(
 ) -> candle_core::Result<Tensor> {
     let mut t = Tensor::full(value, (), &Device::Cpu)?;
     for step in steps {
-        t = t.fast_to(*step)?;
+        t = host_step(t, *step)?;
     }
     if matches!(device, Device::Cpu) {
         return Ok(t);
@@ -13591,7 +13611,7 @@ fn host_full<T: candle_core::WithDType, S: Into<candle_core::Shape>>(
     if matches!(device, Device::Cpu) {
         let mut t = Tensor::full(value, shape, device)?;
         for step in steps {
-            t = t.fast_to(*step)?;
+            t = host_step(t, *step)?;
         }
         return Ok(t);
     }
@@ -39271,7 +39291,13 @@ mod host_const_tests {
             let fused = kaiser_values(n, false, beta, TorchDType::Float32, true)[i];
             let plain = kaiser_values(n, false, beta, TorchDType::Float32, false)[i];
             assert_eq!(fused, linux_aarch64, "kaiser({n}, False, {beta})[{i}] fused");
-            assert_eq!(plain, macos, "kaiser({n}, False, {beta})[{i}] unfused");
+            // MSVC's C runtime gives a different unfused value (kaiser(16, False, 14)[1]
+            // = 0.001284062396734953, run 46106357626); upstream's Windows wheel agreed
+            // with the shim in that run's golden step, so the macOS column is not
+            // Windows' answer and is not asserted there.
+            if !cfg!(target_os = "windows") {
+                assert_eq!(plain, macos, "kaiser({n}, False, {beta})[{i}] unfused");
+            }
         }
         assert_eq!(KAISER_FUSES_ONE_MINUS_R2, cfg!(all(target_arch = "aarch64", target_os = "linux")));
     }

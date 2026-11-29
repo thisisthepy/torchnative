@@ -26808,6 +26808,13 @@ _MPS_READBACK_HELPERS = (
 # with the reason. Kept as data rather than as a filter in the scan so that the
 # scan cannot quietly grow an excuse: adding a name here is a visible edit.
 _MPS_READBACK_EXEMPT = {
+    "host_step": "narrows a host constant built by `host_const` / `host_full`; "
+                 "its condition requires the tensor to be on the CPU, so the "
+                 "`to_vec1` reads a Python scalar's own f64, never device "
+                 "bytes (#447).",
+    "a_float64_tensor_cast_to_float16_follows_upstreams_copy_kernel":
+        "a crate unit test under #[cfg(test)]; it builds a CPU tensor and "
+        "reads it back to compare with upstream's value (#447).",
     "exact_int_matmul": "its first statement refuses a non-host operand by "
                         "name, so the `to_vec1` below it can only ever read a "
                         "tensor already on the CPU; the five gemm kernels "

@@ -20,6 +20,7 @@ each one reproduces. It names a hypothesis only when one matches every element.
 """
 
 import ctypes
+import sys
 import ctypes.util
 import struct
 from fractions import Fraction
@@ -49,7 +50,10 @@ I0E_B = [
     8.04490411014108831608e-1,
 ]
 
-_libm = ctypes.CDLL(ctypes.util.find_library("m") or None)
+# Windows has no libm: the C runtime's expf lives in ucrtbase, and
+# CDLL(None) raises TypeError there (run 46106357626, #447).
+_libm = ctypes.CDLL("ucrtbase" if sys.platform == "win32"
+                    else (ctypes.util.find_library("m") or None))
 _libm.expf.restype = ctypes.c_float
 _libm.expf.argtypes = [ctypes.c_float]
 
