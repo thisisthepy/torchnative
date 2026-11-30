@@ -252,6 +252,24 @@ class _RefusingOpenVINO(_FakeOpenVINO):
     refuse_dynamic = True
 
 
+class _ZeroDynamicOpenVINO(_FakeOpenVINO):
+    """A device that ACCEPTS the dynamic row axis and then returns zeros from it.
+
+    The Intel NPU did exactly this on 2026-11-30 (torchnative #21, probe e4):
+    every `_NPULinear` compiled with the `-1..2048` axis (112 of them, all
+    `shape_mode == "dynamic"`), and every q/k/v projection came back with
+    local error 1.000 against the CPU module fed the same input, while the
+    modules the device had refused (static-1-row) all agreed. Static models
+    here still compute; only a dynamic one is wrong, and it is wrong silently.
+    """
+
+    def infer(self, compiled, blob, shape=None):
+        out = super().infer(compiled, blob, shape)
+        if isinstance(compiled["rows"], str):
+            return bytes(len(out))
+        return out
+
+
 class _on_a_faked_intel_npu_host:
     """`TORCHNATIVE_DEVICE_HOST=windows`, the probe answering yes, and a fake runtime.
 
@@ -1118,6 +1136,65 @@ def test_generate_over_several_prompt_lengths_compiles_once_on_a_real_openvino()
           f"({lm['modules']} modules, each compiled once at lowering; tokens equal "
           f"to the unlowered model: {lm['tokens_equal']}) [real runtime, CPU plugin]")
 
+
+
+def test_a_dynamic_model_that_returns_wrong_numbers_is_caught_at_compile_and_not_used():
+    """FAKED RUNTIME (dispatch): accepting the dynamic axis is not evidence it computes.
+
+    Reproduces #21's e4 on the host: the device compiles the `-1` axis and
+    returns zeros. Before this check `_NPULinear` kept that model
+    (`shape_mode == "dynamic"`) and every projection returned zeros. Now the
+    first compile runs a fixed probe through the dynamic model, compares it with
+    the module's own f16 weights computed on the host, and on a mismatch falls
+    back to static-1-row with the reason named, so the output agrees.
+    """
+    torch.manual_seed(0)
+    ref = torch.nn.Linear(32, 48, bias=False)
+    leaf = intelnpu._NPULinear.from_torch(ref, core=_ZeroDynamicOpenVINO())
+    x = torch.randn(1, 5, 32)
+    with torch.no_grad():
+        got = leaf(x)
+        want = ref(x)
+    rel = ((got - want).abs().max() / want.abs().max()).item()
+    assert leaf.shape_mode == "static-1-row", leaf.shape_mode
+    assert leaf.shape_fallback_reason and "wrong numbers" in leaf.shape_fallback_reason, \
+        leaf.shape_fallback_reason
+    assert rel < 1e-2, rel
+    print(f"ok   npufuse: a dynamic model that returns zeros is caught at compile "
+          f"and replaced by static-1-row (rel={rel:.2e}) (dispatch; the NPU is faked)")
+
+
+def test_a_model_on_a_device_whose_dynamic_models_return_zeros_still_generates_cpu_tokens():
+    """FAKED RUNTIME (dispatch): #21's e3 symptom on the host, through `.to(device.npu)`."""
+    import copy
+
+    reference = _tiny_llama()
+    model = copy.deepcopy(reference)
+    ids = torch.arange(1, 6).reshape(1, 5)
+    with torch.no_grad():
+        want = reference.generate(ids, max_new_tokens=4, do_sample=False, pad_token_id=0)
+    with _on_a_faked_intel_npu_host(_ZeroDynamicOpenVINO):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model.to(D.npu)
+        with torch.no_grad():
+            got = model.generate(ids, max_new_tokens=4, do_sample=False, pad_token_id=0)
+    modes = model.torchnative_offload["shape_modes"]
+    assert set(modes) == {"static-1-row"}, modes
+    assert torch.equal(want, got), (want.tolist(), got.tolist())
+    print(f"ok   npufuse: with zero-returning dynamic models every leaf fell back "
+          f"({modes}) and generate() matched the CPU tokens (dispatch; the NPU is faked)")
+
+
+def test_a_dynamic_model_that_computes_is_kept():
+    """FAKED RUNTIME (dispatch): the check must not reject a working dynamic model."""
+    torch.manual_seed(0)
+    ref = torch.nn.Linear(32, 48, bias=True)
+    leaf = intelnpu._NPULinear.from_torch(ref, core=_FakeOpenVINO())
+    with torch.no_grad():
+        leaf(torch.randn(1, 3, 32))
+    assert leaf.shape_mode == "dynamic", (leaf.shape_mode, leaf.shape_fallback_reason)
+    print("ok   npufuse: a dynamic model that computes is kept (dispatch; the NPU is faked)")
 
 if __name__ == "__main__":
     failures = 0
