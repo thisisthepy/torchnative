@@ -67,9 +67,11 @@
 //! is exactly the layout `t(weight)` has and a plain row-major `rhs` does not.
 //! Everything else falls through to candle unchanged. The path is compiled on
 //! every target and *routed* only where candle's matmul is the `gemm` crate:
-//! on an Apple build with Accelerate, `sgemm` already threads and already
-//! matches upstream at these shapes (docs/perf/LINEAR.md §5.1, 0.94 to 1.05x),
-//! and this module has no measurement there, so it stays out of the way.
+//! on an x86 build with MKL or Accelerate, the BLAS keeps every shape. On
+//! aarch64 the kernel is routed on every build, Accelerate included (#464),
+//! because Accelerate's `sgemm` is not batch-invariant at decode shapes. Its
+//! speed against Accelerate (docs/perf/LINEAR.md §5.1 measured Accelerate at
+//! 0.94 to 1.05x upstream) is measured by tests/bench/bench_skinny_mm.py.
 //!
 //! **Instruction sets.** The kernel body is one generic function compiled for
 //! three targets and chosen per call from `is_x86_feature_detected` (cached by
@@ -209,8 +211,14 @@ pub fn apply_env() {
 /// builds keep their BLAS for every shape (module docs). Answered through
 /// candle's own feature report rather than a target cfg, so the Cargo table
 /// that chooses the BLAS stays the single statement of that choice.
+///
+/// aarch64 is routed on every build, Accelerate included (#464): Accelerate's
+/// `sgemm` reduces a row differently depending on how many rows the call has,
+/// so a decode row's bits moved with the batch size (Gemstone's batched greedy
+/// output differed from sequential). This kernel reduces every row in one
+/// fixed order, so an m-row call equals its one-row calls bit for bit.
 pub fn routed() -> bool {
-    !candle_core::utils::has_accelerate() && !candle_core::utils::has_mkl()
+    cfg!(target_arch = "aarch64") || (!candle_core::utils::has_accelerate() && !candle_core::utils::has_mkl())
 }
 
 /// The kernel body a call is handed to, best first.

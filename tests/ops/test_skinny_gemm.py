@@ -31,9 +31,9 @@ split across candle's barrier pool by columns, and this file pins:
   * *the off switch*: `TORCHNATIVE_SKINNY_GEMM=0` routes nothing and the
     general path's answer is within the same bound of the kernel's.
 
-On a BLAS build (Apple with Accelerate) the kernel is built but not routed;
-the routing test then asserts that nothing was taken, and the tests that
-need the kernel skip by name.
+On an x86 BLAS build (MKL) the kernel is built but not routed; the routing
+test then asserts that nothing was taken, and the tests that need the kernel
+skip by name. aarch64 is routed on every build, Accelerate included (#464).
 
 What this file cannot find: speed. Whether the kernel is faster is the
 bench's claim (`tests/bench/bench_skinny_mm.py`), measured in CI, alone.
@@ -291,7 +291,7 @@ def test_rows_are_independent_bit_for_bit():
                         f"m={m} k={k} n={n}: {len(bad)} of {m * n} elements differ between "
                         f"the m-row call and one-row calls; first at row {bad[0] // n}, "
                         f"col {bad[0] % n}: {batched[bad[0]]!r} vs {rows[bad[0]]!r}")
-                checked += m * n
+            checked += m * n
     print(f"    skinny_gemm: m-row call == one-row calls bit for bit, {checked} elements")
 
 
@@ -316,19 +316,20 @@ def test_arm64_decode_rows_are_batch_invariant_on_every_build():
         _skip.skip(f"not arm64 ({platform.machine()}); x86 is covered by test_rows_are_independent_bit_for_bit")
         return
     checked, failures = 0, []
-    for k in (_DECODE_K, 1024):
-        for n in (192, 1536):
-            for m in (2, 3, 4, 8):
-                x, w, xt, wt = _case(m, k, n, seed=300 + m + k + n)
-                batched = _flat(_mm(xt, _t(wt)))
-                rows = []
-                for i in range(m):
-                    rows += _flat(_mm(_dense(x[i * k:(i + 1) * k], [1, k]), _t(wt)))
-                bad = sum(1 for j in range(m * n) if _bits([batched[j]]) != _bits([rows[j]]))
-                if bad:
-                    failures.append(f"m={m} k={k} n={n}: {bad} of {m * n}")
-                checked += m * n
-    assert not failures, (f"{len(failures)} of 16 arm64 decode shapes are not batch-invariant "
+    # (k, n): issue #464's SmolLM2-135M projections and lm_head, plus 1024 x 192.
+    shapes = ((576, 576), (576, 1536), (1536, 576), (576, 49152), (1024, 192))
+    for k, n in shapes:
+        for m in (2, 3, 4, 8):
+            x, w, xt, wt = _case(m, k, n, seed=300 + m + k + n)
+            batched = _flat(_mm(xt, _t(wt)))
+            rows = []
+            for i in range(m):
+                rows += _flat(_mm(_dense(x[i * k:(i + 1) * k], [1, k]), _t(wt)))
+            bad = sum(1 for j in range(m * n) if _bits([batched[j]]) != _bits([rows[j]]))
+            if bad:
+                failures.append(f"m={m} k={k} n={n}: {bad} of {m * n}")
+            checked += m * n
+    assert not failures, (f"{len(failures)} of {len(shapes) * 4} arm64 decode shapes are not batch-invariant "
                           f"(elements differing between the m-row call and one-row calls): "
                           + "; ".join(failures[:6]))
     print(f"    skinny_gemm: arm64 m-row call == one-row calls bit for bit, {checked} elements")
