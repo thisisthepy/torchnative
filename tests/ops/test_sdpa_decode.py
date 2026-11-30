@@ -506,6 +506,91 @@ def test_thread_count_cannot_move_a_bit_and_the_switch_falls_back():
           f"{default['threaded_calls']}/{n_shapes}")
 
 
+_SDPA_PUBLIC = "aten.scaled_dot_product_attention.default"
+_NEG = -3.4028234663852886e38  # torch.finfo(torch.float32).min, what transformers' masks use
+
+
+def _gemstone_case():
+    """#466's shapes: 9 query heads over 3 key/value heads, head dim 64,
+    request A of 13 rows and request B of 11, packed as 24."""
+    H, KV, D, A, B = 9, 3, 64, 13, 11
+    L = A + B
+    qf, kf, vf = _lcg(H * L * D, 466), _lcg(KV * L * D, 467), _lcg(KV * L * D, 468)
+
+    def rows(flat, heads, n):  # the first n rows of every head of a (1, heads, L, D) tensor
+        return [x for h in range(heads) for x in flat[(h * L) * D:(h * L + n) * D]]
+
+    def causal(n, cols=None, off=0):
+        cols = n if cols is None else cols
+        return [0.0 if off <= j <= off + i else _NEG for i in range(n) for j in range(cols)]
+
+    return dict(H=H, KV=KV, D=D, A=A, B=B, L=L, qf=qf, kf=kf, vf=vf, rows=rows, causal=causal)
+
+
+def _public_sdpa(q, k, v, mask):
+    """F.scaled_dot_product_attention(q, k, v, mask, scale=0.125, enable_gqa=True),
+    the call transformers' sdpa attention makes for SmolLM2."""
+    return _C._aten_dispatch(_SDPA_PUBLIC, q, k, v, mask, scale=0.125, enable_gqa=True)
+
+
+def _rows_of(out_flat, heads, l_have, l_take, d):
+    return [x for h in range(heads) for x in out_flat[(h * l_have) * d:(h * l_have + l_take) * d]]
+
+
+def test_a_request_s_rows_do_not_depend_on_what_shares_the_call():
+    """#466 (Gemstone S1.11): continuous batching packs two prefills into one
+    attention call with a block-diagonal mask (`finfo.min` off the blocks).
+    Request A's rows must have the same bits as A alone, whatever else shares
+    the call. Three comparisons, as the issue states them:
+
+      1. A alone (13 rows, 13 keys) vs A packed with B (24 rows, 24 keys);
+      2. 13 query rows against 13 keys vs against 24 keys (11 extra masked);
+      3. 13 keys, 13 query rows vs 24 query rows.
+
+    Measured before the fix on upstream torch 2.15 and torchnative 0.1.0b11
+    (the issue): 7.15e-07, 2.98e-07 and not equal. Not arch-restricted:
+    the kernel's row limit (8) sends both prefills to the general path on
+    every build.
+
+    What this cannot find: speed, and masks other than additive float."""
+    g = _gemstone_case()
+    H, KV, D, A, B, L = g["H"], g["KV"], g["D"], g["A"], g["B"], g["L"]
+    rows, causal = g["rows"], g["causal"]
+    qA = _dense(rows(g["qf"], H, A), (1, H, A, D))
+    kA = _dense(rows(g["kf"], KV, A), (1, KV, A, D))
+    vA = _dense(rows(g["vf"], KV, A), (1, KV, A, D))
+    q = _dense(g["qf"], (1, H, L, D))
+    k = _dense(g["kf"], (1, KV, L, D))
+    v = _dense(g["vf"], (1, KV, L, D))
+
+    alone = _flat(_public_sdpa(qA, kA, vA, _dense(causal(A), (1, 1, A, A))))
+
+    blk = [_NEG] * (L * L)
+    for i in range(A):
+        for j in range(A):
+            blk[i * L + j] = 0.0 if j <= i else _NEG
+    for i in range(B):
+        for j in range(B):
+            blk[(A + i) * L + A + j] = 0.0 if j <= i else _NEG
+    packed = _rows_of(_flat(_public_sdpa(q, k, v, _dense(blk, (1, 1, L, L)))), H, L, A, D)
+
+    padded = _flat(_public_sdpa(qA, k, v, _dense(causal(A, L), (1, 1, A, L))))
+
+    mask24 = causal(A) + [0.0] * (B * A)
+    more_rows = _rows_of(_flat(_public_sdpa(q, kA, vA, _dense(mask24, (1, 1, L, A)))), H, L, A, D)
+
+    failures = []
+    for what, got in (("1. alone (L=13) vs packed (L=24)", packed),
+                      ("2. 13 keys vs 24 keys (11 extra masked)", padded),
+                      ("3. 13 vs 24 query rows", more_rows)):
+        bad = sum(1 for x, y in zip(alone, got) if _bits([x]) != _bits([y]))
+        if bad:
+            worst = max(abs(x - y) for x, y in zip(alone, got))
+            failures.append(f"{what}: {bad} of {len(alone)} differ, max |diff| {worst:.3g}")
+    assert not failures, "request A's rows depend on what shares the call: " + "; ".join(failures)
+    print(f"    sdpa: request A's {len(alone)} outputs equal bit for bit alone, packed, "
+          f"with masked keys and with more query rows")
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     return _skip.run_tests(items, "ops/test_sdpa_decode")
