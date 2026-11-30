@@ -333,7 +333,7 @@ jobs:
   # Windows native, owner's decision relayed by the leader on 2026-11-30 ("WSL2는
   # 쓰지 않는다. torchnative CUDA는 Windows 네이티브로 한다").
   #
-  # MSVC on windows-latest, not cargo-xwin from Linux. Agent's choice, the reason:
+  # MSVC on windows-2022, not cargo-xwin from Linux. Agent's choice, the reason:
   # nvcc on Windows only accepts cl.exe as its host compiler, and candle-kernels
   # runs nvcc at build time for its statically compiled moe/mmq kernels, so a
   # Linux host has nothing that can compile them for Windows. cudarc and
@@ -346,8 +346,14 @@ jobs:
   # time, so it is a separate wheel variant: on a PC without them `import
   # torch` from this wheel fails, and the CPU wheel never carries it
   # (docs/devices/CUDA.md section 3).
+  #
+  # Pinned to windows-2022, not windows-latest: run 46364343270 got a Visual
+  # Studio newer than 2022 there, and CUDA 12.6's host_config.h refuses it
+  # (C1189 "Only the versions between 2017 and 2022 (inclusive) are
+  # supported"). `-allow-unsupported-compiler` is not used, nvcc warns it may
+  # compile wrong code; vswhere below is limited to VS 2022 for the same reason.
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     name: windows-x86_64 cuda (build only, no GPU)
     timeout-minutes: 120
     env:
@@ -393,14 +399,14 @@ jobs:
           "CUDA_HOME=$home_" | Out-File -Append $env:GITHUB_ENV -Encoding utf8
           "$home_\bin" | Out-File -Append $env:GITHUB_PATH -Encoding utf8
 
-      # nvcc needs cl.exe on PATH. The VS that windows-latest ships is found
+      # nvcc needs cl.exe on PATH. The VS 2022 that windows-2022 ships is found
       # with vswhere and its vcvars64 environment is exported, so no
       # third-party action is involved.
       - name: MSVC environment for nvcc
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[17.0,18.0)' -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $bat = "$vs\VC\Auxiliary\Build\vcvars64.bat"
           cmd /c "`"$bat`" >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { "$($matches[1])=$($matches[2])" | Out-File -Append $env:GITHUB_ENV -Encoding utf8 }

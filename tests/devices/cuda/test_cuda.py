@@ -565,14 +565,14 @@ def test_the_cuda_workflow_uploads_what_it_built():
 def test_the_windows_cuda_job_is_native_msvc_on_a_free_runner_and_links_windows_names():
     """CUDA on Windows is native (owner, relayed 2026-11-30: no WSL2), #460.
 
-    A free standard runner (`windows-latest`); the MSVC host target, because
+    A free standard runner (`windows-2022`, pinned, see the next test); the MSVC host target, because
     nvcc on Windows takes only cl.exe as its host compiler; the cfg on that
     target; the compute capability from the input, so sm_89 can be built; the
     import table checked for the Windows DLL names; and the same "no GPU, build
     claim only" wording as the Linux job.
     """
     job = _workflow_jobs()["build-windows"]
-    assert re.search(r"(?m)^    runs-on: windows-latest$", job), "not a free standard windows runner"
+    assert re.search(r"(?m)^    runs-on: windows-2022$", job), "not the pinned free standard windows runner"
     assert "xwin" not in job, "the windows CUDA build is native MSVC, not cargo-xwin"
     assert "[target.x86_64-pc-windows-msvc]" in job and '"--cfg", "torch_c_cuda"' in job, job[:400]
     assert "CUDA_COMPUTE_CAP: ${{ inputs.compute_cap" in job
@@ -597,9 +597,20 @@ def test_the_cuda_jobs_cannot_be_moved_by_a_runner_image_or_hidden_by_git_s_link
     PATH, and in a bash step Git's `/usr/bin/link` came first ("/usr/bin/link:
     extra operand"). So the cargo build runs in pwsh, and the bash step that
     builds again (install_shim.sh) puts MSVC's own tools directory first.
+
+    Run 46364343270: `windows-latest` carried a Visual Studio newer than 2022,
+    and CUDA 12.6's host_config.h refuses it ("unsupported Microsoft Visual
+    Studio version! Only the versions between 2017 and 2022 (inclusive) are
+    supported!", C1189). So the job pins `windows-2022`, and vswhere is limited
+    to VS 2022 (`-version [17.0,18.0)`) so a newer one installed beside it is
+    never picked. `-allow-unsupported-compiler` is not used: nvcc's own text
+    says it may compile wrong code.
     """
     jobs = _workflow_jobs()
     assert re.search(r"(?m)^    runs-on: ubuntu-24\.04$", jobs["build"]), "linux job not pinned to 24.04"
+    assert re.search(r"(?m)^    runs-on: windows-2022$", jobs["build-windows"]), "windows job not pinned"
+    assert "-version '[17.0,18.0)'" in jobs["build-windows"], "vswhere may pick a VS newer than nvcc 12.6 accepts"
+    assert "allow-unsupported-compiler" not in jobs["build-windows"]
     steps = re.split(r"\n      - ", jobs["build-windows"])
     build = next(s for s in steps if s.startswith("name: Build the CUDA extension (windows)\n"))
     assert "shell: pwsh" in build, build
