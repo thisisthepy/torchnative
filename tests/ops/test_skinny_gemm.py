@@ -295,6 +295,44 @@ def test_rows_are_independent_bit_for_bit():
     print(f"    skinny_gemm: m-row call == one-row calls bit for bit, {checked} elements")
 
 
+
+def test_arm64_decode_rows_are_batch_invariant_on_every_build():
+    """arm64 float32 decode GEMM is batch-invariant: row i of an m-row
+    `x @ t(W)` has the same bits as the one-row call on row i, for m up to
+    MAX_ROWS (8), whatever the BLAS. This is the NEON counterpart of
+    #419's x86 kernel: every row is reduced in one fixed order.
+
+    The test above skips wherever the kernel is not routed. That skip is
+    exactly the hole on Apple: with Accelerate, one row and m rows take
+    different BLAS paths. Measured on this Mac (M-series, shim of 9984e867):
+    15 of 15 decode shapes differed, in about 95% of their elements. So on
+    aarch64 this test does not skip on routing. Other architectures skip by
+    name, because x86 is covered by the test above.
+
+    It cannot find a slow kernel. Speed is tests/bench/bench_skinny_mm.py."""
+    import platform
+
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        _skip.skip(f"not arm64 ({platform.machine()}); x86 is covered by test_rows_are_independent_bit_for_bit")
+        return
+    checked, failures = 0, []
+    for k in (_DECODE_K, 1024):
+        for n in (192, 1536):
+            for m in (2, 3, 4, 8):
+                x, w, xt, wt = _case(m, k, n, seed=300 + m + k + n)
+                batched = _flat(_mm(xt, _t(wt)))
+                rows = []
+                for i in range(m):
+                    rows += _flat(_mm(_dense(x[i * k:(i + 1) * k], [1, k]), _t(wt)))
+                bad = sum(1 for j in range(m * n) if _bits([batched[j]]) != _bits([rows[j]]))
+                if bad:
+                    failures.append(f"m={m} k={k} n={n}: {bad} of {m * n}")
+                checked += m * n
+    assert not failures, (f"{len(failures)} of 16 arm64 decode shapes are not batch-invariant "
+                          f"(elements differing between the m-row call and one-row calls): "
+                          + "; ".join(failures[:6]))
+    print(f"    skinny_gemm: arm64 m-row call == one-row calls bit for bit, {checked} elements")
+
 # --- subprocess measurements: thread count and the off switch -----------------
 
 # The last four leave tails on purpose for the AVX-512 body: a column count that
