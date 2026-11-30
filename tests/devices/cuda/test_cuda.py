@@ -513,6 +513,42 @@ def test_the_cuda_workflow_claims_a_build_and_not_a_computation():
         "must set it or it cannot build at all")
 
 
+def test_the_cuda_workflow_uploads_what_it_built():
+    """The shim and the wheel leave the runner, or no GPU machine can test them (#458).
+
+    The device procedure (docs/devices/CUDA.md section 6) needs this build on a
+    machine with a GPU and no nvcc. So the workflow uploads `_C.abi3.so` with its
+    readelf NEEDED list right after the build step, before the packaging steps
+    (which this file's workflow calls untested), so a packaging failure cannot
+    lose the artefact. It then uploads the wheel. Both refuse an empty upload,
+    and both carry the compute capability in the name, because the .so runs on
+    nothing older than the capability it was built for.
+    """
+    yml = _read(WORKFLOW)
+    steps = re.split(r"\n      - ", yml)
+    uploads = [s for s in steps if "actions/upload-artifact@" in s]
+    assert len(uploads) == 2, f"expected two upload steps, found {len(uploads)}"
+    shim, wheel = uploads
+    assert "_C.abi3.so" in shim and "needed" in shim.lower(), shim
+    assert "dist/*.whl" in wheel, wheel
+    for step in uploads:
+        assert "if-no-files-found: error" in step, step
+        assert "compute_cap" in step or "CUDA_COMPUTE_CAP" in step, step
+    def at(pred, what):
+        found = [i for i, s in enumerate(steps) if pred(s)]
+        assert len(found) == 1, f"expected exactly one step for {what}, found {len(found)}"
+        return found[0]
+
+    built = at(lambda s: s.startswith("name: Build the CUDA extension"), "the build")
+    vendor = at(lambda s: s.startswith("name: Vendor the upstream tree"), "vendoring")
+    packed = at(lambda s: s.startswith("name: Build the wheel"), "the wheel")
+    up_shim, up_wheel = (steps.index(u) for u in uploads)
+    assert built < up_shim < vendor, (
+        "the shim upload must follow the build and precede the untested packaging",
+        built, up_shim, vendor)
+    assert packed < up_wheel, ("the wheel upload must follow the wheel", packed, up_wheel)
+
+
 def test_the_gpu_procedure_is_present_and_is_valid_python():
     """The procedure in docs/devices/CUDA.md §6 has to still parse.
 

@@ -217,6 +217,33 @@ jobs:
           echo "'vulkan', where ash's dlopen turns absence into a value."
           echo "--------------------------------------------------------------"
 
+      # The artefact leaves the runner here, before anything else can fail
+      # (#458). A machine with a GPU and no nvcc runs docs/devices/CUDA.md
+      # section 5-6 with this file, so it is uploaded under the name the
+      # procedure loads, next to its readelf NEEDED list. The capability is in
+      # the name because these kernels run on nothing older than it.
+      - name: Stage the CUDA shim for upload
+        working-directory: torchnative/rust/torch_c
+        run: |
+          set -eux
+          mkdir -p "$RUNNER_TEMP/cuda-shim"
+          cp target/release/lib_C.so "$RUNNER_TEMP/cuda-shim/_C.abi3.so"
+          readelf -d target/release/lib_C.so | grep NEEDED > "$RUNNER_TEMP/cuda-shim/needed.txt"
+          echo "CUDA_COMPUTE_CAP=$CUDA_COMPUTE_CAP" > "$RUNNER_TEMP/cuda-shim/build-info.txt"
+          echo "commit=$GITHUB_SHA" >> "$RUNNER_TEMP/cuda-shim/build-info.txt"
+          sha256sum "$RUNNER_TEMP/cuda-shim/_C.abi3.so" | tee -a "$RUNNER_TEMP/cuda-shim/build-info.txt"
+
+      - name: Upload the CUDA shim (built, never run here)
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-shim-sm${{ env.CUDA_COMPUTE_CAP }}
+          path: |
+            ${{ runner.temp }}/cuda-shim/_C.abi3.so
+            ${{ runner.temp }}/cuda-shim/needed.txt
+            ${{ runner.temp }}/cuda-shim/build-info.txt
+          if-no-files-found: error
+          retention-days: 14
+
       # Whether it imports on *this* runner. Reported, not asserted: the
       # toolkit's stub libcuda may or may not be on the loader path depending on
       # what the toolkit action exported, and neither outcome is a defect. It is
@@ -264,6 +291,14 @@ jobs:
           python -m pip install build setuptools wheel
           python scripts/wheel/build.py
           ls -la dist/
+
+      - name: Upload the CUDA wheel (built, never run here)
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-wheel-sm${{ env.CUDA_COMPUTE_CAP }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Say what this run did and did not establish
         if: always()
