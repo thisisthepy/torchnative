@@ -338,8 +338,8 @@ def _lower_for_openvino(model, device, resolution, **options):
     #   compiled models and two host round trips where the caller may expect
     #   one, and the reason (a GELU, a bias, ...) is the thing to fix.
     # * a dynamic row axis fallback that would force per-length recompiles
-    #   (`static-per-length`). When the device falls back to `static-1-row`,
-    #   every module reuses its single static 1-row model across both prefill
+    #   (`static-per-length`). When the device falls back to `static-block`,
+    #   every module reuses its one static row-block model across prefill
     #   and KV-cache decode, so `generate()` never recompiles and no warning is
     #   needed (the fallback is still recorded on `.torchnative_offload`).
     unfused = report.get("unfused", [])
