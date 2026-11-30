@@ -598,17 +598,18 @@ def test_generate_over_several_prompt_lengths_compiles_nothing_after_to():
           f"once; fused MLPs ran {mlp_runs} times) (dispatch; the NPU is faked)")
 
 
-def test_a_device_that_refuses_the_dynamic_axis_reuses_the_static_one_row_model():
-    """FAKED RUNTIME (dispatch): a refused dynamic probe compiles static `batch=1` once and reuses it.
+def test_a_device_that_refuses_the_dynamic_axis_reuses_one_static_block_model():
+    """FAKED RUNTIME (dispatch): a refused dynamic probe compiles one static row block once and reuses it.
 
     On the Intel NPU, `vpux-compiler` can refuse dynamic shapes (`Got non
     broadcastable dimensions pair` on `Multiply`). Every lowered module
     (`_NPULinear`, `_NPUGatedMLP`, `_NPURMSNorm`, `_NPUEmbedding`) is strictly
     row-independent: `f(x)[r] == f(x[r:r+1])`. So when the quiet dynamic probe
     is refused at `to(device.npu)`, the module compiles static `batch=1` once
-    (`shape_mode == "static-1-row"`), runs `rows == 1` (every KV-cache decode
-    step) in one call, and slices multi-row prefill row-by-row through that
-    same `batch=1` model without recompiling for any prompt length.
+    (`shape_mode == "static-block"`, `STATIC_ROW_BLOCK` rows, #468), runs up to
+    that many rows (every KV-cache decode step, padded) in one call, and runs
+    longer prefill in padded blocks through that same model without
+    recompiling for any prompt length.
     """
     import copy
 
@@ -630,10 +631,10 @@ def test_a_device_that_refuses_the_dynamic_axis_reuses_the_static_one_row_model(
         after = intelnpu._compile_counters()["lowered"]
         fake_after = len(_all_compiled())
     modules = _lowered_modules(model)
-    assert report["shape_modes"] == {"static-1-row": len(modules)}, report["shape_modes"]
+    assert report["shape_modes"] == {"static-block": len(modules)}, report["shape_modes"]
     assert len(report["shape_fallbacks"]) == len(modules), report["shape_fallbacks"]
     path, why = report["shape_fallbacks"][0]
-    assert "dynamic" in why and "GENERAL_ERROR" in why and "static 1-row" in why, why
+    assert "dynamic" in why and "GENERAL_ERROR" in why and "static block" in why, why
     # Every dynamic probe ran with quiet=True so OpenVINO's native stderr logger
     # does not dump [ERROR] lines on an intentional probe.
     assert ov.quiet_compiles == len(modules), (ov.quiet_compiles, len(modules))
@@ -641,10 +642,10 @@ def test_a_device_that_refuses_the_dynamic_axis_reuses_the_static_one_row_model(
     assert after == before, (before, after)
     assert fake_after == fake_before == len(modules), (fake_before, fake_after, len(modules))
     assert all(m.compiles == 1 for m in modules), [m.compiles for m in modules]
-    assert all(h["rows"] == 1 for h in _all_compiled()), [h["rows"] for h in _all_compiled()]
+    assert all(h["rows"] == intelnpu.STATIC_ROW_BLOCK for h in _all_compiled()), [h["rows"] for h in _all_compiled()]
     texts = [str(w.message) for w in caught]
     assert not any("recompile" in t for t in texts), texts
-    print(f"ok   npufuse: a refused dynamic axis falls back to static-1-row "
+    print(f"ok   npufuse: a refused dynamic axis falls back to static-block "
           f"(quiet probes={ov.quiet_compiles}, {after - before} recompiles across "
           f"prompt lengths 3/5/9 and KV-cache decode) (dispatch; the NPU is faked)")
 
@@ -1146,7 +1147,7 @@ def test_a_dynamic_model_that_returns_wrong_numbers_is_caught_at_compile_and_not
     (`shape_mode == "dynamic"`) and every projection returned zeros. Now the
     first compile runs a fixed probe through the dynamic model, compares it with
     the module's own f16 weights computed on the host, and on a mismatch falls
-    back to static-1-row with the reason named, so the output agrees.
+    back to static-block with the reason named, so the output agrees.
     """
     torch.manual_seed(0)
     ref = torch.nn.Linear(32, 48, bias=False)
@@ -1156,12 +1157,12 @@ def test_a_dynamic_model_that_returns_wrong_numbers_is_caught_at_compile_and_not
         got = leaf(x)
         want = ref(x)
     rel = ((got - want).abs().max() / want.abs().max()).item()
-    assert leaf.shape_mode == "static-1-row", leaf.shape_mode
+    assert leaf.shape_mode == "static-block", leaf.shape_mode
     assert leaf.shape_fallback_reason and "wrong numbers" in leaf.shape_fallback_reason, \
         leaf.shape_fallback_reason
     assert rel < 1e-2, rel
     print(f"ok   npufuse: a dynamic model that returns zeros is caught at compile "
-          f"and replaced by static-1-row (rel={rel:.2e}) (dispatch; the NPU is faked)")
+          f"and replaced by static-block (rel={rel:.2e}) (dispatch; the NPU is faked)")
 
 
 def test_a_model_on_a_device_whose_dynamic_models_return_zeros_still_generates_cpu_tokens():
@@ -1180,7 +1181,7 @@ def test_a_model_on_a_device_whose_dynamic_models_return_zeros_still_generates_c
         with torch.no_grad():
             got = model.generate(ids, max_new_tokens=4, do_sample=False, pad_token_id=0)
     modes = model.torchnative_offload["shape_modes"]
-    assert set(modes) == {"static-1-row"}, modes
+    assert set(modes) == {"static-block"}, modes
     assert torch.equal(want, got), (want.tolist(), got.tolist())
     print(f"ok   npufuse: with zero-returning dynamic models every leaf fell back "
           f"({modes}) and generate() matched the CPU tokens (dispatch; the NPU is faked)")
@@ -1195,6 +1196,52 @@ def test_a_dynamic_model_that_computes_is_kept():
         leaf(torch.randn(1, 3, 32))
     assert leaf.shape_mode == "dynamic", (leaf.shape_mode, leaf.shape_fallback_reason)
     print("ok   npufuse: a dynamic model that computes is kept (dispatch; the NPU is faked)")
+
+
+def test_a_static_module_makes_one_infer_per_row_block_not_per_row():
+    """FAKED RUNTIME (dispatch): #468. Qwen3's q_norm/k_norm see one row per head.
+
+    s4 (2026-12-01, Qwen3-0.6B on the Intel NPU): 869 infers per decode step
+    for 253 modules, because the static fallback ran one infer per row and
+    q_norm/k_norm get 16 and 8 rows (heads) per token. One static block model
+    serves up to `STATIC_ROW_BLOCK` rows in one infer (padded), and longer
+    inputs in ceil(rows / block) infers, with the same numbers.
+    """
+    torch.manual_seed(468)
+    block = intelnpu.STATIC_ROW_BLOCK
+    head_dim = 8
+
+    class HeadNorm(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.rand(head_dim) + 0.5)
+            self.variance_epsilon = 1e-6
+
+        def forward(self, x):
+            var = x.pow(2).mean(-1, keepdim=True)
+            return self.weight * (x * torch.rsqrt(var + self.variance_epsilon))
+
+    ref = HeadNorm()
+    ov = _RefusingOpenVINO()
+    leaf = intelnpu._NPURMSNorm.from_torch(ref, core=ov)
+    cases = [((1, 1, 16, head_dim), 1), ((1, 1, 8, head_dim), 1),
+             ((1, 1, 1, head_dim), 1), ((1, 3, 16, head_dim), -(-48 // block)),
+             ((1, 27, head_dim), -(-27 // block))]
+    for shape, want_infers in cases:
+        x = torch.randn(*shape)
+        before = ov.infers
+        with torch.no_grad():
+            got = leaf(x)
+            want = ref(x)
+        made = ov.infers - before
+        assert made == want_infers, (shape, made, want_infers)
+        assert tuple(got.shape) == tuple(shape), (got.shape, shape)
+        rel = float((got - want).abs().max()) / float(want.abs().max())
+        assert rel <= 2e-3, (shape, rel)
+    assert leaf.shape_mode == "static-block", leaf.shape_mode
+    assert leaf.compiles == 1, leaf.compiles
+    print(f"ok   npufuse: a static module makes one infer per {block}-row block "
+          f"(16 and 8 head rows -> 1 infer each, 1 compile) (dispatch; the NPU is faked)")
 
 if __name__ == "__main__":
     failures = 0
