@@ -57,7 +57,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pinned (#460): `ubuntu-latest` moved to 26.04, whose NVIDIA repository
+    # has no cuda-toolkit-12-6 (run 46347066658, "Unable to locate package").
+    runs-on: ubuntu-24.04
     name: linux-x86_64 cuda (build only, no GPU)
 
     env:
@@ -426,12 +428,18 @@ jobs:
           EOF
           cat "$HOME/.cargo/config.toml"
 
+      # pwsh, not bash: with vcvars exported rustc takes `link.exe` from PATH,
+      # and in a bash step Git's /usr/bin/link comes first (run 46347066658:
+      # "/usr/bin/link: extra operand").
       - name: Build the CUDA extension (windows)
         working-directory: torchnative/rust/torch_c
+        shell: pwsh
         run: |
-          set -eux
+          $ErrorActionPreference = 'Stop'
+          (Get-Command link.exe).Source
           cargo build --release
-          ls -la target/release/_C.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item target\release\_C.dll
 
       - name: The cuda feature really is in the graph (windows)
         working-directory: torchnative/rust/torch_c
@@ -490,6 +498,10 @@ jobs:
           TORCHNATIVE_SHIM_FEATURES: none
         run: |
           set -eux
+          # install_shim.sh runs cargo build again, in bash: MSVC's link.exe
+          # first, ahead of Git's /usr/bin/link (see the build step).
+          export PATH="$(cygpath -u "$VCToolsInstallDir")bin/Hostx64/x64:$PATH"
+          command -v link
           PYTHON=python bash scripts/vendor/install_shim.sh
           ls -la torchnative/python/torch/_C.pyd
 

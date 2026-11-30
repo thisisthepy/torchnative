@@ -588,6 +588,26 @@ def test_the_windows_cuda_job_is_native_msvc_on_a_free_runner_and_links_windows_
 
 
 
+def test_the_cuda_jobs_cannot_be_moved_by_a_runner_image_or_hidden_by_git_s_link():
+    """Two failures of run 46347066658 (b-re-w fork), each pinned so it cannot recur.
+
+    Linux: `ubuntu-latest` became 26.04, whose NVIDIA repository has no
+    `cuda-toolkit-12-6` ("Unable to locate package", exit 100), so the job pins
+    `ubuntu-24.04`. Windows: with vcvars exported, rustc takes `link.exe` from
+    PATH, and in a bash step Git's `/usr/bin/link` came first ("/usr/bin/link:
+    extra operand"). So the cargo build runs in pwsh, and the bash step that
+    builds again (install_shim.sh) puts MSVC's own tools directory first.
+    """
+    jobs = _workflow_jobs()
+    assert re.search(r"(?m)^    runs-on: ubuntu-24\.04$", jobs["build"]), "linux job not pinned to 24.04"
+    steps = re.split(r"\n      - ", jobs["build-windows"])
+    build = next(s for s in steps if s.startswith("name: Build the CUDA extension (windows)\n"))
+    assert "shell: pwsh" in build, build
+    shim = next(s for s in steps if s.startswith("name: Install the CUDA shim into the vendored tree (windows)\n"))
+    assert "VCToolsInstallDir" in shim and "bin/Hostx64/x64" in shim, shim
+
+
+
 def test_the_gpu_procedure_is_windows_native_with_wheel_runtime_dlls():
     """docs/devices/CUDA.md section 6 is Windows native (#460; owner, relayed 2026-11-30).
 
