@@ -43,6 +43,12 @@ SHAPES = [
     ("decode b1 kv20 nomask", 1, 9, 3, 1, 20, 64, None),
     ("packed b1 q4 kv300 (1,1,l,s)", 1, 9, 3, 4, 300, 64, "11ls"),
     ("decode b4 kv74 repeated heads", 4, 9, 9, 1, 74, 64, "b11s"),
+    # Prefill, which the kernel takes since #466 (no row limit): the cost of
+    # row invariance against the general path's blocked GEMMs.
+    ("prefill b1 q24 kv24 (1,1,l,s)", 1, 9, 3, 24, 24, 64, "11ls"),
+    ("prefill b1 q128 kv128 (1,1,l,s)", 1, 9, 3, 128, 128, 64, "11ls"),
+    ("prefill b1 q512 kv512 (1,1,l,s)", 1, 9, 3, 512, 512, 64, "11ls"),
+    ("prefill b1 q2048 kv2048 (1,1,l,s)", 1, 9, 3, 2048, 2048, 64, "11ls"),
 ]
 
 

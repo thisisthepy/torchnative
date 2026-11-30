@@ -61,24 +61,26 @@
 //! `float32`). A fully masked row answers NaN as the general path does.
 //!
 //! **What takes this path.** Query, key and value rank 4, `float32`, on the
-//! CPU, with the head dimension contiguous (stride 1), `1 <= q_len <=
-//! MAX_QUERY_ROWS`, key length and head dimension at least 1, the query head
+//! CPU, with the head dimension contiguous (stride 1), any `q_len >= 1`
+//! (#466: no row limit), key length and head dimension at least 1, the query head
 //! count a multiple of the key/value head count, no dropout, and either a
 //! mask that is `None` or a rank-4 `float32` CPU tensor whose every dimension
 //! is 1 or the full extent with its last dimension contiguous, or `is_causal`
 //! with no mask (both together is upstream's error, left to the general
 //! path). The causal rule is upstream's upper-left-aligned one, key `j` of
 //! row `i` masked when `j > i`, applied as the `-inf` entry an explicit
-//! `where(tril, 0.0, -inf)` mask would add, so a prefill of up to
-//! `MAX_QUERY_ROWS` rows answers the same bits whether transformers passes
+//! `where(tril, 0.0, -inf)` mask would add, so a prefill answers the same bits whether transformers passes
 //! `is_causal` (eager, the mask skipped) or the explicit mask it builds under
 //! Dynamo tracing (run 44913474385: `tests/export/test_compile_qwen3_decode.py`
 //! found the two paths one ulp apart when only the second took this kernel).
-//! Everything else continues to the general path unchanged. Routed only where candle's matmul is the `gemm` crate (every
-//! non-Apple build): on an Accelerate build the general path's matmuls are
-//! `sgemm` and `tests/_support/test_shim.py` holds that path to a measured
-//! 1e-6 of upstream's Accelerate-backed answer, a bound this kernel was not
-//! measured against. The reference kernel (`crate::flash`), when switched on,
+//! Everything else continues to the general path unchanged. Routed on every
+//! build, Accelerate and MKL included, with no row limit (#466, Gemstone's
+//! "CPU SDPA batch-invariant"): the general path's batched GEMMs (`gemm`,
+//! `sgemm` or MKL) change a row's bits with the batch, the key length and the
+//! query row count, so a continuous-batching server answered one request
+//! differently depending on what shared its call. This kernel's rows do not.
+//! The cost is speed on long prefills, where blocked GEMMs are faster; it is
+//! measured by `tests/bench/bench_sdpa_decode.py`. The reference kernel (`crate::flash`), when switched on,
 //! keeps its path.
 //!
 //! **Counters, because a faster answer is not evidence this ran** (AGENTS.md
@@ -91,11 +93,6 @@ use candle_core::{CpuStorage, Device, DType, Storage, Tensor};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-
-/// The most query rows per head this kernel takes. Decode is 1 per
-/// sequence, a packed continuous batch a handful; above this the general
-/// path's blocked GEMMs are the better shape.
-pub const MAX_QUERY_ROWS: usize = 8;
 
 /// Partial sums of the dot product over the head dimension: one AVX2
 /// register of `f32`, two NEON registers. Part of the stated arithmetic.
@@ -125,9 +122,10 @@ pub fn apply_env() {
     }
 }
 
-/// Is this kernel routed on this build? See the module docs.
+/// Is this kernel routed on this build? On every build since #466; kept as
+/// a function so the counters and callers keep one answer to ask.
 pub fn routed() -> bool {
-    !candle_core::utils::has_accelerate() && !candle_core::utils::has_mkl()
+    true
 }
 
 /// A rank-4 `float32` operand read in place: `data[b * s0 + h * s1 + r * s2 + d]`.
@@ -193,7 +191,7 @@ pub fn try_attend(
     if b == 0 || h == 0 || l == 0 || d == 0 || s == 0 || hk == 0 {
         return None;
     }
-    if l > MAX_QUERY_ROWS || kb != b || vb != b || vhk != hk || vs != s || kd != d || vd != d || h % hk != 0 {
+    if kb != b || vb != b || vhk != hk || vs != s || kd != d || vd != d || h % hk != 0 {
         return None;
     }
     let (qs, ks, vs_) = (q.layout().stride(), k.layout().stride(), v.layout().stride());
@@ -465,8 +463,7 @@ fn rows<const FMA: bool>(p: &Problem<'_>, row_start: usize, row_end: usize) {
 
 /// `_C._sdpa_decode_counters()`: the runtime answer to "did the decode
 /// attention take this kernel, and was it split?" Process-wide, never reset:
-/// a test takes a bracket. `routed` is false on a BLAS build, where `calls`
-/// stays 0 by construction.
+/// a test takes a bracket. `routed` is true on every build since #466.
 #[pyfunction]
 #[pyo3(name = "_sdpa_decode_counters")]
 fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -478,7 +475,6 @@ fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
     d.set_item("threaded_calls", THREADED_CALLS.load(Ordering::Relaxed))?;
     d.set_item("threads", candle_core::utils::barrier_pool().n_workers() + 1)?;
     d.set_item("thread_madds", THREAD_MADDS.load(Ordering::Relaxed))?;
-    d.set_item("max_query_rows", MAX_QUERY_ROWS)?;
     d.set_item("lanes", LANES)?;
     d.set_item("simd", simd_name())?;
     Ok(d.into_any().unbind())

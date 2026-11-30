@@ -9,7 +9,7 @@ operands in place and fuses the row, and this file pins:
 
   * *routing*: `_C._sdpa_decode_counters()` says whether the path is routed on
     this build, and the decode shapes take it exactly when claimed (`float32`,
-    CPU, 1 to 8 query rows, a mask that is None or rank 4 with every axis 1 or
+    CPU, any number of query rows, a mask that is None or rank 4 with every axis 1 or
     full, or `is_causal` with no mask) and not otherwise, counted, never
     inferred from speed;
   * *the causal rule*: `is_causal` answers the same bits as the explicit
@@ -27,8 +27,9 @@ operands in place and fuses the row, and this file pins:
     general path's answer is within the same bound of the kernel's;
   * *a fully masked row* answers NaN, as the general path does.
 
-On a build where the kernel is not routed (Accelerate, MKL), the routing test
-asserts that nothing took it and the kernel-only tests skip by name.
+The kernel is routed on every build, Accelerate and MKL included, and takes
+any number of query rows (#466): it is the path whose rows do not depend on
+what else shares the call, which a continuous-batching server needs.
 
 What this file cannot find: speed. Whether the kernel is faster is the
 bench's claim (`tests/bench/bench_sdpa_decode.py`), measured in CI, alone.
@@ -229,13 +230,15 @@ _SHAPES = (
 def test_counters_name_the_build():
     c = _counters()
     for key in ("built", "routed", "enabled", "calls", "threaded_calls", "threads",
-                "thread_madds", "max_query_rows", "lanes", "simd"):
+                "thread_madds", "lanes", "simd"):
         assert key in c, (key, c)
     assert c["built"] is True
-    assert isinstance(c["routed"], bool) and isinstance(c["enabled"], bool)
+    assert c["routed"] is True, "routed on every build (#466)"
+    assert isinstance(c["enabled"], bool)
+    assert "max_query_rows" not in c, "no row limit (#466)"
     assert c["calls"] >= c["threaded_calls"] >= 0
     assert c["threads"] >= 1
-    assert c["max_query_rows"] == 8 and c["lanes"] == 8
+    assert c["lanes"] == 8
     assert isinstance(c["simd"], str) and c["simd"]
     print(f"    sdpa_decode: routed={c['routed']} enabled={c['enabled']} threads={c['threads']} "
           f"thread_madds={c['thread_madds']} simd={c['simd']}")
@@ -252,6 +255,8 @@ def test_the_decode_shape_takes_the_kernel_exactly_when_claimed():
     claimed = [
         ("batch 4 decode, no mask", lambda: _run_case(_case((4, 9, 3, 1, 74, 64)))),
         ("packed batch, (1,1,l,s) mask", lambda: _run_case(_case((1, 9, 3, 4, 300, 64), mask_kind="11ls"))),
+        ("nine query rows", lambda: _run_case(_case((1, 2, 2, 9, 16, 32)))),
+        ("a 64-row prefill, (1,1,l,s) mask", lambda: _run_case(_case((1, 4, 2, 64, 64, 32), mask_kind="11ls"))),
         ("eight rows, full mask", lambda: _run_case(_case((2, 4, 4, 8, 16, 32), mask_kind="bhls"))),
         ("transposed query view", lambda: (lambda cc: _sdpa(
             _transpose12(_dense(cc["qf"], (1, 1, 9, 64))), cc["k"], cc["v"]))(_case((1, 9, 3, 1, 30, 64)))),
@@ -260,7 +265,6 @@ def test_the_decode_shape_takes_the_kernel_exactly_when_claimed():
             _case((1, 2, 2, 4, 4, 16)))),
     ]
     not_claimed = [
-        ("nine query rows", lambda: _run_case(_case((1, 2, 2, 9, 16, 32)))),
         ("is_causal with a mask (upstream's error case)", lambda: (lambda cc: _sdpa(cc["q"], cc["k"], cc["v"], cc["mt"], None, True))(
             _case((1, 2, 2, 4, 4, 16), mask_kind="11ls"))),
         ("float64", lambda: (lambda cc: _sdpa(_dense(cc["qf"], (1, 2, 1, 8), _C.float64),
