@@ -123,6 +123,41 @@ def test_vendor_torch_runs_without_rsync_on_path():
     assert not (out / "torch-9.9.9.dist-info" / "RECORD").exists(), text
 
 
+def test_the_fallback_hands_excludes_past_msys_path_conversion():
+    """Fork run 46418481578 (Git bash, windows-2022) stopped at
+    `unanchored exclude 'C:/Program Files/Git/federated/'`: MSYS rewrote the
+    separate argument `/federated/` into a Windows path. The wrapper must pass
+    each exclude joined as `--exclude=/x` and name that prefix in
+    MSYS2_ARG_CONV_EXCL, so excludes are left alone while SRC/ and DEST/ (real
+    paths) are still converted. This records what the wrapper hands Python; it
+    cannot run MSYS itself, the windows CI job does."""
+    if sys.platform == "win32":
+        print("SKIP test_the_fallback_hands_excludes_past_msys_path_conversion: needs a POSIX recorder")
+        return
+    import re
+    text = (ROOT / "scripts" / "vendor" / "vendor_torch.sh").read_text()
+    body = re.search(r"^sync_tree\(\) \{\n.*?^\}\n", text, re.S | re.M).group(0)
+    base = SCRATCH / "msys"
+    shutil.rmtree(base, ignore_errors=True)
+    base.mkdir(parents=True)
+    rec = base / "rec.sh"
+    rec.write_text('#!/bin/sh\necho "CONV_EXCL=$MSYS2_ARG_CONV_EXCL" > "$REC_OUT"\nshift\nfor a in "$@"; do echo "ARG=$a" >> "$REC_OUT"; done\n')
+    rec.chmod(0o755)
+    script = base / "call.sh"
+    script.write_text("repo=x\n" + body + "sync_tree -a --delete --exclude '/federated/' --exclude '*.so' /s/ /d/\n")
+    out = base / "out.txt"
+    env = {"PATH": "/nonexistent", "PYTHON": str(rec), "REC_OUT": str(out)}
+    rc = subprocess.run([shutil.which("sh"), str(script)], env=env).returncode
+    assert rc == 0, rc
+    lines = out.read_text().splitlines()
+    args = [l[4:] for l in lines if l.startswith("ARG=")]
+    assert "--exclude=/federated/" in args and "--exclude=*.so" in args, args
+    assert "/federated/" not in args, f"an exclude is still a separate, convertible argument: {args}"
+    assert args[-2:] == ["/s/", "/d/"], args
+    excl = [l for l in lines if l.startswith("CONV_EXCL=")][0][len("CONV_EXCL="):]
+    assert "--exclude=" in excl.split(";"), excl
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(list(globals().items())):

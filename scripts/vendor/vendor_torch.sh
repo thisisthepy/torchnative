@@ -71,7 +71,26 @@ sync_tree() {
         echo "vendor_torch.sh: neither rsync nor a working python3/python on PATH (set PYTHON)" >&2
         exit 1
     fi
-    "$py" "$repo/scripts/vendor/sync_tree.py" "$@"
+    # Git bash (MSYS) rewrites an argument that looks like a POSIX path into a
+    # Windows one, so a separate `/federated/` reached Python as
+    # `C:/Program Files/Git/federated/` (fork run 46418481578). Join each
+    # exclude as `--exclude=PATTERN` and exempt that prefix from conversion;
+    # SRC/ and DEST/ are real paths and are still converted.
+    n=$#
+    i=0
+    while [ "$i" -lt "$n" ]; do
+        a=$1
+        shift
+        i=$((i + 1))
+        if [ "$a" = "--exclude" ]; then
+            a="--exclude=$1"
+            shift
+            i=$((i + 1))
+        fi
+        set -- "$@" "$a"
+    done
+    MSYS2_ARG_CONV_EXCL="--exclude=${MSYS2_ARG_CONV_EXCL:+;$MSYS2_ARG_CONV_EXCL}" \
+        "$py" "$repo/scripts/vendor/sync_tree.py" "$@"
 }
 
 mkdir -p "$dest"
