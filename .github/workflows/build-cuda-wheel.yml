@@ -326,3 +326,184 @@ jobs:
           on a machine with an NVIDIA GPU.
           ================================================================
           EOF
+
+  # ------------------------------------------------------------ windows (#460)
+  # Windows native, owner's decision relayed by the leader on 2026-11-30 ("WSL2는
+  # 쓰지 않는다. torchnative CUDA는 Windows 네이티브로 한다").
+  #
+  # MSVC on windows-latest, not cargo-xwin from Linux. Agent's choice, the reason:
+  # nvcc on Windows only accepts cl.exe as its host compiler, and candle-kernels
+  # runs nvcc at build time for its statically compiled moe/mmq kernels, so a
+  # Linux host has nothing that can compile them for Windows. cudarc and
+  # candle-kernels also link the toolkit's Windows import libraries
+  # (`lib/x64/*.lib`), which only the Windows installer lays out. The project's
+  # Windows gate job (test.yml `windows`, #81) already builds `_C.dll` this way.
+  #
+  # Same claim as the Linux job: THE RUNNER HAS NO GPU, and this is a BUILD
+  # CLAIM ONLY. The DLL imports nvcuda.dll and the CUDA runtime DLLs at load
+  # time, so it is a separate wheel variant: on a PC without them `import
+  # torch` from this wheel fails, and the CPU wheel never carries it
+  # (docs/devices/CUDA.md section 3).
+  build-windows:
+    runs-on: windows-latest
+    name: windows-x86_64 cuda (build only, no GPU)
+    timeout-minutes: 120
+    env:
+      CUDA_COMPUTE_CAP: ${{ inputs.compute_cap || '75' }}
+      PYTHON_VERSION: "3.13"
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: What we are standing on
+        run: |
+          echo "=============================================================="
+          echo "THIS RUNNER HAS NO GPU. This job is a BUILD CLAIM ONLY."
+          echo "=============================================================="
+          nvidia-smi || echo "no GPU here, as expected"
+
+      # NVIDIA's network installer with named sub-packages only: the compiler,
+      # the runtime and the three math/JIT libraries cudarc links, with their
+      # import libraries. No driver package is named, so none is installed.
+      - name: Install the CUDA toolkit (sub-packages, no driver)
+        shell: pwsh
+        env:
+          CUDA_VERSION: ${{ inputs.cuda_version || '12.6.0' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $env:CUDA_VERSION
+          $mm = ($v -split '\.')[0..1] -join '.'
+          $url = "https://developer.download.nvidia.com/compute/cuda/$v/network_installers/cuda_${v}_windows_network.exe"
+          Invoke-WebRequest $url -OutFile cuda_installer.exe
+          $pk = @('nvcc','cudart','cublas','cublas_dev','curand','curand_dev','nvrtc','nvrtc_dev','thrust') | ForEach-Object { "${_}_$mm" }
+          $p = Start-Process -Wait -PassThru -FilePath .\cuda_installer.exe -ArgumentList (@('-s') + $pk)
+          if ($p.ExitCode -ne 0) { throw "cuda installer exit $($p.ExitCode)" }
+          $home_ = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$mm"
+          if (-not (Test-Path "$home_\bin\nvcc.exe")) { throw "no nvcc.exe under $home_" }
+          "CUDA_PATH=$home_" | Out-File -Append $env:GITHUB_ENV -Encoding utf8
+          "CUDA_HOME=$home_" | Out-File -Append $env:GITHUB_ENV -Encoding utf8
+          "$home_\bin" | Out-File -Append $env:GITHUB_PATH -Encoding utf8
+
+      # nvcc needs cl.exe on PATH. The VS that windows-latest ships is found
+      # with vswhere and its vcvars64 environment is exported, so no
+      # third-party action is involved.
+      - name: MSVC environment for nvcc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $bat = "$vs\VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { "$($matches[1])=$($matches[2])" | Out-File -Append $env:GITHUB_ENV -Encoding utf8 }
+          }
+
+      - name: The toolkit and the host compiler answer
+        run: |
+          set -eux
+          nvcc --version
+          nvcc --version | sed -n '4p'
+          where cl
+          ls "$CUDA_PATH/lib/x64"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+
+      - name: Turn the cuda cfg on for every cargo invocation in this job
+        run: |
+          set -eux
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'EOF'
+          [target.x86_64-pc-windows-msvc]
+          rustflags = ["--cfg", "torch_c_cuda"]
+          EOF
+          cat "$HOME/.cargo/config.toml"
+
+      - name: Build the CUDA extension (windows)
+        working-directory: torchnative/rust/torch_c
+        run: |
+          set -eux
+          cargo build --release
+          ls -la target/release/_C.dll
+
+      - name: The cuda feature really is in the graph (windows)
+        working-directory: torchnative/rust/torch_c
+        run: |
+          set -eux
+          cargo tree -e features --target x86_64-pc-windows-msvc > "$RUNNER_TEMP/tree.txt"
+          grep -q "candle-core feature \"cuda\"" "$RUNNER_TEMP/tree.txt"
+          grep -q "cudarc" "$RUNNER_TEMP/tree.txt"
+
+      # The Windows names, read from the DLL's import table.
+      - name: What the artefact needs at load time (windows)
+        working-directory: torchnative/rust/torch_c
+        run: |
+          set -eux
+          readobj="$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-readobj.exe"
+          "$readobj" --coff-imports target/release/_C.dll | grep -i "Name: .*\.dll" | sort -u | tee "$RUNNER_TEMP/needed-windows.txt"
+          for lib in nvcuda.dll cudart64_12.dll cublas64_12.dll; do
+            grep -qi "$lib" "$RUNNER_TEMP/needed-windows.txt" \
+              || { echo "expected $lib in the import table; docs/devices/CUDA.md section 3 is wrong for Windows"; exit 1; }
+          done
+
+      - name: Stage the CUDA shim for upload (windows)
+        working-directory: torchnative/rust/torch_c
+        run: |
+          set -eux
+          d="$RUNNER_TEMP/cuda-shim-windows"
+          mkdir -p "$d"
+          cp target/release/_C.dll "$d/_C.pyd"
+          cp "$RUNNER_TEMP/needed-windows.txt" "$d/needed.txt"
+          echo "CUDA_COMPUTE_CAP=$CUDA_COMPUTE_CAP" > "$d/build-info.txt"
+          echo "commit=$GITHUB_SHA" >> "$d/build-info.txt"
+          sha256sum "$d/_C.pyd" | tee -a "$d/build-info.txt"
+
+      - name: Upload the CUDA shim (windows, built, never run here)
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-shim-windows-sm${{ env.CUDA_COMPUTE_CAP }}
+          path: |
+            ${{ runner.temp }}/cuda-shim-windows/_C.pyd
+            ${{ runner.temp }}/cuda-shim-windows/needed.txt
+            ${{ runner.temp }}/cuda-shim-windows/build-info.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      # Packaging, UNTESTED on a hosted runner at the time of writing, as for
+      # the Linux job.
+      - name: Vendor the upstream tree the wheel packages (windows)
+        run: |
+          set -eux
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          SRC=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+          TORCHNATIVE_TORCH_SRC="$SRC" sh scripts/vendor/vendor_torch.sh
+
+      - name: Install the CUDA shim into the vendored tree (windows)
+        env:
+          TORCHNATIVE_SHIM_FEATURES: none
+        run: |
+          set -eux
+          PYTHON=python bash scripts/vendor/install_shim.sh
+          ls -la torchnative/python/torch/_C.pyd
+
+      - name: Build the wheel (windows)
+        run: |
+          set -eux
+          python -m pip install build setuptools wheel packaging
+          python scripts/wheel/build.py
+          ls -la dist/
+
+      - name: Upload the CUDA wheel (windows, built, never run here)
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-wheel-windows-sm${{ env.CUDA_COMPUTE_CAP }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 14

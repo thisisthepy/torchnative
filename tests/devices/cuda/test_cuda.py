@@ -513,33 +513,31 @@ def test_the_cuda_workflow_claims_a_build_and_not_a_computation():
         "must set it or it cannot build at all")
 
 
-def test_the_cuda_workflow_uploads_what_it_built():
-    """The shim and the wheel leave the runner, or no GPU machine can test them (#458).
-
-    The device procedure (docs/devices/CUDA.md section 6) needs this build on a
-    machine with a GPU and no nvcc. So the workflow uploads `_C.abi3.so` with its
-    readelf NEEDED list right after the build step, before the packaging steps
-    (which this file's workflow calls untested), so a packaging failure cannot
-    lose the artefact. It then uploads the wheel. Both refuse an empty upload,
-    and both carry the compute capability in the name, because the .so runs on
-    nothing older than the capability it was built for.
-    """
+def _workflow_jobs():
+    """{job id: its text}, split at the two-space job keys under `jobs:`."""
     yml = _read(WORKFLOW)
-    steps = re.split(r"\n      - ", yml)
+    body = yml[yml.index("\njobs:\n") + len("\njobs:\n"):]
+    parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\n", "\n" + body)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def _check_uploads(job, build_name, shim_file):
+    steps = re.split(r"\n      - ", job)
     uploads = [s for s in steps if "actions/upload-artifact@" in s]
     assert len(uploads) == 2, f"expected two upload steps, found {len(uploads)}"
     shim, wheel = uploads
-    assert "_C.abi3.so" in shim and "needed" in shim.lower(), shim
+    assert shim_file in shim and "needed" in shim.lower(), shim
     assert "dist/*.whl" in wheel, wheel
     for step in uploads:
         assert "if-no-files-found: error" in step, step
-        assert "compute_cap" in step or "CUDA_COMPUTE_CAP" in step, step
+        assert "CUDA_COMPUTE_CAP" in step, step
+
     def at(pred, what):
         found = [i for i, s in enumerate(steps) if pred(s)]
         assert len(found) == 1, f"expected exactly one step for {what}, found {len(found)}"
         return found[0]
 
-    built = at(lambda s: s.startswith("name: Build the CUDA extension"), "the build")
+    built = at(lambda s: s.startswith(f"name: {build_name}\n"), build_name)
     vendor = at(lambda s: s.startswith("name: Vendor the upstream tree"), "vendoring")
     packed = at(lambda s: s.startswith("name: Build the wheel"), "the wheel")
     up_shim, up_wheel = (steps.index(u) for u in uploads)
@@ -547,6 +545,81 @@ def test_the_cuda_workflow_uploads_what_it_built():
         "the shim upload must follow the build and precede the untested packaging",
         built, up_shim, vendor)
     assert packed < up_wheel, ("the wheel upload must follow the wheel", packed, up_wheel)
+
+
+def test_the_cuda_workflow_uploads_what_it_built():
+    """The shim and the wheel leave the runner, or no GPU machine can test them (#458).
+
+    The device procedure (docs/devices/CUDA.md section 6) needs this build on a
+    machine with a GPU and no nvcc. So each job uploads the extension with its
+    load-time dependency list right after the build step, before the packaging
+    steps (which the workflow calls untested), so a packaging failure cannot lose
+    it. It then uploads the wheel. Both refuse an empty upload, and both carry the
+    compute capability in the name, because the kernels run on nothing older.
+    """
+    jobs = _workflow_jobs()
+    _check_uploads(jobs["build"], "Build the CUDA extension", "_C.abi3.so")
+    _check_uploads(jobs["build-windows"], "Build the CUDA extension (windows)", "_C.pyd")
+
+
+def test_the_windows_cuda_job_is_native_msvc_on_a_free_runner_and_links_windows_names():
+    """CUDA on Windows is native (owner, relayed 2026-11-30: no WSL2), #460.
+
+    A free standard runner (`windows-latest`); the MSVC host target, because
+    nvcc on Windows takes only cl.exe as its host compiler; the cfg on that
+    target; the compute capability from the input, so sm_89 can be built; the
+    import table checked for the Windows DLL names; and the same "no GPU, build
+    claim only" wording as the Linux job.
+    """
+    job = _workflow_jobs()["build-windows"]
+    assert re.search(r"(?m)^    runs-on: windows-latest$", job), "not a free standard windows runner"
+    assert "xwin" not in job, "the windows CUDA build is native MSVC, not cargo-xwin"
+    assert "[target.x86_64-pc-windows-msvc]" in job and '"--cfg", "torch_c_cuda"' in job, job[:400]
+    assert "CUDA_COMPUTE_CAP: ${{ inputs.compute_cap" in job
+    assert "vcvars64.bat" in job, "nvcc needs cl.exe on PATH"
+    for dll in ("nvcuda.dll", "cudart64_12.dll", "cublas64_12.dll"):
+        assert dll in job, f"the import table is not checked for {dll}"
+    assert "--coff-imports" in job
+    lowered = job.lower()
+    assert "no gpu" in lowered and "build claim" in lowered
+    assert 'device="cuda"' not in job
+    # No driver from the installer: sub-packages only, and never the driver one.
+    assert "-s" in job and "Display.Driver" not in job
+
+
+
+def test_the_gpu_procedure_is_windows_native_with_wheel_runtime_dlls():
+    """docs/devices/CUDA.md section 6 is Windows native (#460; owner, relayed 2026-11-30).
+
+    No WSL, no toolkit and no nvcc on the tester's PC: the runtime DLLs come
+    from `nvidia-*-cu12` wheels in a venv, installed with uv, and the procedure's
+    Python finds them with `os.add_dll_directory`, because Python 3.8+ does not
+    search PATH for an extension's DLLs.
+    """
+    doc = _read(CUDA_MD)
+    sec = doc[doc.index("## 6. The procedure"):doc.index("### Step 9")]
+    for needed in ("os.add_dll_directory", "nvidia-cuda-runtime-cu12", "nvidia-cublas-cu12",
+                   "nvidia-curand-cu12", "nvidia-cuda-nvrtc-cu12", "uv venv",
+                   "cuda-shim-windows-sm", "nvcuda.dll", "cudart64_12.dll"):
+        assert needed in sec, f"section 6 does not mention {needed}"
+    for gone in ("/usr/lib/wsl", "cargo build", "nvcc --version", "/tmp/stage"):
+        assert gone not in sec, f"section 6 still tells the tester to use {gone}"
+    block = re.search(r"<!-- CUDA_PROCEDURE_PYTHON -->\n```python\n(.*?)```", sec, re.S).group(1)
+    assert block.index("os.add_dll_directory") < block.index("import _C"), (
+        "the DLL directories must be added before _C is imported")
+
+
+def test_only_the_cuda_workflow_turns_the_cuda_cfg_on():
+    """Section 3 on Windows too: the CPU wheels never import a CUDA DLL (#460).
+
+    The cfg is what puts nvcuda.dll and the runtime DLLs in the import table, so
+    it may appear in exactly one workflow, the separate CUDA variant's.
+    """
+    wf = os.path.join(REPO, ".github", "workflows")
+    hits = sorted(n for n in os.listdir(wf)
+                  if n.endswith(".yml") and "torch_c_cuda" in _read(os.path.join(wf, n)))
+    assert hits == ["build-cuda-wheel.yml"], hits
+
 
 
 def test_the_gpu_procedure_is_present_and_is_valid_python():
