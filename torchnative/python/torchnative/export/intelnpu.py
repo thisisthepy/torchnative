@@ -1366,6 +1366,11 @@ def load_openvino_c(path: str | None = None) -> ctypes.CDLL:
 _UNSET = object()
 
 
+def _handle(pointer) -> int:
+    """The address behind a `c_void_p` (or a plain int), as a dict key."""
+    return pointer.value if isinstance(pointer, ctypes.c_void_p) else int(pointer)
+
+
 class OpenVINO:
     """A borrowed `ov_core_t` with the few operations this stage needs.
 
@@ -1625,58 +1630,97 @@ class OpenVINO:
         assumed. A mismatch here is a lowering bug (a shape in the IR that is not
         the shape being fed) and it would otherwise show up as garbage numbers.
         """
+        slot = self._slot(compiled)
+        if shape is not None:
+            tensor = slot["in"]
+            dims = tuple(int(d) for d in shape)
+            arr = (ctypes.c_int64 * len(dims))(*dims)
+            self._check(
+                self._lib.ov_tensor_set_shape(
+                    tensor, _Shape(len(dims), ctypes.cast(arr, ctypes.POINTER(ctypes.c_int64)))
+                ),
+                f"ov_tensor_set_shape(input, {list(dims)})",
+            )
+            in_ptr, in_size = self._tensor_view(tensor, "input")
+        else:
+            if "in_view" not in slot:
+                slot["in_view"] = self._tensor_view(slot["in"], "input")
+            in_ptr, in_size = slot["in_view"]
+        if in_size != len(input_bytes):
+            raise IntelNPUExecutionError(
+                f"torchnative intelnpu: the compiled model's input tensor is "
+                f"{in_size} bytes but {len(input_bytes)} were supplied. The IR "
+                f"this module emitted declares a shape that is not the shape being "
+                f"fed to it. Refusing rather than truncating -- a short write here "
+                f"produces numbers that look like an arithmetic error."
+            )
+        ctypes.memmove(in_ptr, input_bytes, in_size)
+        self._check(self._lib.ov_infer_request_infer(slot["request"]), "ov_infer_request_infer")
+        if shape is not None:
+            # A dynamic model's output is reallocated at this call's shape, so
+            # it is fetched fresh after the inference and released again.
+            out = ctypes.c_void_p()
+            self._check(
+                self._lib.ov_infer_request_get_output_tensor(slot["request"], ctypes.byref(out)),
+                "ov_infer_request_get_output_tensor",
+            )
+            try:
+                out_ptr, out_size = self._tensor_view(out, "output")
+                return ctypes.string_at(out_ptr, out_size)
+            finally:
+                self._lib.ov_tensor_free(out)
+        if "out_view" not in slot:
+            slot["out_view"] = self._tensor_view(slot["out"], "output")
+        out_ptr, out_size = slot["out_view"]
+        return ctypes.string_at(out_ptr, out_size)
+
+    def _slot(self, compiled):
+        """The one infer request of `compiled`, with its borrowed input and output
+        tensors, created on the first call and kept until `free_compiled`.
+
+        torchnative #21, s1 on the Intel NPU: decode at 0.84 tok/s against the CPU's
+        7.99, about 4.7 ms per module call, when every call created and freed its
+        own request. A static model's tensors keep one shape, so their data
+        pointers and byte sizes are read once, on the first static call (a
+        dynamic model's tensors have no size until a shape is set). One request per
+        compiled model is safe because a lowered module runs one call at a time.
+        """
+        slots = self.__dict__.setdefault("_slots", {})
+        key = _handle(compiled)
+        slot = slots.get(key)
+        if slot is not None:
+            return slot
         request = ctypes.c_void_p()
         self._check(
             self._lib.ov_compiled_model_create_infer_request(compiled, ctypes.byref(request)),
             "ov_compiled_model_create_infer_request",
         )
+        slot = {"request": request}
         try:
-            tensor = ctypes.c_void_p()
-            self._check(
-                self._lib.ov_infer_request_get_input_tensor(request, ctypes.byref(tensor)),
-                "ov_infer_request_get_input_tensor",
-            )
-            if shape is not None:
-                dims = tuple(int(d) for d in shape)
-                arr = (ctypes.c_int64 * len(dims))(*dims)
-                self._check(
-                    self._lib.ov_tensor_set_shape(
-                        tensor, _Shape(len(dims), ctypes.cast(arr, ctypes.POINTER(ctypes.c_int64)))
-                    ),
-                    f"ov_tensor_set_shape(input, {list(dims)})",
-                )
-            size = ctypes.c_size_t()
-            self._check(
-                self._lib.ov_tensor_get_byte_size(tensor, ctypes.byref(size)),
-                "ov_tensor_get_byte_size(input)",
-            )
-            if size.value != len(input_bytes):
-                raise IntelNPUExecutionError(
-                    f"torchnative intelnpu: the compiled model's input tensor is "
-                    f"{size.value} bytes but {len(input_bytes)} were supplied. The IR "
-                    f"this module emitted declares a shape that is not the shape being "
-                    f"fed to it. Refusing rather than truncating -- a short write here "
-                    f"produces numbers that look like an arithmetic error."
-                )
-            data = ctypes.c_void_p()
-            self._check(self._lib.ov_tensor_data(tensor, ctypes.byref(data)), "ov_tensor_data(input)")
-            ctypes.memmove(data, input_bytes, len(input_bytes))
-            self._check(self._lib.ov_infer_request_infer(request), "ov_infer_request_infer")
-            out = ctypes.c_void_p()
-            self._check(
-                self._lib.ov_infer_request_get_output_tensor(request, ctypes.byref(out)),
-                "ov_infer_request_get_output_tensor",
-            )
-            out_size = ctypes.c_size_t()
-            self._check(
-                self._lib.ov_tensor_get_byte_size(out, ctypes.byref(out_size)),
-                "ov_tensor_get_byte_size(output)",
-            )
-            out_data = ctypes.c_void_p()
-            self._check(self._lib.ov_tensor_data(out, ctypes.byref(out_data)), "ov_tensor_data(output)")
-            return ctypes.string_at(out_data, out_size.value)
-        finally:
-            self._lib.ov_infer_request_free(request)
+            for kind, getter in (("in", "ov_infer_request_get_input_tensor"),
+                                 ("out", "ov_infer_request_get_output_tensor")):
+                tensor = ctypes.c_void_p()
+                self._check(getattr(self._lib, getter)(request, ctypes.byref(tensor)), getter)
+                slot[kind] = tensor
+        except BaseException:
+            self._free_slot(slot)
+            raise
+        slots[key] = slot
+        return slot
+
+    def _tensor_view(self, tensor, what):
+        size = ctypes.c_size_t()
+        self._check(self._lib.ov_tensor_get_byte_size(tensor, ctypes.byref(size)),
+                    f"ov_tensor_get_byte_size({what})")
+        data = ctypes.c_void_p()
+        self._check(self._lib.ov_tensor_data(tensor, ctypes.byref(data)), f"ov_tensor_data({what})")
+        return data, size.value
+
+    def _free_slot(self, slot):
+        for kind in ("in", "out"):
+            if slot.get(kind) is not None:
+                self._lib.ov_tensor_free(slot[kind])
+        self._lib.ov_infer_request_free(slot["request"])
 
     def execution_devices(self, compiled) -> tuple[str, ...]:
         """Read `EXECUTION_DEVICES` off a compiled model. The evidence, not an inference."""
@@ -1690,6 +1734,9 @@ class OpenVINO:
         return parse_execution_devices(self._take_string(value))
 
     def free_compiled(self, compiled) -> None:
+        slot = self.__dict__.get("_slots", {}).pop(_handle(compiled), None)
+        if slot is not None:
+            self._free_slot(slot)
         self._lib.ov_compiled_model_free(compiled)
 
 
