@@ -359,6 +359,7 @@ SUITES = {
     "release/test_sourceroots.py": BOTH,
     "release/test_style.py": BOTH,
     "release/test_toolguard_wheel_staging.py": LOCAL_ONLY,
+    "release/test_vendor_sync.py": BOTH,
     "release/test_wheelmatrix.py": LOCAL_ONLY,
     "training/test_backward10.py": BOTH,
     "training/test_ddp.py": BOTH,
