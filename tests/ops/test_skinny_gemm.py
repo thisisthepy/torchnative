@@ -453,6 +453,35 @@ def test_avx512_path_is_bit_identical_to_avx2_when_the_cpu_has_it():
           f"{avx2['counters']['simd']!r} agree bit for bit on {len(default['digests'])} shapes")
 
 
+def test_neon_body_is_bit_identical_to_the_portable_fma_body():
+    """#464: the explicit NEON body (vfmaq_f32, lanes 0-3 and 4-7 in two
+    registers, several columns per pass) is a different instruction sequence
+    for the portable body's arithmetic, so its bits must be the portable
+    body's. TORCHNATIVE_SKINNY_GEMM_SIMD=portable selects the portable
+    fused body on aarch64. Compared in subprocesses on the worker shapes,
+    which include column and depth tails. Skips by name off arm64.
+
+    It cannot find a slow body. Speed is tests/bench/bench_skinny_mm.py."""
+    import platform
+
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        _skip.skip(f"not arm64 ({platform.machine()}); the NEON body is not built here")
+        return
+    default = _run_worker({})
+    portable = _run_worker({"TORCHNATIVE_SKINNY_GEMM_SIMD": "portable"})
+    split = _run_worker({"TORCHNATIVE_SKINNY_GEMM_THREAD_BYTES": "0",
+                         "TORCHNATIVE_SKINNY_GEMM_SHARE_BYTES": "0"})
+    assert default["counters"]["simd"] == "neon+fma", default["counters"]
+    assert portable["counters"]["simd"] == "portable+fma", portable["counters"]
+    assert default["calls"] > 0 and portable["calls"] > 0, (default["calls"], portable["calls"])
+    for key in default["digests"]:
+        assert default["digests"][key] == portable["digests"][key], (
+            f"{key}: the NEON body and the portable fused body gave different bits")
+        assert split["digests"][key] == portable["digests"][key], (
+            f"{key}: the NEON body with every call split gave different bits")
+    print(f"    skinny_gemm: bodies 'neon+fma' and 'portable+fma' agree bit for bit "
+          f"on {len(default['digests'])} shapes")
+
 def test_thread_policy_is_reported_and_cannot_move_a_bit():
     c = _counters()
     if not c["routed"]:

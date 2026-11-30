@@ -164,8 +164,16 @@ pub const DEFAULT_THREAD_BYTES: usize = 256 * 1024;
 
 /// The default weight size, in bytes, one thread of a split call is given at
 /// least. A call uses `min(threads, bytes / share)` participants, never fewer
-/// than two once it is split. Not measured; see the module docs.
+/// than two once it is split. 128 KiB is not measured (module docs). On
+/// Apple arm64 it is 1 MiB (#464, M1, 4 performance + 4 efficiency cores,
+/// bench_skinny_mm per-step estimate at batch 1, Accelerate in brackets):
+/// 128 KiB 7.47 ms (6.39), 256 KiB 7.80 (6.50), 512 KiB 6.82 (6.39), 1 MiB
+/// 6.03, 6.19, 6.13 (6.69, 6.50, 6.32), 2 MiB 9.48, 9.28. Small calls split
+/// over fewer threads wait less for the slowest one.
+#[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
 pub const DEFAULT_SHARE_BYTES: usize = 128 * 1024;
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub const DEFAULT_SHARE_BYTES: usize = 1024 * 1024;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static THREAD_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_BYTES);
@@ -230,9 +238,12 @@ enum Isa {
     /// x86 without `avx2` + `fma`, or any target with no dedicated body here:
     /// separate multiply and add.
     Baseline,
-    /// aarch64: NEON with fused multiply-add, from the compiler's own
-    /// vectorisation of the portable body.
+    /// aarch64: the explicit NEON body, `columns_neon` (#464).
     Neon,
+    /// aarch64 with `TORCHNATIVE_SKINNY_GEMM_SIMD=portable`: the portable body
+    /// with fused multiply-add, the reference the NEON body's bits are tested
+    /// against.
+    PortableFma,
 }
 
 /// Which body this machine and `TORCHNATIVE_SKINNY_GEMM_SIMD` select. The
@@ -264,6 +275,9 @@ fn isa() -> Isa {
     }
     #[cfg(target_arch = "aarch64")]
     {
+        if SIMD_CEILING.load(Ordering::Relaxed) == 1 {
+            return Isa::PortableFma;
+        }
         return Isa::Neon;
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
@@ -278,6 +292,7 @@ fn simd_name() -> &'static str {
         Isa::Avx512 => "avx512f+dq+fma",
         Isa::Avx2Fma => "avx2+fma",
         Isa::Neon => "neon+fma",
+        Isa::PortableFma => "portable+fma",
         Isa::Baseline => {
             if cfg!(any(target_arch = "x86_64", target_arch = "x86")) {
                 "x86 baseline (separate multiply and add)"
@@ -662,7 +677,9 @@ fn dispatch_rows(
                 Isa::Avx2Fma => unsafe {
                     columns_avx2_fma::<$M>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end)
                 },
-                Isa::Neon => columns::<$M, true>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
+                #[cfg(target_arch = "aarch64")]
+                Isa::Neon => columns_neon_rows::<$M>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
+                Isa::PortableFma => columns::<$M, true>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
                 _ => columns::<$M, false>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
             }
         }};
@@ -781,6 +798,129 @@ unsafe fn columns_avx512<const M: usize>(
             }
         }
         j0 += 4;
+    }
+}
+
+/// The NEON body for `M` rows: how many columns one pass covers, chosen so
+/// the accumulators (`M * C * 2` registers), the rows (`M * 2`) and one
+/// column (2) fit in aarch64's 32 vector registers. Few rows share each row
+/// load across more columns; that matters most at batch 1, where the call is
+/// one weight stream with one multiply-add per weight element.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn columns_neon_rows<const M: usize>(
+    k: usize,
+    n: usize,
+    lhs: &[f32],
+    lhs_rs: usize,
+    rhs: &[f32],
+    rhs_cs: usize,
+    dst: usize,
+    col_start: usize,
+    col_end: usize,
+) {
+    match M {
+        1 | 2 => columns_neon::<M, 4>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
+        3 | 4 => columns_neon::<M, 2>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
+        _ => columns_neon::<M, 1>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
+    }
+}
+
+/// The explicit NEON body (#464). Same arithmetic as `columns` with `FMA`
+/// (module docs): the 8 partial sums of one (row, column) are two
+/// `float32x4_t`, lanes 0-3 and 4-7, so lane `l` still receives products `t`
+/// with `t mod 8 == l` in increasing `t`, one fused multiply-add each
+/// (`vfmaq_f32(acc, a, b)` is `a * b + acc` rounded once, as `mul_add` is).
+/// The depth tail and the reduction (lanes `0..8` added in order) are the
+/// portable code. `C` columns per pass; a range that does not end on a
+/// multiple of `C` repeats its last column in the unused positions and does
+/// not store them.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn columns_neon<const M: usize, const C: usize>(
+    k: usize,
+    n: usize,
+    lhs: &[f32],
+    lhs_rs: usize,
+    rhs: &[f32],
+    rhs_cs: usize,
+    dst: usize,
+    col_start: usize,
+    col_end: usize,
+) {
+    use std::arch::aarch64::*;
+    if col_start >= col_end {
+        return;
+    }
+    let rows: [&[f32]; M] = std::array::from_fn(|i| &lhs[i * lhs_rs..i * lhs_rs + k]);
+    let full = k / LANES * LANES;
+    let last = col_end - 1;
+    let out = dst as *mut f32;
+    let mut j0 = col_start;
+    while j0 < col_end {
+        let cols: [&[f32]; C] = std::array::from_fn(|q| {
+            let j = (j0 + q).min(last);
+            &rhs[j * rhs_cs..j * rhs_cs + k]
+        });
+        // SAFETY: NEON is part of the aarch64 baseline.
+        let zero = unsafe { vdupq_n_f32(0.0) };
+        let mut acc = [[[zero; 2]; C]; M];
+        let mut t = 0;
+        while t < full {
+            // Rows once per step, then one column at a time: every
+            // accumulator still takes one fused multiply-add per step, so the
+            // order per lane is unchanged, and `C` independent columns keep
+            // the multiply-add pipes busy while each chain waits on itself.
+            // SAFETY: `t + LANES <= full <= k` and every slice holds `k` floats.
+            let a: [[float32x4_t; 2]; M] = std::array::from_fn(|i| unsafe {
+                let p = rows[i].as_ptr().add(t);
+                [vld1q_f32(p), vld1q_f32(p.add(4))]
+            });
+            for q in 0..C {
+                // SAFETY: as above.
+                let (c0, c1) = unsafe {
+                    let p = cols[q].as_ptr().add(t);
+                    (vld1q_f32(p), vld1q_f32(p.add(4)))
+                };
+                for i in 0..M {
+                    // SAFETY: NEON is part of the aarch64 baseline.
+                    unsafe {
+                        acc[i][q][0] = vfmaq_f32(acc[i][q][0], a[i][0], c0);
+                        acc[i][q][1] = vfmaq_f32(acc[i][q][1], a[i][1], c1);
+                    }
+                }
+            }
+            t += LANES;
+        }
+        for i in 0..M {
+            for q in 0..C {
+                let j = j0 + q;
+                if j >= col_end {
+                    continue;
+                }
+                let mut lanes = [0f32; LANES];
+                // SAFETY: `lanes` holds 8 floats.
+                unsafe {
+                    vst1q_f32(lanes.as_mut_ptr(), acc[i][q][0]);
+                    vst1q_f32(lanes.as_mut_ptr().add(4), acc[i][q][1]);
+                }
+                // The tail keeps the rule "product t goes to lane t mod LANES".
+                for (l, t) in (full..k).enumerate() {
+                    lanes[l] = rows[i][t].mul_add(cols[q][t], lanes[l]);
+                }
+                let mut s = lanes[0];
+                for l in 1..LANES {
+                    s += lanes[l];
+                }
+                // SAFETY: `dst` is the `m * n` float buffer `try_mm`
+                // allocated, `i < M == m` and `j < col_end <= n`; the caller
+                // guarantees no other thread writes column `j`.
+                unsafe { *out.add(i * n + j) = s };
+            }
+        }
+        j0 += C;
     }
 }
 
