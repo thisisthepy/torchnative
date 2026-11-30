@@ -574,8 +574,32 @@ def _port(pid: int, dims, names: str = "", precision: str = "FP16") -> str:
 #: 'MatMul'): input '0' bounds are '[9223372036854775807, 576]'`. Giving the
 #: row axis an explicit finite bound (`1..2048`) satisfies the frontend's bound
 #: check; any sequence longer than `MAX_DYNAMIC_ROWS` or any device that still
-#: refuses dynamic shapes falls back to the static 1-row model (`static-1-row`).
+#: refuses dynamic shapes falls back to one static row-block model (`static-block`).
 MAX_DYNAMIC_ROWS = 2048
+
+#: Rows of the one static model a module compiles when the device refuses the
+#: dynamic row axis (or returns wrong numbers from it, #457). Inputs run in
+#: blocks of this many rows, the last one zero-padded: one infer per block, not
+#: per row (#468). Qwen3's `q_norm`/`k_norm` see one row per head at decode (16
+#: and 8 on Qwen3-0.6B), so one row per infer made 869 infers per decode step
+#: for 253 modules (tester s4, 2026-12-01). The tester's s3 (2026-11-30) put a
+#: 1024->2048 linear at 0.699/0.620/0.621/0.715 ms per call for 1/8/32/128
+#: rows, so padding a 1-row decode call to 16 rows is not measured to cost more.
+STATIC_ROW_BLOCK = 16
+
+
+def _run_row_blocks(ov, compiled, raw, rows, row_bytes, block=None):
+    """Run `rows` rows of `raw` through a static `block`-row model, zero-padded."""
+    block = STATIC_ROW_BLOCK if block is None else block
+    out = []
+    for start in range(0, rows, block):
+        take = min(block, rows - start)
+        chunk = raw[start * row_bytes:(start + take) * row_bytes]
+        if take < block:
+            chunk = chunk + bytes((block - take) * row_bytes)
+        blob = ov.infer(compiled, chunk)
+        out.append(blob[: take * (len(blob) // block)])
+    return b"".join(out)
 
 #: Rows in the fixed probe a dynamically compiled model must pass before it is
 #: kept (`_NPULinear._dynamic_probe_refusal`). More than one, because the defect
@@ -2165,11 +2189,12 @@ class _NPULinear:
         `MAX_DYNAMIC_ROWS` and this never compiles again. If the device refuses
         it -- `ov_core_compile_model` fails, which `OpenVINO._check` raises as
         `IntelNPUUnavailable` -- the refusal is kept on `shape_fallback_reason`,
-        and this compiles static `batch=1` once (`self.shape_mode = "static-1-row"`).
+        and this compiles one static `STATIC_ROW_BLOCK`-row model once
+        (`self.shape_mode = "static-block"`, #468).
         Because every lowered module here (`_NPULinear`, `_NPUGatedMLP`,
         `_NPURMSNorm`, `_NPUEmbedding`) is strictly row-independent, `forward`
-        reuses that single `batch=1` model for both KV-cache decode (`rows == 1`)
-        and multi-row prefill (`rows > 1`, sliced row-by-row), eliminating
+        reuses that single block model for both KV-cache decode and multi-row
+        prefill (zero-padded blocks of `STATIC_ROW_BLOCK` rows), eliminating
         per-prompt-length recompilations inside `generate()`.
 
         A runtime object that does not declare `dynamic_shapes` takes the
@@ -2185,8 +2210,8 @@ class _NPULinear:
             if batch <= MAX_DYNAMIC_ROWS:
                 return self._compiled[None]
             batch = 1
-        elif self.shape_mode == "static-1-row":
-            batch = 1
+        elif self.shape_mode == "static-block":
+            batch = STATIC_ROW_BLOCK
         if batch in self._compiled:
             return self._compiled[batch]
         if self._ov is None:
@@ -2205,14 +2230,14 @@ class _NPULinear:
                             xml_dyn, self.device_name, blob_w
                         )
                 except IntelNPUUnavailable as exc:
-                    self.shape_mode = "static-1-row"
+                    self.shape_mode = "static-block"
                     self.shape_fallback_refused = True
                     self.shape_fallback_reason = (
                         f"{self.device_name} refused the bounded dynamic row axis "
-                        f"({DYNAMIC_ROWS}), falling back to reusable static 1-row "
-                        f"execution: {exc}"
+                        f"({DYNAMIC_ROWS}), falling back to one reusable static block "
+                        f"of {STATIC_ROW_BLOCK} rows: {exc}"
                     )
-                    batch = 1
+                    batch = STATIC_ROW_BLOCK
                 else:
                     wrong = self._dynamic_probe_refusal(compiled)
                     if wrong is None:
@@ -2221,15 +2246,15 @@ class _NPULinear:
                     free = getattr(self._ov, "free_compiled", None)
                     if free is not None:
                         free(compiled)
-                    self.shape_mode = "static-1-row"
+                    self.shape_mode = "static-block"
                     self.shape_fallback_refused = True
                     self.shape_fallback_reason = (
                         f"{self.device_name} accepted the bounded dynamic row axis "
                         f"({DYNAMIC_ROWS}) but the model returned wrong numbers on "
                         f"a fixed {DYNAMIC_PROBE_ROWS}-row probe ({wrong}), falling "
-                        f"back to reusable static 1-row execution"
+                        f"back to one reusable static block of {STATIC_ROW_BLOCK} rows"
                     )
-                    batch = 1
+                    batch = STATIC_ROW_BLOCK
             else:
                 self.shape_mode = "static-per-length"
                 self.shape_fallback_reason = (
@@ -2315,6 +2340,8 @@ class _NPULinear:
         raw = f16_bytes(x)
         if self.shape_mode == "dynamic" and rows <= MAX_DYNAMIC_ROWS:
             blob = self._ov.infer(compiled, raw, (rows, width_in))
+        elif self.shape_mode == "static-block":
+            blob = _run_row_blocks(self._ov, compiled, raw, rows, width_in * 2)
         elif self.shape_mode == "static-per-length" or rows == 1:
             blob = self._ov.infer(compiled, raw)
         else:
@@ -2737,6 +2764,8 @@ class _NPUEmbedding(_NPULinear):
         raw = struct.pack(f"<{rows}q", *ids)
         if self.shape_mode == "dynamic" and rows <= MAX_DYNAMIC_ROWS:
             blob = self._ov.infer(compiled, raw, (rows,))
+        elif self.shape_mode == "static-block":
+            blob = _run_row_blocks(self._ov, compiled, raw, rows, 8)
         elif self.shape_mode == "static-per-length" or rows == 1:
             blob = self._ov.infer(compiled, raw)
         else:
