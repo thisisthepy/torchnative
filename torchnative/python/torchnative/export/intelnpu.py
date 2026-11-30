@@ -577,6 +577,17 @@ def _port(pid: int, dims, names: str = "", precision: str = "FP16") -> str:
 #: refuses dynamic shapes falls back to the static 1-row model (`static-1-row`).
 MAX_DYNAMIC_ROWS = 2048
 
+#: Rows in the fixed probe a dynamically compiled model must pass before it is
+#: kept (`_NPULinear._dynamic_probe_refusal`). More than one, because the defect
+#: it exists for (torchnative #21) was seen on multi-row prefill.
+DYNAMIC_PROBE_ROWS = 3
+
+#: Agent proposal, not derived (AGENTS.md section 16): a gross-defect bound.
+#: f16 IR rounding on that NPU measured 1.4e-04..1.5e-03 relative (#21, e2 and
+#: e4); the defect this catches measured 1.000. 2**-4 sits a factor of 40 above
+#: the first and 16 below the second. It does not certify agreement.
+DYNAMIC_PROBE_TOLERANCE = 2.0 ** -4
+
 #: The row dimension's spelling when it is dynamic: a bounded range `"1..2048"`
 #: in the Parameter's `shape` attribute and in every port that carries it.
 #: docs/devices/NPUFUSE.md section 3.
@@ -2156,8 +2167,22 @@ class _NPULinear:
                     )
                     batch = 1
                 else:
-                    self.shape_mode = "dynamic"
-                    return self._finish(compiled, None)
+                    wrong = self._dynamic_probe_refusal(compiled)
+                    if wrong is None:
+                        self.shape_mode = "dynamic"
+                        return self._finish(compiled, None)
+                    free = getattr(self._ov, "free_compiled", None)
+                    if free is not None:
+                        free(compiled)
+                    self.shape_mode = "static-1-row"
+                    self.shape_fallback_refused = True
+                    self.shape_fallback_reason = (
+                        f"{self.device_name} accepted the bounded dynamic row axis "
+                        f"({DYNAMIC_ROWS}) but the model returned wrong numbers on "
+                        f"a fixed {DYNAMIC_PROBE_ROWS}-row probe ({wrong}), falling "
+                        f"back to reusable static 1-row execution"
+                    )
+                    batch = 1
             else:
                 self.shape_mode = "static-per-length"
                 self.shape_fallback_reason = (
@@ -2166,6 +2191,57 @@ class _NPULinear:
                 )
         compiled = self._ov.compile_ir(self._ir(batch), self.device_name, self._weights_blob())
         return self._finish(compiled, batch)
+
+    # -- the dynamic-model check (torchnative #21) ------------------------
+    def _probe_input(self, rows):
+        """A fixed `(rows, in_features)` input, drawn from no RNG, |x| <= 0.75."""
+        torch = _torch()
+        n = rows * self.in_features
+        x = ((torch.arange(n, dtype=torch.float32) * 7) % 13 - 6) / 8
+        return x.reshape(rows, self.in_features).to(torch.float16)
+
+    def _probe_bytes(self, x):
+        return f16_bytes(x), (int(x.shape[0]), self.in_features)
+
+    def _host_reference(self, x):
+        """This module's function on the host, from its own f16 weights, in f32."""
+        y = x.to(_torch().float32) @ self.weight.detach().to(_torch().float32).t()
+        if self.bias is not None:
+            y = y + self.bias.detach().to(_torch().float32)
+        return y
+
+    def _dynamic_probe_refusal(self, compiled):
+        """`None` if a dynamically compiled model computes this module's function;
+        otherwise the measured error.
+
+        **Accepting the `-1` axis is not evidence that the model computes.** On
+        2026-11-30 the Intel NPU compiled every `_NPULinear` with the dynamic axis
+        and every q/k/v projection returned local error 1.000 against the CPU module
+        fed the same input (torchnative #21, probe e4), while every module the device
+        had refused, and so ran static, agreed. So the dynamic model runs one fixed
+        multi-row probe before it is kept, compared with `_host_reference`.
+
+        The device is asserted first, so no number is read from a model placed on
+        the wrong device. The tolerance, `DYNAMIC_PROBE_TOLERANCE`, is a gross-defect
+        bound and not an agreement claim; see its definition. A reference that is all
+        zero (an all-zero weight) cannot tell a working model from a zero-returning
+        one, so it is reported as unverifiable rather than passed.
+        """
+        torch = _torch()
+        verdict_execution_devices(self._ov.execution_devices(compiled), self.device_name)
+        x = self._probe_input(DYNAMIC_PROBE_ROWS)
+        raw, shape = self._probe_bytes(x)
+        want = self._host_reference(x)
+        got = f16_tensor(self._ov.infer(compiled, raw, shape), tuple(want.shape)).to(torch.float32)
+        scale = float(want.abs().max())
+        if scale == 0.0:
+            return "the probe's reference is all zero, so the check could not fail"
+        if not bool(torch.isfinite(got).all()):
+            return "non-finite output"
+        rel = float((got - want).abs().max()) / scale
+        if rel > DYNAMIC_PROBE_TOLERANCE:
+            return f"max relative error {rel:.3e} > {DYNAMIC_PROBE_TOLERANCE:g}"
+        return None
 
     def forward(self, x):
         """Flatten the leading dimensions into rows, run, and restore the shape.
@@ -2386,6 +2462,13 @@ class _NPUGatedMLP(_NPULinear):
     def _ir(self, batch):
         return mlp_ir(self.hidden, self.intermediate, batch)
 
+    def _host_reference(self, x):
+        f = _torch().float32
+        x = x.to(f)
+        g = x @ self.gate_weight.detach().to(f).t()
+        u = x @ self.up_weight.detach().to(f).t()
+        return (_torch().nn.functional.silu(g) * u) @ self.down_weight.detach().to(f).t()
+
     def extra_repr(self) -> str:
         return (
             f"hidden={self.hidden}, intermediate={self.intermediate}, "
@@ -2515,6 +2598,12 @@ class _NPURMSNorm(_NPULinear):
     def _ir(self, batch):
         return rmsnorm_ir(self.hidden, batch, self.eps)
 
+    def _host_reference(self, x):
+        torch = _torch()
+        x = x.to(torch.float32)
+        var = x.pow(2).mean(-1, keepdim=True)
+        return x * torch.rsqrt(var + self.eps) * self.weight.detach().to(torch.float32)
+
     def extra_repr(self) -> str:
         return (
             f"hidden={self.hidden}, eps={self.eps}, device={self.device_name!r}, "
@@ -2579,6 +2668,16 @@ class _NPUEmbedding(_NPULinear):
 
     def _ir(self, batch):
         return embedding_ir(self.num_embeddings, self.embedding_dim, batch)
+
+    def _probe_input(self, rows):
+        return _torch().arange(rows, dtype=_torch().int64) % self.num_embeddings
+
+    def _probe_bytes(self, ids):
+        rows = int(ids.shape[0])
+        return struct.pack(f"<{rows}q", *[int(v) for v in ids.tolist()]), (rows,)
+
+    def _host_reference(self, ids):
+        return self.weight.detach().to(_torch().float32).index_select(0, ids)
 
     def forward(self, x):
         torch = _torch()
