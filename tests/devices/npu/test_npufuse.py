@@ -192,6 +192,26 @@ class _FakeOpenVINO:
             _axis, eps, _exp = struct.unpack("<qff", weights[w_bytes:w_bytes + 16])
             handle["eps"] = float(eps)
             handle["out"] = width
+        elif kind == "torchnative_qkv_norm":
+            # #470 step B: q/k/v projections and the per-head q/k RMSNorm in one
+            # graph. Constants are read by name, shape and offset, so a wrong
+            # blob order or head split is a wrong number here.
+            n = len(weights) // 2
+
+            def const(name, dtype=torch.float16):
+                c = next(l for l in layers.values() if l.get("name") == name)
+                dims = [int(v) for v in c.find("data").get("shape").split(",")]
+                off, size = int(c.find("data").get("offset")), int(c.find("data").get("size"))
+                raw = weights[off:off + size]
+                if dtype == torch.float32:
+                    import struct
+                    return torch.tensor(struct.unpack(f"<{size // 4}f", raw)).reshape(dims)
+                return intelnpu.f16_tensor(raw, (size // 2,)).to(torch.float32).reshape(dims)
+
+            handle["wq"], handle["wk"], handle["wv"] = const("w_q"), const("w_k"), const("w_v")
+            handle["qn"], handle["kn"] = const("q_norm_weight").reshape(-1), const("k_norm_weight").reshape(-1)
+            handle["eps"] = float(const("eps", torch.float32).reshape(-1)[0])
+            handle["out"] = handle["wq"].shape[0] + handle["wk"].shape[0] + handle["wv"].shape[0]
         elif kind == "torchnative_embedding":
             w_layer = next(l for l in layers.values() if l.get("name") == "weight")
             num_emb, emb_dim = (int(s) for s in w_layer.find("data").get("shape").split(","))
@@ -235,6 +255,19 @@ class _FakeOpenVINO:
                 g = x @ compiled["gate"].t()
                 u = x @ compiled["up"].t()
                 y = (torch.nn.functional.silu(g) * u) @ compiled["down"].t()
+            elif compiled["kind"] == "torchnative_qkv_norm":
+                d = compiled["qn"].shape[0]
+
+                def head_norm(t, w):
+                    hs = t.reshape(rows, -1, d)
+                    var = hs.pow(2).mean(-1, keepdim=True)
+                    normed = (hs * torch.rsqrt(var + compiled["eps"])).to(torch.float16).to(torch.float32)
+                    return (normed * w).reshape(rows, -1)
+
+                q = head_norm(x @ compiled["wq"].t(), compiled["qn"])
+                k = head_norm(x @ compiled["wk"].t(), compiled["kn"])
+                v = x @ compiled["wv"].t()
+                y = torch.cat([q, k, v], dim=1)
             elif compiled["kind"] == "torchnative_rmsnorm":
                 var = x.pow(2).mean(-1, keepdim=True)
                 normed = (x * torch.rsqrt(var + compiled["eps"])).to(torch.float16).to(torch.float32)
@@ -1242,6 +1275,119 @@ def test_a_static_module_makes_one_infer_per_row_block_not_per_row():
     assert leaf.compiles == 1, leaf.compiles
     print(f"ok   npufuse: a static module makes one infer per {block}-row block "
           f"(16 and 8 head rows -> 1 infer each, 1 compile) (dispatch; the NPU is faked)")
+
+
+def _tiny_qwen3(seed=0, **overrides):
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(seed)
+    cfg = dict(vocab_size=97, hidden_size=32, intermediate_size=88,
+               num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+               head_dim=8, max_position_embeddings=64)
+    cfg.update(overrides)
+    model = Qwen3ForCausalLM(Qwen3Config(**cfg)).eval()
+    with torch.no_grad():
+        for m in model.modules():
+            if type(m).__name__ == "Qwen3RMSNorm":
+                m.weight.uniform_(0.5, 1.5)
+    return model
+
+
+def _one_decode_step_infers(model, ids):
+    """Infers made by one single-token forward after a prefill of `ids`."""
+    with torch.no_grad():
+        out = model(ids, use_cache=True)
+        nxt = out.logits[:, -1:].argmax(-1)
+        before = sum(ov.infers for ov in _FakeOpenVINO.instances)
+        step = model(nxt, past_key_values=out.past_key_values, use_cache=True)
+        made = sum(ov.infers for ov in _FakeOpenVINO.instances) - before
+    return made, step.logits
+
+
+def test_a_qwen3_attention_runs_q_k_v_and_both_head_norms_as_one_infer():
+    """FAKED RUNTIME (dispatch): #470 step B. One graph for q/k/v and q_norm/k_norm.
+
+    After #469 a Qwen3-0.6B decode step is 253 infers at ~0.55 ms (tester s4,
+    2026-12-01): per layer input norm, q, k, v, q_norm, k_norm, o, post norm,
+    MLP. The attention's q/k/v projections and both per-head norms read the
+    same input, so they are one graph; the step for this one-layer model goes
+    from 12 infers (embed, norm, q, k, v, q_norm, k_norm, o, norm, MLP, norm,
+    lm_head) to 8, with the same logits.
+    """
+    import copy
+
+    reference = _tiny_qwen3()
+    model = copy.deepcopy(reference)
+    ids = torch.tensor([[3, 9, 27, 81, 5]], dtype=torch.int64)
+    with torch.no_grad():
+        out = reference(ids, use_cache=True)
+        nxt = out.logits[:, -1:].argmax(-1)
+        want = reference(nxt, past_key_values=out.past_key_values, use_cache=True).logits
+    with _on_a_faked_intel_npu_host(_RefusingOpenVINO):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model.to(D.npu)
+        report = model.torchnative_offload
+        made, got = _one_decode_step_infers(model, ids)
+        kinds = sorted(h["kind"] for h in _all_compiled())
+    assert report.get("fused_attention") == ["model.layers.0.self_attn"], report.get("fused_attention")
+    assert kinds.count("torchnative_qkv_norm") == 1, kinds
+    assert made == 8, (made, kinds)
+    rel = float((got - want).abs().max()) / float(want.abs().max())
+    assert rel <= 2e-2, rel
+    print(f"ok   npufuse: a Qwen3 attention's q/k/v and q_norm/k_norm are one graph "
+          f"(decode step {made} infers for one layer, logits rel {rel:.2e}) (dispatch; the NPU is faked)")
+
+
+def test_a_qwen3_attention_generates_the_cpu_tokens_with_the_fused_graph():
+    """FAKED RUNTIME (dispatch): #470. The fused graph serves prefill and decode: same tokens."""
+    import copy
+
+    reference = _tiny_qwen3(seed=3, num_hidden_layers=2)
+    model = copy.deepcopy(reference)
+    ids = torch.tensor([[1, 4, 7, 2, 8, 6, 11]], dtype=torch.int64)
+    with torch.no_grad():
+        want = reference.generate(ids, max_new_tokens=6, do_sample=False, pad_token_id=0)
+    with _on_a_faked_intel_npu_host(_RefusingOpenVINO):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model.to(D.npu)
+        with torch.no_grad():
+            got = model.generate(ids, max_new_tokens=6, do_sample=False, pad_token_id=0)
+    assert model.torchnative_offload.get("fused_attention") == [
+        "model.layers.0.self_attn", "model.layers.1.self_attn"], model.torchnative_offload.get("fused_attention")
+    assert torch.equal(want, got), (want.tolist(), got.tolist())
+    print("ok   npufuse: generate() with fused Qwen3 attention graphs matches the CPU tokens "
+          "(dispatch; the NPU is faked)")
+
+
+def test_an_attention_that_is_not_qwen3_s_shape_is_refused_by_name_and_its_leaves_still_lower():
+    """FAKED RUNTIME (dispatch): #470. A different attention is named, not guessed at.
+
+    Qwen3 with `attention_bias=True` has the same children, but q/k/v carry a
+    bias the fused graph does not emit; Llama's attention has no q_norm/k_norm.
+    Each is refused with the child and the reason, and its Linears and norms
+    are still lowered one by one, as before.
+    """
+    with _on_a_faked_intel_npu_host(_RefusingOpenVINO):
+        biased = _tiny_qwen3(attention_bias=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            biased.to(D.npu)
+        llama = _tiny_llama()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            llama.to(D.npu)
+    rb = biased.torchnative_offload
+    assert rb.get("fused_attention") == [], rb.get("fused_attention")
+    named = dict(rb.get("unfused_attention", []))
+    why = named.get("model.layers.0.self_attn", "")
+    assert "q_proj" in why and "bias" in why, rb.get("unfused_attention")
+    assert type(biased.model.layers[0].self_attn.q_proj).__name__ == "_NPULinear"
+    rl = llama.torchnative_offload
+    assert rl.get("fused_attention") == [], rl.get("fused_attention")
+    print(f"ok   npufuse: a biased Qwen3 attention is refused by name ({why[:60]}...) and "
+          f"its leaves still lower; Llama attention is not fused (dispatch; the NPU is faked)")
 
 if __name__ == "__main__":
     failures = 0
