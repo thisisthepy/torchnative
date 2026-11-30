@@ -202,6 +202,7 @@ SUITES = {
     "devices/npu/test_npublob.py": BOTH,
     "devices/npu/test_npudim.py": BOTH,
     "devices/npu/test_npufuse.py": BOTH,
+    "devices/npu/test_npureuse.py": BOTH,
     "devices/npu/test_npuvendor.py": BOTH,
     "devices/npu/test_npuwire.py": BOTH,
     "devices/npu/test_ovcache.py": BOTH,
