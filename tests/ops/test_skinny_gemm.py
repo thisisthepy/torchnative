@@ -31,9 +31,9 @@ split across candle's barrier pool by columns, and this file pins:
   * *the off switch*: `TORCHNATIVE_SKINNY_GEMM=0` routes nothing and the
     general path's answer is within the same bound of the kernel's.
 
-On a BLAS build (Apple with Accelerate) the kernel is built but not routed;
-the routing test then asserts that nothing was taken, and the tests that
-need the kernel skip by name.
+On an x86 BLAS build (MKL) the kernel is built but not routed; the routing
+test then asserts that nothing was taken, and the tests that need the kernel
+skip by name. aarch64 is routed on every build, Accelerate included (#464).
 
 What this file cannot find: speed. Whether the kernel is faster is the
 bench's claim (`tests/bench/bench_skinny_mm.py`), measured in CI, alone.
@@ -291,9 +291,48 @@ def test_rows_are_independent_bit_for_bit():
                         f"m={m} k={k} n={n}: {len(bad)} of {m * n} elements differ between "
                         f"the m-row call and one-row calls; first at row {bad[0] // n}, "
                         f"col {bad[0] % n}: {batched[bad[0]]!r} vs {rows[bad[0]]!r}")
-                checked += m * n
+            checked += m * n
     print(f"    skinny_gemm: m-row call == one-row calls bit for bit, {checked} elements")
 
+
+
+def test_arm64_decode_rows_are_batch_invariant_on_every_build():
+    """arm64 float32 decode GEMM is batch-invariant: row i of an m-row
+    `x @ t(W)` has the same bits as the one-row call on row i, for m up to
+    MAX_ROWS (8), whatever the BLAS. This is the NEON counterpart of
+    #419's x86 kernel: every row is reduced in one fixed order.
+
+    The test above skips wherever the kernel is not routed. That skip is
+    exactly the hole on Apple: with Accelerate, one row and m rows take
+    different BLAS paths. Measured on this Mac (M-series, shim of 9984e867):
+    15 of 15 decode shapes differed, in about 95% of their elements. So on
+    aarch64 this test does not skip on routing. Other architectures skip by
+    name, because x86 is covered by the test above.
+
+    It cannot find a slow kernel. Speed is tests/bench/bench_skinny_mm.py."""
+    import platform
+
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        _skip.skip(f"not arm64 ({platform.machine()}); x86 is covered by test_rows_are_independent_bit_for_bit")
+        return
+    checked, failures = 0, []
+    # (k, n): issue #464's SmolLM2-135M projections and lm_head, plus 1024 x 192.
+    shapes = ((576, 576), (576, 1536), (1536, 576), (576, 49152), (1024, 192))
+    for k, n in shapes:
+        for m in (2, 3, 4, 8):
+            x, w, xt, wt = _case(m, k, n, seed=300 + m + k + n)
+            batched = _flat(_mm(xt, _t(wt)))
+            rows = []
+            for i in range(m):
+                rows += _flat(_mm(_dense(x[i * k:(i + 1) * k], [1, k]), _t(wt)))
+            bad = sum(1 for j in range(m * n) if _bits([batched[j]]) != _bits([rows[j]]))
+            if bad:
+                failures.append(f"m={m} k={k} n={n}: {bad} of {m * n}")
+            checked += m * n
+    assert not failures, (f"{len(failures)} of {len(shapes) * 4} arm64 decode shapes are not batch-invariant "
+                          f"(elements differing between the m-row call and one-row calls): "
+                          + "; ".join(failures[:6]))
+    print(f"    skinny_gemm: arm64 m-row call == one-row calls bit for bit, {checked} elements")
 
 # --- subprocess measurements: thread count and the off switch -----------------
 
@@ -413,6 +452,35 @@ def test_avx512_path_is_bit_identical_to_avx2_when_the_cpu_has_it():
     print(f"    skinny_gemm: bodies {default['counters']['simd']!r} and "
           f"{avx2['counters']['simd']!r} agree bit for bit on {len(default['digests'])} shapes")
 
+
+def test_neon_body_is_bit_identical_to_the_portable_fma_body():
+    """#464: the explicit NEON body (vfmaq_f32, lanes 0-3 and 4-7 in two
+    registers, several columns per pass) is a different instruction sequence
+    for the portable body's arithmetic, so its bits must be the portable
+    body's. TORCHNATIVE_SKINNY_GEMM_SIMD=portable selects the portable
+    fused body on aarch64. Compared in subprocesses on the worker shapes,
+    which include column and depth tails. Skips by name off arm64.
+
+    It cannot find a slow body. Speed is tests/bench/bench_skinny_mm.py."""
+    import platform
+
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        _skip.skip(f"not arm64 ({platform.machine()}); the NEON body is not built here")
+        return
+    default = _run_worker({})
+    portable = _run_worker({"TORCHNATIVE_SKINNY_GEMM_SIMD": "portable"})
+    split = _run_worker({"TORCHNATIVE_SKINNY_GEMM_THREAD_BYTES": "0",
+                         "TORCHNATIVE_SKINNY_GEMM_SHARE_BYTES": "0"})
+    assert default["counters"]["simd"] == "neon+fma", default["counters"]
+    assert portable["counters"]["simd"] == "portable+fma", portable["counters"]
+    assert default["calls"] > 0 and portable["calls"] > 0, (default["calls"], portable["calls"])
+    for key in default["digests"]:
+        assert default["digests"][key] == portable["digests"][key], (
+            f"{key}: the NEON body and the portable fused body gave different bits")
+        assert split["digests"][key] == portable["digests"][key], (
+            f"{key}: the NEON body with every call split gave different bits")
+    print(f"    skinny_gemm: bodies 'neon+fma' and 'portable+fma' agree bit for bit "
+          f"on {len(default['digests'])} shapes")
 
 def test_thread_policy_is_reported_and_cannot_move_a_bit():
     c = _counters()
