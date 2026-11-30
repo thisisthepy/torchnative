@@ -49,6 +49,31 @@ echo "vendoring torch $version"
 echo "  from $src"
 echo "  into $dest"
 
+# rsync where it exists; Git bash on Windows has none (build-cuda-wheel run
+# 46366208029: "rsync: command not found"), so there the same arguments go to
+# scripts/vendor/sync_tree.py. Its Python is $PYTHON, else the first of python3
+# and python that actually runs (Windows' python3 can be a Store stub).
+sync_tree() {
+    if command -v rsync >/dev/null 2>&1; then
+        rsync "$@"
+        return
+    fi
+    py=${PYTHON:-}
+    if [ -z "$py" ]; then
+        for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys' >/dev/null 2>&1; then
+                py=$cand
+                break
+            fi
+        done
+    fi
+    if [ -z "$py" ]; then
+        echo "vendor_torch.sh: neither rsync nor a working python3/python on PATH (set PYTHON)" >&2
+        exit 1
+    fi
+    "$py" "$repo/scripts/vendor/sync_tree.py" "$@"
+}
+
 mkdir -p "$dest"
 rm -rf "$dest"/torch-*.dist-info
 
@@ -57,7 +82,7 @@ rm -rf "$dest"/torch-*.dist-info
 # that are tracked in git -- the add-hook and its README. Deleting the whole
 # directory would take those with it. The excludes below are that union: rsync
 # still removes anything stale from a previous upstream, and leaves ours alone.
-rsync -a --delete \
+sync_tree -a --delete \
     --exclude '/federated/' \
     --exclude '/swarm/' \
     --exclude '/nn/modules/test_time.py' \
@@ -99,7 +124,7 @@ for pkg in $siblings; do
         continue
     fi
     echo "  sibling: $pkg"
-    rsync -a --delete \
+    sync_tree -a --delete \
         --exclude '__pycache__/' \
         --exclude '*.so' \
         --exclude '*.dylib' \
@@ -115,7 +140,7 @@ done
 # load-bearing, not decoration. Copying upstream's dist-info makes the vendored
 # tree declare the version it actually came from.
 if [ -d "$src/torch-$version.dist-info" ]; then
-    rsync -a --exclude 'RECORD' --exclude '__pycache__/' \
+    sync_tree -a --exclude 'RECORD' --exclude '__pycache__/' \
         "$src/torch-$version.dist-info/" "$dest/torch-$version.dist-info/"
 else
     echo "  warning: no torch-$version.dist-info in $src -- is_torch_available() will fail" >&2
