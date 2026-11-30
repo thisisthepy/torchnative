@@ -130,7 +130,7 @@ if __name__ == "__main__":
             continue
         try:
             fn()
-            print(f"ok {name}")
+            print(f"ok   {name}")
         except Exception as exc:  # noqa: BLE001
             failures += 1
             print(f"FAIL {name}: {type(exc).__name__}: {str(exc)[:600]}")
