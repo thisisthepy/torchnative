@@ -172,12 +172,23 @@ class _FakeOpenVINO:
                 "are not supported by this device"
             )
         kind = root.get("name")
-        handle = {"kind": kind, "rows": rows, "width": width,
+        pre = None
+        if kind.endswith("_prenorm"):
+            # #472: an RMSNorm in front of the graph's input. Read by name.
+            import struct
+            kind = kind[: -len("_prenorm")]
+            pw = next(l for l in layers.values() if l.get("name") == "pre_norm_weight").find("data")
+            pe = next(l for l in layers.values() if l.get("name") == "pre_norm_eps").find("data")
+            off, size = int(pw.get("offset")), int(pw.get("size"))
+            pre = (intelnpu.f16_tensor(weights[off:off + size], (size // 2,)).to(torch.float32),
+                   struct.unpack("<f", weights[int(pe.get("offset")):int(pe.get("offset")) + 4])[0])
+        handle = {"kind": kind, "pre": pre, "rows": rows, "width": width,
                   "device": device, "types": _types(xml), "infers": 0}
         if kind == "torchnative_mlp":
             n = len(weights) // 2
             flat = intelnpu.f16_tensor(weights, (n,)).to(torch.float32)
-            consts = [l for l in layers.values() if l.get("type") == "Const"]
+            consts = [l for l in layers.values() if l.get("type") == "Const"
+                      and l.get("name") in ("gate_weight", "up_weight", "down_weight")]
             mats = []
             for c in sorted(consts, key=lambda l: int(l.find("data").get("offset"))):
                 a, b = (int(s) for s in c.find("data").get("shape").split(","))
@@ -251,6 +262,11 @@ class _FakeOpenVINO:
             y = compiled["w"].index_select(0, idx)
         else:
             x = intelnpu.f16_tensor(blob, (rows, compiled["width"])).to(torch.float32)
+            if compiled.get("pre") is not None:
+                pw, peps = compiled["pre"]
+                var = x.pow(2).mean(-1, keepdim=True)
+                x = (x * torch.rsqrt(var + peps)).to(torch.float16).to(torch.float32) * pw
+                x = x.to(torch.float16).to(torch.float32)
             if compiled["kind"] == "torchnative_mlp":
                 g = x @ compiled["gate"].t()
                 u = x @ compiled["up"].t()
@@ -1332,7 +1348,8 @@ def test_a_qwen3_attention_runs_q_k_v_and_both_head_norms_as_one_infer():
         kinds = sorted(h["kind"] for h in _all_compiled())
     assert report.get("fused_attention") == ["model.layers.0.self_attn"], report.get("fused_attention")
     assert kinds.count("torchnative_qkv_norm") == 1, kinds
-    assert made == 8, (made, kinds)
+    # 8 with step B alone; step C (#472) also folds the layer's two norms.
+    assert made == 6, (made, kinds)
     rel = float((got - want).abs().max()) / float(want.abs().max())
     assert rel <= 2e-2, rel
     print(f"ok   npufuse: a Qwen3 attention's q/k/v and q_norm/k_norm are one graph "
@@ -1388,6 +1405,125 @@ def test_an_attention_that_is_not_qwen3_s_shape_is_refused_by_name_and_its_leave
     assert rl.get("fused_attention") == [], rl.get("fused_attention")
     print(f"ok   npufuse: a biased Qwen3 attention is refused by name ({why[:60]}...) and "
           f"its leaves still lower; Llama attention is not fused (dispatch; the NPU is faked)")
+
+
+def test_a_qwen3_layer_folds_both_norms_into_the_graphs_they_feed():
+    """FAKED RUNTIME (dispatch): #472 step C. input_layernorm runs inside the
+    q/k/v graph and post_attention_layernorm inside the MLP graph.
+
+    Each norm feeds exactly one graph in Qwen3's decoder layer (the residual
+    reads the un-normed rows), so it is not an infer of its own: a layer is 3
+    infers (q/k/v, o_proj, MLP) and this one-layer decode step goes from 8 to 6
+    (embed, q/k/v, o, MLP, final norm, lm_head), with the same logits.
+    """
+    import copy
+
+    reference = _tiny_qwen3()
+    model = copy.deepcopy(reference)
+    ids = torch.tensor([[3, 9, 27, 81, 5]], dtype=torch.int64)
+    with torch.no_grad():
+        out = reference(ids, use_cache=True)
+        nxt = out.logits[:, -1:].argmax(-1)
+        want = reference(nxt, past_key_values=out.past_key_values, use_cache=True).logits
+    with _on_a_faked_intel_npu_host(_RefusingOpenVINO):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model.to(D.npu)
+        report = model.torchnative_offload
+        made, got = _one_decode_step_infers(model, ids)
+        kinds = sorted(h["kind"] + ("+pre" if h.get("pre") is not None else "") for h in _all_compiled())
+    assert report.get("fused_layers") == ["model.layers.0"], report.get("fused_layers")
+    assert "torchnative_qkv_norm+pre" in kinds and "torchnative_mlp+pre" in kinds, kinds
+    assert made == 6, (made, kinds)
+    rel = float((got - want).abs().max()) / float(want.abs().max())
+    assert rel <= 2e-2, rel
+    print(f"ok   npufuse: a Qwen3 layer's two norms run inside the graphs they feed "
+          f"(decode step {made} infers for one layer, logits rel {rel:.2e}) (dispatch; the NPU is faked)")
+
+
+def test_a_qwen3_model_with_folded_norms_generates_the_cpu_tokens():
+    """FAKED RUNTIME (dispatch): #472. Prefill and decode through the folded graphs: same tokens."""
+    import copy
+
+    reference = _tiny_qwen3(seed=5, num_hidden_layers=2)
+    model = copy.deepcopy(reference)
+    ids = torch.tensor([[1, 4, 7, 2, 8, 6, 11, 3, 9]], dtype=torch.int64)
+    with torch.no_grad():
+        want = reference.generate(ids, max_new_tokens=6, do_sample=False, pad_token_id=0)
+    with _on_a_faked_intel_npu_host(_RefusingOpenVINO):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model.to(D.npu)
+        with torch.no_grad():
+            got = model.generate(ids, max_new_tokens=6, do_sample=False, pad_token_id=0)
+    assert model.torchnative_offload.get("fused_layers") == ["model.layers.0", "model.layers.1"]
+    assert torch.equal(want, got), (want.tolist(), got.tolist())
+    print("ok   npufuse: generate() with both norms folded matches the CPU tokens "
+          "(dispatch; the NPU is faked)")
+
+
+def test_a_layer_whose_norm_output_is_reused_is_refused_by_name():
+    """FAKED RUNTIME (dispatch): #472. Folding is only right when the norm feeds one graph.
+
+    A layer whose residual reads the NORMED rows (a post-norm-style forward)
+    has the same children; the layer probe sees the difference and refuses it
+    by name, and the attention and MLP are still fused on their own (step B).
+    """
+    import types
+
+    model = _tiny_qwen3()
+    layer = model.model.layers[0]
+
+    def forward(self, hidden_states, attention_mask=None, position_ids=None,
+                past_key_values=None, use_cache=False, position_embeddings=None, **kw):
+        hidden_states = self.input_layernorm(hidden_states)
+        residual = hidden_states
+        attn, _ = self.self_attn(hidden_states=hidden_states, attention_mask=attention_mask,
+                                 position_ids=position_ids, past_key_values=past_key_values,
+                                 use_cache=use_cache, position_embeddings=position_embeddings, **kw)
+        hidden_states = residual + attn
+        residual = hidden_states
+        return residual + self.mlp(self.post_attention_layernorm(hidden_states))
+
+    layer.forward = types.MethodType(forward, layer)
+    with _on_a_faked_intel_npu_host(_RefusingOpenVINO):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            model.to(D.npu)
+    r = model.torchnative_offload
+    assert r.get("fused_layers") == [], r.get("fused_layers")
+    why = dict(r.get("unfused_layers", [])).get("model.layers.0", "")
+    assert "norm" in why, r.get("unfused_layers")
+    assert r.get("fused_attention") == ["model.layers.0.self_attn"], r.get("fused_attention")
+    print(f"ok   npufuse: a layer that reuses its normed rows is refused by name "
+          f"({why[:70]}...), attention still fused (dispatch; the NPU is faked)")
+
+
+def test_the_folded_norm_sits_between_the_input_and_every_consumer_of_it():
+    """PURE: #472. `with_input_rmsnorm` rewires the graph, it does not only add constants.
+
+    The faked runtime applies the pre-norm from the constants it finds by name,
+    so it cannot see a graph that carries the norm's layers but still feeds the
+    raw input to the matmuls. This reads the edges: the Parameter's only
+    consumer is the norm's first Convert, and every edge the original graph
+    took from the input now leaves the norm's scaled output.
+    """
+    for base in (intelnpu.mlp_ir(16, 40, 4), intelnpu.qkv_norm_ir(32, 4, 2, 8, 4, 1e-6)):
+        _, before_layers, before_edges = _layers(base)
+        pid = next(i for i, l in before_layers.items() if l.get("type") == "Parameter")
+        consumers = sorted((b, bp) for a, b, bp in before_edges if a == pid)
+        xml = intelnpu.with_input_rmsnorm(base, 32 if "qkv" in base else 16, 1e-6, 1000)
+        root, layers, edges = _layers(xml)
+        by_name = {l.get("name"): i for i, l in layers.items()}
+        assert root.get("name").endswith("_prenorm"), root.get("name")
+        from_param = [(b, bp) for a, b, bp in edges if a == pid]
+        assert from_param == [(by_name["pre_to_f32"], 0)], from_param
+        from_scaled = sorted((b, bp) for a, b, bp in edges if a == by_name["pre_scaled"])
+        assert from_scaled == consumers, (from_scaled, consumers)
+        w = layers[by_name["pre_norm_weight"]].find("data")
+        assert int(w.get("offset")) == 1000, w.attrib
+    print("ok   npufuse: the folded norm's output replaces the input on every consumer edge, "
+          "and the input feeds only the norm [pure]")
 
 if __name__ == "__main__":
     failures = 0
