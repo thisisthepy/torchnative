@@ -1108,6 +1108,101 @@ def qkv_norm_tail(q_heads: int, kv_heads: int, head_dim: int, eps: float) -> byt
         -1, int(kv_heads) * int(head_dim))
 
 
+def with_input_rmsnorm(xml: str, hidden: int, eps: float, blob_len: int) -> str:
+    """`xml` with an RMSNorm put between its input and every consumer of it (#472).
+
+    A decoder layer's `input_layernorm` feeds only the attention's q/k/v and its
+    `post_attention_layernorm` only the MLP, so each norm can live inside the
+    graph it feeds instead of being an infer of its own. The arithmetic is
+    `rmsnorm_ir`'s (f32 variance and rsqrt, f16 before the learned scale). The
+    net is renamed `<name>_prenorm`. Its constants are appended to the blob at
+    `blob_len`: weight f16 `[1, hidden]`, axis `-1` i64, `eps` f32, `-0.5` f32
+    (`prenorm_tail`).
+    """
+    import xml.etree.ElementTree as ET
+
+    hidden = int(hidden)
+    root = ET.fromstring(xml)
+    layers_el, edges_el = root.find("layers"), root.find("edges")
+    param = next(l for l in layers_el if l.get("type") == "Parameter")
+    pid = int(param.get("id"))
+    rows_s = param.find("data").get("shape").split(",")[0].strip()
+    rows = rows_s if (".." in rows_s or rows_s == "-1") else int(rows_s)
+    x_dims, r_dims = (rows, hidden), (rows, 1)
+    nid = max(int(l.get("id")) for l in layers_el) + 1
+    ids = {}
+    w_bytes = hidden * 2
+
+    def add(key, text):
+        nonlocal nid
+        ids[key] = nid
+        layers_el.append(ET.fromstring(text.replace("@ID@", str(nid))))
+        nid += 1
+
+    add("f32", f'<layer id="@ID@" name="pre_to_f32" type="Convert" version="opset1">'
+        f'<data destination_type="f32"/><input>{_port(0, x_dims)}</input>'
+        f"<output>{_port(1, x_dims, precision='FP32')}</output></layer>")
+    add("sq", f'<layer id="@ID@" name="pre_sq" type="Multiply" version="opset1">'
+        f'<data auto_broadcast="numpy"/>'
+        f"<input>{_port(0, x_dims, precision='FP32')}{_port(1, x_dims, precision='FP32')}</input>"
+        f"<output>{_port(2, x_dims, precision='FP32')}</output></layer>")
+    add("axis", f'<layer id="@ID@" name="pre_norm_axis" type="Const" version="opset1">'
+        f'<data element_type="i64" shape="1" offset="{blob_len + w_bytes}" size="8"/>'
+        f"<output>{_port(0, (1,), precision='I64')}</output></layer>")
+    add("mean", f'<layer id="@ID@" name="pre_mean" type="ReduceMean" version="opset1">'
+        f'<data keep_dims="true"/>'
+        f"<input>{_port(0, x_dims, precision='FP32')}{_port(1, (1,), precision='I64')}</input>"
+        f"<output>{_port(2, r_dims, precision='FP32')}</output></layer>")
+    add("eps", f'<layer id="@ID@" name="pre_norm_eps" type="Const" version="opset1">'
+        f'<data element_type="f32" shape="1, 1" offset="{blob_len + w_bytes + 8}" size="4"/>'
+        f"<output>{_port(0, (1, 1), precision='FP32')}</output></layer>")
+    add("add", f'<layer id="@ID@" name="pre_add_eps" type="Add" version="opset1">'
+        f'<data auto_broadcast="numpy"/>'
+        f"<input>{_port(0, r_dims, precision='FP32')}{_port(1, (1, 1), precision='FP32')}</input>"
+        f"<output>{_port(2, r_dims, precision='FP32')}</output></layer>")
+    add("half", f'<layer id="@ID@" name="pre_neg_half" type="Const" version="opset1">'
+        f'<data element_type="f32" shape="1, 1" offset="{blob_len + w_bytes + 12}" size="4"/>'
+        f"<output>{_port(0, (1, 1), precision='FP32')}</output></layer>")
+    add("rsqrt", f'<layer id="@ID@" name="pre_rsqrt" type="Power" version="opset1">'
+        f'<data auto_broadcast="numpy"/>'
+        f"<input>{_port(0, r_dims, precision='FP32')}{_port(1, (1, 1), precision='FP32')}</input>"
+        f"<output>{_port(2, r_dims, precision='FP32')}</output></layer>")
+    add("normed", f'<layer id="@ID@" name="pre_normed" type="Multiply" version="opset1">'
+        f'<data auto_broadcast="numpy"/>'
+        f"<input>{_port(0, x_dims, precision='FP32')}{_port(1, r_dims, precision='FP32')}</input>"
+        f"<output>{_port(2, x_dims, precision='FP32')}</output></layer>")
+    add("f16", f'<layer id="@ID@" name="pre_to_f16" type="Convert" version="opset1">'
+        f'<data destination_type="f16"/><input>{_port(0, x_dims, precision="FP32")}</input>'
+        f"<output>{_port(1, x_dims)}</output></layer>")
+    add("w", f'<layer id="@ID@" name="pre_norm_weight" type="Const" version="opset1">'
+        f'<data element_type="f16" shape="1, {hidden}" offset="{blob_len}" size="{w_bytes}"/>'
+        f"<output>{_port(0, (1, hidden))}</output></layer>")
+    add("scaled", f'<layer id="@ID@" name="pre_scaled" type="Multiply" version="opset1">'
+        f'<data auto_broadcast="numpy"/>'
+        f"<input>{_port(0, x_dims)}{_port(1, (1, hidden))}</input>"
+        f"<output>{_port(2, x_dims)}</output></layer>")
+    # Every consumer of the input now reads the normed rows.
+    for e in edges_el:
+        if int(e.get("from-layer")) == pid:
+            e.set("from-layer", str(ids["scaled"]))
+            e.set("from-port", "2")
+    for a, ap, b, bp in ((pid, 0, "f32", 0), ("f32", 1, "sq", 0), ("f32", 1, "sq", 1),
+                         ("sq", 2, "mean", 0), ("axis", 0, "mean", 1), ("mean", 2, "add", 0),
+                         ("eps", 0, "add", 1), ("add", 2, "rsqrt", 0), ("half", 0, "rsqrt", 1),
+                         ("f32", 1, "normed", 0), ("rsqrt", 2, "normed", 1),
+                         ("normed", 2, "f16", 0), ("f16", 1, "scaled", 0), ("w", 0, "scaled", 1)):
+        fa = a if isinstance(a, int) else ids[a]
+        edges_el.append(ET.fromstring(
+            f'<edge from-layer="{fa}" from-port="{ap}" to-layer="{ids[b]}" to-port="{bp}"/>'))
+    root.set("name", root.get("name") + "_prenorm")
+    return '<?xml version="1.0"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def prenorm_tail(weight_bytes: bytes, eps: float) -> bytes:
+    """The blob `with_input_rmsnorm` appends: weight f16, axis -1, eps, -0.5."""
+    return weight_bytes + struct.pack("<qff", -1, float(eps), -0.5)
+
+
 def embedding_ir(num_embeddings: int, embedding_dim: int, batch: "int | None" = 1) -> str:
     """OpenVINO IR v11 for `torch.nn.Embedding`: `Gather(weight, indices, axis=0)`.
 
@@ -2794,22 +2889,41 @@ class _NPUQKVNorm(_NPULinear):
         self.host = False
         self.misses = 0
         self._stash = None
+        self.pre_norm_weight = None
+        self.pre_eps = None
         self._init_shape_state()
 
-    def _weights_blob(self) -> bytes:
+    def fold_input_norm(self, norm):
+        """Run `norm` (the layer's `input_layernorm`) inside this graph (#472)."""
+        torch = _torch()
+        self.pre_norm_weight = torch.nn.Parameter(norm.weight.detach().to(torch.float16))
+        self.pre_eps = float(_rmsnorm_eps(norm))
+
+    def _core_blob(self) -> bytes:
         return (f16_bytes(self.q_weight) + f16_bytes(self.k_weight) + f16_bytes(self.v_weight)
                 + f16_bytes(self.q_norm_weight) + f16_bytes(self.k_norm_weight)
                 + qkv_norm_tail(self.q_heads, self.kv_heads, self.head_dim, self.eps))
 
+    def _weights_blob(self) -> bytes:
+        core = self._core_blob()
+        if self.pre_norm_weight is None:
+            return core
+        return core + prenorm_tail(f16_bytes(self.pre_norm_weight), self.pre_eps)
+
     def _ir(self, batch):
-        return qkv_norm_ir(self.hidden, self.q_heads, self.kv_heads, self.head_dim,
-                           batch, self.eps)
+        ir = qkv_norm_ir(self.hidden, self.q_heads, self.kv_heads, self.head_dim,
+                         batch, self.eps)
+        if self.pre_norm_weight is None:
+            return ir
+        return with_input_rmsnorm(ir, self.hidden, self.pre_eps, len(self._core_blob()))
 
     def _host_reference(self, x):
         torch = _torch()
         f = torch.float32
         x = x.to(f).reshape(-1, self.hidden)
         rows = x.shape[0]
+        if self.pre_norm_weight is not None:
+            x = _host_prenorm(x, self.pre_norm_weight, self.pre_eps)
 
         def head_norm(t, w):
             hs = t.reshape(rows, -1, self.head_dim)
@@ -2967,6 +3081,152 @@ def _attention_decision(path, child, predicate):
             return False, f"the predicate excludes {excluded}, and fusing would lower them anyway"
     reason = _qwen3_attention_refusal(child)
     return reason is None, reason
+
+
+def _host_prenorm(x, weight, eps):
+    """`with_input_rmsnorm`'s arithmetic on the host, rows rounded to f16 after."""
+    torch = _torch()
+    f = torch.float32
+    var = x.pow(2).mean(-1, keepdim=True)
+    normed = (x * torch.rsqrt(var + eps)).to(torch.float16).to(f)
+    return (normed * weight.detach().to(f)).to(torch.float16).to(f)
+
+
+class _NPUNormedMLP(_NPUGatedMLP):
+    """A gated MLP with the layer's `post_attention_layernorm` inside its graph (#472)."""
+
+    def __init__(self, mod, norm, device: str = "NPU", library: str | None = None,
+                 core: "OpenVINO | None" = None):
+        torch = _torch()
+        super().__init__(mod, device=device, library=library, core=core)
+        self.pre_norm_weight = torch.nn.Parameter(norm.weight.detach().to(torch.float16))
+        self.pre_eps = float(_rmsnorm_eps(norm))
+        self.host = False
+
+    def _core_blob(self) -> bytes:
+        return _NPUGatedMLP._weights_blob(self)
+
+    def _weights_blob(self) -> bytes:
+        return self._core_blob() + prenorm_tail(f16_bytes(self.pre_norm_weight), self.pre_eps)
+
+    def _ir(self, batch):
+        return with_input_rmsnorm(mlp_ir(self.hidden, self.intermediate, batch),
+                                  self.hidden, self.pre_eps, len(self._core_blob()))
+
+    def _host_reference(self, x):
+        x = _host_prenorm(x.to(_torch().float32).reshape(-1, self.hidden),
+                          self.pre_norm_weight, self.pre_eps)
+        return _NPUGatedMLP._host_reference(self, x)
+
+    def forward(self, x):
+        if self.host:
+            shape = tuple(x.shape)
+            return self._host_reference(x).reshape(*shape).to(x.dtype)
+        return _NPULinear.forward(self, x)
+
+
+#: A pre-norm decoder layer's children (Qwen3, #472).
+DECODER_LAYER_CHILDREN = ("input_layernorm", "self_attn", "post_attention_layernorm", "mlp")
+
+
+def _decoder_layer_candidate(mod) -> bool:
+    names = {n for n, _ in mod.named_children()}
+    return set(DECODER_LAYER_CHILDREN) <= names
+
+
+def _fold_qwen3_layer(layer, device, library, core, host=False):
+    """Fuse the attention with `input_layernorm` and the MLP with
+    `post_attention_layernorm`, in place; the norms become markers."""
+    _, norm_cls = _qkv_part_class()
+    leader = _fuse_qwen3_attention(layer.self_attn, device, library, core, host=host)
+    leader.fold_input_norm(layer.input_layernorm)
+    mlp = _NPUNormedMLP(layer.mlp, layer.post_attention_layernorm, device, library, core=core)
+    mlp.host = host
+    layer.add_module("mlp", mlp)
+    layer.add_module("input_layernorm", norm_cls("input_layernorm"))
+    layer.add_module("post_attention_layernorm", norm_cls("post_attention_layernorm"))
+    return leader, mlp
+
+
+def _decoder_layer_refusal(layer):
+    """`None` if both norms of `layer` can run inside the graphs they feed;
+    otherwise the reason. Structure, then a probe of the layer's own forward:
+    folding is right only when each norm's output feeds exactly that graph, and
+    a forward that reuses the normed rows (e.g. as the residual) differs."""
+    torch = _torch()
+    for name in ("input_layernorm", "post_attention_layernorm"):
+        child = getattr(layer, name)
+        if not _rmsnorm_candidate(child):
+            return f"`{name}` is {type(child).__name__}, not an RMSNorm leaf"
+        why = _rmsnorm_refusal(child)
+        if why is not None:
+            return f"`{name}`: {why}"
+    attn, mlp = layer.self_attn, layer.mlp
+    if not _qwen3_attention_candidate(attn):
+        return "`self_attn` is not a Qwen3-shaped attention"
+    why = _qwen3_attention_refusal(attn)
+    if why is not None:
+        return f"`self_attn`: {why}"
+    if not _gated_mlp_candidate(mlp):
+        return "`mlp` is not a gated MLP"
+    why = _gated_mlp_refusal(mlp)
+    if why is not None:
+        return f"`mlp`: {why}"
+    hidden = int(attn.q_proj.in_features)
+    for name in ("input_layernorm", "post_attention_layernorm"):
+        if int(getattr(layer, name).weight.numel()) != hidden:
+            return f"`{name}` has {int(getattr(layer, name).weight.numel())} features, hidden is {hidden}"
+    head_dim = int(attn.q_norm.weight.numel())
+    dtype = attn.q_proj.weight.dtype
+    rows = 3
+    x = (torch.cos(torch.arange(rows * hidden, dtype=torch.float32) * 0.29 + 0.3) * 3.0
+         ).reshape(1, rows, hidden).to(dtype)
+    pe = (torch.ones(1, rows, head_dim, dtype=dtype), torch.zeros(1, rows, head_dim, dtype=dtype))
+    saved = {n: getattr(layer, n) for n in DECODER_LAYER_CHILDREN}
+    saved_attn = {n: getattr(attn, n) for n in _QKV_FUSED}
+    try:
+        with torch.no_grad():
+            want = layer(x, position_embeddings=pe)
+            want = want[0] if isinstance(want, tuple) else want
+            _fold_qwen3_layer(layer, "NPU", None, None, host=True)
+            got = layer(x, position_embeddings=pe)
+            got = got[0] if isinstance(got, tuple) else got
+    except Exception as exc:  # noqa: BLE001 -- named, not swallowed
+        return (f"running it once on a probe input raised {type(exc).__name__}: {exc}, "
+                f"so folding its norms could not be checked")
+    finally:
+        for n, child in saved_attn.items():
+            attn.add_module(n, child)
+        for n, child in saved.items():
+            layer.add_module(n, child)
+    scale = float(want.abs().max())
+    tolerance = 2e-2 * max(scale, 1e-30)
+    error = float((got.to(want.dtype) - want).abs().max())
+    if not error <= tolerance:
+        return (f"its forward with input_layernorm and post_attention_layernorm folded into "
+                f"the graphs they feed differs by {error:.3e} on a probe (tolerance "
+                f"{tolerance:.3e}): a norm's output is used elsewhere too")
+    return None
+
+
+def _layer_decision(path, child, predicate):
+    """`(fuse, reason)` for a decoder layer; `(False, None)` when not a candidate."""
+    if not _decoder_layer_candidate(child):
+        return False, None
+    if predicate is not None:
+        names = ["input_layernorm", "post_attention_layernorm"]
+        excluded = [n for n in names if not predicate(f"{path}.{n}", getattr(child, n))]
+        if excluded:
+            return False, f"the predicate excludes {excluded}, and folding would lower them anyway"
+    reason = _decoder_layer_refusal(child)
+    return reason is None, reason
+
+
+def _layer_numel(layer):
+    attn = layer.self_attn
+    return (sum(getattr(attn, n).weight.numel() for n in _QKV_FUSED)
+            + sum(getattr(layer.mlp, n).weight.numel() for n in GATED_MLP_CHILDREN)
+            + layer.input_layernorm.weight.numel() + layer.post_attention_layernorm.weight.numel())
 
 
 def _rmsnorm_candidate(mod) -> bool:
@@ -3250,6 +3510,7 @@ def plan_lowering(model, predicate=None):
     eligible, skipped, left = [], [], {}
     fused, unfused = [], []
     fused_attention, unfused_attention = [], []
+    fused_layers, unfused_layers = [], []
     moved = 0
 
     def walk(parent, prefix, skip=()):
@@ -3258,6 +3519,18 @@ def plan_lowering(model, predicate=None):
             if name in skip:
                 continue
             path = f"{prefix}{name}"
+            lfuse, lwhy = _layer_decision(path, child, predicate)
+            if lfuse:
+                eligible.append(f"{path}.self_attn.q_proj")
+                eligible.append(f"{path}.mlp")
+                fused_layers.append(path)
+                fused_attention.append(f"{path}.self_attn")
+                fused.append(f"{path}.mlp")
+                moved += _layer_numel(child)
+                walk(child.self_attn, f"{path}.self_attn.", skip=_QKV_FUSED)
+                continue
+            if lwhy is not None:
+                unfused_layers.append((path, lwhy))
             afuse, awhy = _attention_decision(path, child, predicate)
             if afuse:
                 eligible.append(f"{path}.q_proj")
@@ -3341,6 +3614,9 @@ def plan_lowering(model, predicate=None):
         "unfused": unfused,
         "fused_attention": fused_attention,
         "unfused_attention": unfused_attention,
+        # Decoder layers whose two norms run inside the graphs they feed (#472).
+        "fused_layers": fused_layers,
+        "unfused_layers": unfused_layers,
         "skipped": skipped,
         "left_on_cpu": dict(sorted(left.items())),
         "fully_offloaded": not left and not skipped,
@@ -3439,6 +3715,7 @@ def _compile_model(model, device: str = "NPU", library: str | None = None,
     swapped, left, skipped = [], {}, []
     fused, unfused = [], []
     fused_attention, unfused_attention = [], []
+    fused_layers, unfused_layers = [], []
     moved_parameters = 0
     # None during the walk, deliberately. The walk needs no OpenVINO -- it is
     # `named_children()` plus the pure `linear_ir` eligibility check -- and
@@ -3459,6 +3736,20 @@ def _compile_model(model, device: str = "NPU", library: str | None = None,
             path = f"{prefix}{name}"
             if isinstance(child, _NPULinear) or _is_fused_attention_part(child):
                 continue
+            lfuse, lwhy = _layer_decision(path, child, predicate)
+            if lfuse:
+                numel = _layer_numel(child)
+                _fold_qwen3_layer(child, device, library, core)
+                swapped.append(f"{path}.self_attn.q_proj")
+                swapped.append(f"{path}.mlp")
+                fused_layers.append(path)
+                fused_attention.append(f"{path}.self_attn")
+                fused.append(f"{path}.mlp")
+                moved_parameters += numel
+                walk(child.self_attn, f"{path}.self_attn.")
+                continue
+            if lwhy is not None:
+                unfused_layers.append((path, lwhy))
             afuse, awhy = _attention_decision(path, child, predicate)
             if afuse:
                 numel = sum(getattr(child, n).weight.numel() for n in _QKV_FUSED)
@@ -3702,6 +3993,9 @@ def _compile_model(model, device: str = "NPU", library: str | None = None,
         # those refused by name; a refused one's leaves are still lowered.
         "fused_attention": fused_attention,
         "unfused_attention": unfused_attention,
+        # Decoder layers whose two norms run inside the graphs they feed (#472).
+        "fused_layers": fused_layers,
+        "unfused_layers": unfused_layers,
         # `(path, reason)` for modules shaped like a gated MLP that were NOT
         # fused, with what is missing. Their Linears were still offered to the
         # leaf path, so they may well be in `swapped`; this says why they are
