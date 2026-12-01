@@ -963,6 +963,151 @@ def rmsnorm_ir(hidden: int, batch: "int | None" = 1, eps: float = 1e-6) -> str:
     )
 
 
+def qkv_norm_ir(hidden: int, q_heads: int, kv_heads: int, head_dim: int,
+                batch: "int | None" = 1, eps: float = 1e-6) -> str:
+    """OpenVINO IR v11 for a Qwen3 attention's input side as ONE graph (#470).
+
+    `concat(head_rms(x @ Wq.T, q_norm), head_rms(x @ Wk.T, k_norm), x @ Wv.T)`,
+    where `head_rms` is `rmsnorm_ir`'s arithmetic (f32 variance and rsqrt, cast
+    to f16 before the learned scale) applied to every `head_dim` slice. One
+    output of width `(q_heads + 2 * kv_heads) * head_dim`; the caller splits it.
+
+    The companion weights blob, in this order:
+      `Wq` f16 `[q_heads*head_dim, hidden]`, `Wk` and `Wv` f16
+      `[kv_heads*head_dim, hidden]`, `q_norm` and `k_norm` f16 `[1, head_dim]`,
+      the reduction axis `-1` as i64, `eps` and `-0.5` as f32, and the two
+      reshape targets `[-1, head_dim]`, `[-1, q_heads*head_dim]`,
+      `[-1, kv_heads*head_dim]` as i64 pairs.
+    """
+    hidden, q_heads, kv_heads, head_dim = (int(v) for v in (hidden, q_heads, kv_heads, head_dim))
+    for what, v in (("hidden", hidden), ("q_heads", q_heads), ("kv_heads", kv_heads),
+                    ("head_dim", head_dim)):
+        if v < 1:
+            raise IntelNPUUnsupported(
+                f"torchnative intelnpu: {what}={v} is not a positive dimension, so "
+                f"there is no attention input graph to lower.")
+    qd, kd = q_heads * head_dim, kv_heads * head_dim
+    for what, v in (("hidden", hidden), ("q_heads*head_dim", qd)):
+        if v > MAX_DIM:
+            raise IntelNPUUnsupported(
+                f"torchnative intelnpu: {what}={v} exceeds MAX_DIM={MAX_DIM}, so "
+                f"this attention is not lowered as one graph.")
+    rows = _row_dim(batch)
+    dyn = isinstance(rows, str)
+    out_w = qd + 2 * kd
+    off = {}
+    cursor = 0
+    for name, size in (("w_q", qd * hidden * 2), ("w_k", kd * hidden * 2),
+                       ("w_v", kd * hidden * 2), ("q_norm_weight", head_dim * 2),
+                       ("k_norm_weight", head_dim * 2), ("axis", 8), ("eps", 4),
+                       ("neg_half", 4), ("to_heads", 16), ("q_back", 16), ("k_back", 16)):
+        off[name] = (cursor, size)
+        cursor += size
+    layers, edges = [], []
+
+    def add(xml):
+        layers.append(xml)
+        return len(layers) - 1
+
+    def edge(a, ap, b, bp):
+        edges.append(f'<edge from-layer="{a}" from-port="{ap}" to-layer="{b}" to-port="{bp}"/>')
+
+    def const(name, etype, dims, prec):
+        o, size = off[name]
+        shape = ", ".join(str(d) for d in dims)
+        return add(f'<layer id="{len(layers)}" name="{name}" type="Const" version="opset1">'
+                   f'<data element_type="{etype}" shape="{shape}" offset="{o}" size="{size}"/>'
+                   f"<output>{_port(0, dims, precision=prec)}</output></layer>")
+
+    def binop(kind, name, a, ap, da, b, bp, db, dout, prec="FP16", extra='auto_broadcast="numpy"'):
+        lid = add(f'<layer id="{len(layers)}" name="{name}" type="{kind}" version="opset1">'
+                  f"<data {extra}/>"
+                  f"<input>{_port(0, da, precision=prec)}{_port(1, db, precision=prec)}</input>"
+                  f"<output>{_port(2, dout, precision=prec)}</output></layer>")
+        edge(a, ap, lid, 0)
+        edge(b, bp, lid, 1)
+        return lid, 2
+
+    x_dims = (rows, hidden)
+    x = add(f'<layer id="0" name="input" type="Parameter" version="opset1">'
+            f'<data shape="{rows},{hidden}" element_type="f16"/>'
+            f"<output>{_port(0, x_dims, 'input')}</output></layer>")
+    axis = const("axis", "i64", (1,), "I64")
+    eps_c = const("eps", "f32", (1, 1), "FP32")
+    half = const("neg_half", "f32", (1, 1), "FP32")
+    to_heads = const("to_heads", "i64", (2,), "I64")
+
+    def project(wname, width):
+        w = const(wname, "f16", (width, hidden), "FP16")
+        return binop("MatMul", f"mm_{wname[-1]}", x, 0, x_dims, w, 0, (width, hidden),
+                     (rows, width), extra='transpose_a="false" transpose_b="true"')
+
+    def head_norm(src, width, heads, wname, back):
+        n_rows = "-1" if dyn else rows * heads
+        hd = (n_rows, head_dim)
+        rd = (n_rows, 1)
+        tag = wname[0]
+        r = add(f'<layer id="{len(layers)}" name="{tag}_heads" type="Reshape" version="opset1">'
+                f'<data special_zero="false"/>'
+                f"<input>{_port(0, (rows, width))}{_port(1, (2,), precision='I64')}</input>"
+                f"<output>{_port(2, hd)}</output></layer>")
+        edge(src[0], src[1], r, 0)
+        edge(to_heads, 0, r, 1)
+        f32 = add(f'<layer id="{len(layers)}" name="{tag}_f32" type="Convert" version="opset1">'
+                  f'<data destination_type="f32"/><input>{_port(0, hd)}</input>'
+                  f"<output>{_port(1, hd, precision='FP32')}</output></layer>")
+        edge(r, 2, f32, 0)
+        sq = binop("Multiply", f"{tag}_sq", f32, 1, hd, f32, 1, hd, hd, prec="FP32")
+        mean = add(f'<layer id="{len(layers)}" name="{tag}_mean" type="ReduceMean" version="opset1">'
+                   f'<data keep_dims="true"/>'
+                   f"<input>{_port(0, hd, precision='FP32')}{_port(1, (1,), precision='I64')}</input>"
+                   f"<output>{_port(2, rd, precision='FP32')}</output></layer>")
+        edge(sq[0], 2, mean, 0)
+        edge(axis, 0, mean, 1)
+        ae = binop("Add", f"{tag}_add_eps", mean, 2, rd, eps_c, 0, (1, 1), rd, prec="FP32")
+        rs = binop("Power", f"{tag}_rsqrt", ae[0], 2, rd, half, 0, (1, 1), rd, prec="FP32")
+        nm = binop("Multiply", f"{tag}_normed", f32, 1, hd, rs[0], 2, rd, hd, prec="FP32")
+        f16 = add(f'<layer id="{len(layers)}" name="{tag}_f16" type="Convert" version="opset1">'
+                  f'<data destination_type="f16"/><input>{_port(0, hd, precision="FP32")}</input>'
+                  f"<output>{_port(1, hd)}</output></layer>")
+        edge(nm[0], 2, f16, 0)
+        w = const(wname, "f16", (1, head_dim), "FP16")
+        sc = binop("Multiply", f"{tag}_scaled", f16, 1, hd, w, 0, (1, head_dim), hd)
+        bk = const(back, "i64", (2,), "I64")
+        out = add(f'<layer id="{len(layers)}" name="{tag}_rows" type="Reshape" version="opset1">'
+                  f'<data special_zero="false"/>'
+                  f"<input>{_port(0, hd)}{_port(1, (2,), precision='I64')}</input>"
+                  f"<output>{_port(2, (rows, width))}</output></layer>")
+        edge(sc[0], 2, out, 0)
+        edge(bk, 0, out, 1)
+        return out, 2
+
+    q = head_norm(project("w_q", qd), qd, q_heads, "q_norm_weight", "q_back")
+    k = head_norm(project("w_k", kd), kd, kv_heads, "k_norm_weight", "k_back")
+    v = project("w_v", kd)
+    cat = add(f'<layer id="{len(layers)}" name="qkv" type="Concat" version="opset1">'
+              f'<data axis="1"/>'
+              f"<input>{_port(0, (rows, qd))}{_port(1, (rows, kd))}{_port(2, (rows, kd))}</input>"
+              f"<output>{_port(3, (rows, out_w), 'output')}</output></layer>")
+    for i, src in enumerate((q, k, v)):
+        edge(src[0], src[1], cat, i)
+    res = add(f'<layer id="{len(layers)}" name="output" type="Result" version="opset1" '
+              f'output_names="output"><input>{_port(0, (rows, out_w))}</input></layer>')
+    edge(cat, 3, res, 0)
+    return (
+        '<?xml version="1.0"?>\n<net name="torchnative_qkv_norm" version="11">\n'
+        "  <layers>\n    " + "\n    ".join(layers) + "\n  </layers>\n"
+        "  <edges>\n    " + "\n    ".join(edges) + "\n  </edges>\n</net>\n"
+    )
+
+
+def qkv_norm_tail(q_heads: int, kv_heads: int, head_dim: int, eps: float) -> bytes:
+    """The non-weight tail of `qkv_norm_ir`'s blob: axis, eps, -0.5, reshape targets."""
+    return struct.pack("<qff", -1, float(eps), -0.5) + struct.pack(
+        "<6q", -1, int(head_dim), -1, int(q_heads) * int(head_dim),
+        -1, int(kv_heads) * int(head_dim))
+
+
 def embedding_ir(num_embeddings: int, embedding_dim: int, batch: "int | None" = 1) -> str:
     """OpenVINO IR v11 for `torch.nn.Embedding`: `Gather(weight, indices, axis=0)`.
 
@@ -2551,6 +2696,279 @@ class _NPUGatedMLP(_NPULinear):
         )
 
 
+#: The children a Qwen3-shaped attention has (#470). q_norm/k_norm are what
+#: set it apart from Llama's: a per-head RMSNorm on the query and key.
+QWEN3_ATTENTION_CHILDREN = ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm")
+_QKV_FUSED = ("q_proj", "k_proj", "v_proj", "q_norm", "k_norm")
+
+
+def _qwen3_attention_candidate(mod) -> bool:
+    """Shaped like a Qwen3 attention at all: has every child. Not a refusal."""
+    names = {n for n, _ in mod.named_children()}
+    return set(QWEN3_ATTENTION_CHILDREN) <= names
+
+
+def _qwen3_attention_shape(mod):
+    """`(dims, None)` with `dims = (hidden, q_heads, kv_heads, head_dim, eps)`,
+    or `(None, reason)` naming the child that does not fit."""
+    torch = _torch()
+    for name in ("q_proj", "k_proj", "v_proj"):
+        child = getattr(mod, name)
+        if not isinstance(child, torch.nn.Linear):
+            return None, (f"`{name}` is {type(child).__name__}, not torch.nn.Linear")
+        if getattr(child, "bias", None) is not None:
+            return None, (f"`{name}` has a bias, and the fused q/k/v graph emits none; "
+                          f"lowering it would drop the bias")
+        if not child.weight.dtype.is_floating_point:
+            return None, (f"`{name}` has a {child.weight.dtype} weight; the fused graph is f16")
+    for name in ("q_norm", "k_norm"):
+        child = getattr(mod, name)
+        if not _rmsnorm_candidate(child):
+            return None, f"`{name}` is {type(child).__name__}, not an RMSNorm leaf"
+        why = _rmsnorm_refusal(child)
+        if why is not None:
+            return None, f"`{name}`: {why}"
+    head_dim = int(mod.q_norm.weight.numel())
+    if int(mod.k_norm.weight.numel()) != head_dim:
+        return None, (f"`k_norm` has {int(mod.k_norm.weight.numel())} features but "
+                      f"`q_norm` has {head_dim}; both must be the head dimension")
+    eps_q, eps_k = _rmsnorm_eps(mod.q_norm), _rmsnorm_eps(mod.k_norm)
+    if eps_q != eps_k:
+        return None, f"`q_norm` eps {eps_q} differs from `k_norm` eps {eps_k}; the graph has one"
+    hidden = int(mod.q_proj.in_features)
+    for name in ("k_proj", "v_proj"):
+        if int(getattr(mod, name).in_features) != hidden:
+            return None, f"`{name}` reads {getattr(mod, name).in_features} features, `q_proj` {hidden}"
+    qd, kd = int(mod.q_proj.out_features), int(mod.k_proj.out_features)
+    if int(mod.v_proj.out_features) != kd:
+        return None, f"`v_proj` writes {mod.v_proj.out_features} features, `k_proj` {kd}"
+    if qd % head_dim or kd % head_dim:
+        return None, (f"`q_proj` ({qd}) and `k_proj` ({kd}) widths are not whole heads "
+                      f"of head_dim={head_dim}")
+    try:
+        qkv_norm_ir(hidden, qd // head_dim, kd // head_dim, head_dim, 1, eps_q)
+    except IntelNPUUnsupported as exc:
+        return None, str(exc).split("torchnative intelnpu: ", 1)[-1]
+    return (hidden, qd // head_dim, kd // head_dim, head_dim, eps_q), None
+
+
+class _NPUQKVNorm(_NPULinear):
+    """A Qwen3 attention's q/k/v projections and q_norm/k_norm as ONE compiled
+    model (#470). It sits at `q_proj`; `k_proj`/`v_proj` become `_QKVPart`
+    views of its output and `q_norm`/`k_norm` become `_HeadNormInGraph`, so
+    transformers' own attention forward runs unchanged.
+
+    Forward returns the normed query rows and keeps the whole output, keyed on
+    the input tensor's identity, for the `k_proj` and `v_proj` calls that
+    follow with the same `hidden_states`. A call with any other tensor runs
+    the graph again (counted in `misses`), so a different calling order is
+    slower, never wrong.
+    """
+
+    def __init__(self, mod, device: str = "NPU", library: str | None = None,
+                 core: "OpenVINO | None" = None):
+        torch = _torch()
+        torch.nn.Module.__init__(self)
+        dims, reason = _qwen3_attention_shape(mod)
+        if reason is not None:
+            raise IntelNPUUnsupported(
+                f"torchnative intelnpu: {type(mod).__name__} is not lowered as one "
+                f"q/k/v graph: {reason}.")
+        self.hidden, self.q_heads, self.kv_heads, self.head_dim, self.eps = dims
+        f16 = torch.float16
+        self.q_weight = torch.nn.Parameter(mod.q_proj.weight.detach().to(f16))
+        self.k_weight = torch.nn.Parameter(mod.k_proj.weight.detach().to(f16))
+        self.v_weight = torch.nn.Parameter(mod.v_proj.weight.detach().to(f16))
+        self.q_norm_weight = torch.nn.Parameter(mod.q_norm.weight.detach().to(f16))
+        self.k_norm_weight = torch.nn.Parameter(mod.k_norm.weight.detach().to(f16))
+        self.q_width = self.q_heads * self.head_dim
+        self.kv_width = self.kv_heads * self.head_dim
+        self.in_features = self.hidden
+        self.out_features = self.q_width + 2 * self.kv_width
+        self.bias = None
+        self.device_name = device
+        self.library = library
+        self._compiled = {}
+        self._ov = core
+        self.execution_devices = None
+        self.host = False
+        self.misses = 0
+        self._stash = None
+        self._init_shape_state()
+
+    def _weights_blob(self) -> bytes:
+        return (f16_bytes(self.q_weight) + f16_bytes(self.k_weight) + f16_bytes(self.v_weight)
+                + f16_bytes(self.q_norm_weight) + f16_bytes(self.k_norm_weight)
+                + qkv_norm_tail(self.q_heads, self.kv_heads, self.head_dim, self.eps))
+
+    def _ir(self, batch):
+        return qkv_norm_ir(self.hidden, self.q_heads, self.kv_heads, self.head_dim,
+                           batch, self.eps)
+
+    def _host_reference(self, x):
+        torch = _torch()
+        f = torch.float32
+        x = x.to(f).reshape(-1, self.hidden)
+        rows = x.shape[0]
+
+        def head_norm(t, w):
+            hs = t.reshape(rows, -1, self.head_dim)
+            var = hs.pow(2).mean(-1, keepdim=True)
+            normed = (hs * torch.rsqrt(var + self.eps)).to(torch.float16).to(f)
+            return (normed * w.detach().to(f)).reshape(rows, -1)
+
+        q = head_norm(x @ self.q_weight.detach().to(f).t(), self.q_norm_weight)
+        k = head_norm(x @ self.k_weight.detach().to(f).t(), self.k_norm_weight)
+        v = x @ self.v_weight.detach().to(f).t()
+        return torch.cat([q, k, v], dim=1)
+
+    def _full(self, x):
+        if self.host:
+            shape = tuple(x.shape)
+            return self._host_reference(x).reshape(*shape[:-1], self.out_features).to(x.dtype)
+        return _NPULinear.forward(self, x)
+
+    def forward(self, x):
+        y = self._full(x)
+        self._stash = (x, y)
+        return y[..., : self.q_width]
+
+    def _take(self, x, clear):
+        stash = self._stash
+        if stash is not None and stash[0] is x:
+            y = stash[1]
+        else:
+            self.misses += 1
+            y = self._full(x)
+            self._stash = (x, y)
+        if clear:
+            self._stash = None
+        return y
+
+    def extra_repr(self) -> str:
+        return (f"hidden={self.hidden}, q_heads={self.q_heads}, kv_heads={self.kv_heads}, "
+                f"head_dim={self.head_dim}, device={self.device_name!r}, "
+                f"execution_devices={self.execution_devices}, shapes={self.shape_mode!r}")
+
+
+def _qkv_part_class():
+    torch = _torch()
+
+    class _QKVPartImpl(torch.nn.Module):
+        """`k_proj` or `v_proj` of a fused attention: a slice of the q/k/v graph's output."""
+
+        def __init__(self, leader, part):
+            super().__init__()
+            object.__setattr__(self, "_leader", leader)
+            self.part = part
+
+        def forward(self, x):
+            lead = self._leader
+            y = lead._take(x, clear=(self.part == "v"))
+            q, kv = lead.q_width, lead.kv_width
+            if self.part == "k":
+                return y[..., q:q + kv]
+            return y[..., q + kv:q + 2 * kv]
+
+        def extra_repr(self):
+            return f"part={self.part!r}, computed by the fused q/k/v graph at q_proj"
+
+    class _HeadNormInGraphImpl(torch.nn.Module):
+        """`q_norm` or `k_norm` of a fused attention: already applied inside the graph."""
+
+        def __init__(self, which):
+            super().__init__()
+            self.which = which
+
+        def forward(self, x):
+            return x
+
+        def extra_repr(self):
+            return f"{self.which} is applied inside the fused q/k/v graph at q_proj"
+
+    return _QKVPartImpl, _HeadNormInGraphImpl
+
+
+def _fuse_qwen3_attention(mod, device, library, core, host=False):
+    """Swap `mod`'s q/k/v/norm children for the fused graph in place. Returns the leader."""
+    part_cls, norm_cls = _qkv_part_class()
+    leader = _NPUQKVNorm(mod, device, library, core=core)
+    leader.host = host
+    mod.add_module("q_proj", leader)
+    mod.add_module("k_proj", part_cls(leader, "k"))
+    mod.add_module("v_proj", part_cls(leader, "v"))
+    mod.add_module("q_norm", norm_cls("q_norm"))
+    mod.add_module("k_norm", norm_cls("k_norm"))
+    return leader
+
+
+def _is_fused_attention_part(mod) -> bool:
+    return type(mod).__name__ in ("_QKVPartImpl", "_HeadNormInGraphImpl")
+
+
+def _qwen3_attention_refusal(mod):
+    """`None` if `mod` is a Qwen3-shaped attention whose forward computes the same
+    thing with q/k/v and the head norms in one graph; otherwise the reason.
+
+    Structure (`_qwen3_attention_shape`) and then behaviour: `mod` runs once on a
+    fixed probe with its own children and once with the fused graph evaluated on
+    the host, and the two must agree; the probe must also tell the fused graph
+    from the same graph without the head norms, or it is refused as uncheckable.
+    """
+    torch = _torch()
+    dims, reason = _qwen3_attention_shape(mod)
+    if reason is not None:
+        return reason
+    hidden, q_heads, kv_heads, head_dim, eps = dims
+    rows = 3
+    dtype = mod.q_proj.weight.dtype
+    x = (torch.sin(torch.arange(rows * hidden, dtype=torch.float32) * 0.37 + 0.1) * 2.0
+         ).reshape(1, rows, hidden).to(dtype)
+    cos = torch.ones(1, rows, head_dim, dtype=dtype)
+    sin = torch.zeros(1, rows, head_dim, dtype=dtype)
+    saved = {n: getattr(mod, n) for n in _QKV_FUSED}
+    try:
+        with torch.no_grad():
+            want = mod(x, (cos, sin), None)[0]
+            _fuse_qwen3_attention(mod, "NPU", None, None, host=True)
+            got = mod(x, (cos, sin), None)[0]
+            for n in ("q_proj", "k_proj", "v_proj"):
+                mod.add_module(n, saved[n])
+            for n in ("q_norm", "k_norm"):
+                mod.add_module(n, torch.nn.Identity())
+            unnormed = mod(x, (cos, sin), None)[0]
+    except Exception as exc:  # noqa: BLE001 -- named, not swallowed
+        return (f"running it once on a probe input raised {type(exc).__name__}: {exc}, "
+                f"so what it computes could not be checked")
+    finally:
+        for n, child in saved.items():
+            mod.add_module(n, child)
+    scale = float(want.abs().max())
+    tolerance = 2e-2 * max(scale, 1e-30)
+    distinct = float((want - unnormed).abs().max())
+    if not distinct > 5 * tolerance:
+        return (f"the probe cannot tell the head norms from none (differ by {distinct:.3e}, "
+                f"tolerance {tolerance:.3e}), so its behaviour could not be checked")
+    error = float((got.to(want.dtype) - want).abs().max())
+    if not error <= tolerance:
+        return (f"its forward with q/k/v and q_norm/k_norm as one graph differs by "
+                f"{error:.3e} on a probe (tolerance {tolerance:.3e}); it does not use "
+                f"them the way Qwen3's attention does")
+    return None
+
+
+def _attention_decision(path, child, predicate):
+    """`(fuse, reason)` for one module; `(False, None)` when not a candidate."""
+    if not _qwen3_attention_candidate(child):
+        return False, None
+    if predicate is not None:
+        excluded = [n for n in _QKV_FUSED if not predicate(f"{path}.{n}", getattr(child, n))]
+        if excluded:
+            return False, f"the predicate excludes {excluded}, and fusing would lower them anyway"
+    reason = _qwen3_attention_refusal(child)
+    return reason is None, reason
+
+
 def _rmsnorm_candidate(mod) -> bool:
     """Whether `mod` is shaped like an RMSNorm leaf (e.g. `LlamaRMSNorm`,
     `Qwen2RMSNorm`, `Qwen3RMSNorm`, `MistralRMSNorm`, `torch.nn.RMSNorm`).
@@ -2831,12 +3249,24 @@ def plan_lowering(model, predicate=None):
     torch = _torch()
     eligible, skipped, left = [], [], {}
     fused, unfused = [], []
+    fused_attention, unfused_attention = [], []
     moved = 0
 
-    def walk(parent, prefix):
+    def walk(parent, prefix, skip=()):
         nonlocal moved
         for name, child in list(parent.named_children()):
+            if name in skip:
+                continue
             path = f"{prefix}{name}"
+            afuse, awhy = _attention_decision(path, child, predicate)
+            if afuse:
+                eligible.append(f"{path}.q_proj")
+                fused_attention.append(path)
+                moved += sum(getattr(child, n).weight.numel() for n in _QKV_FUSED)
+                walk(child, f"{path}.", skip=_QKV_FUSED)
+                continue
+            if awhy is not None:
+                unfused_attention.append((path, awhy))
             fuse, why = _fusion_decision(path, child, predicate)
             if fuse:
                 eligible.append(path)
@@ -2909,6 +3339,8 @@ def plan_lowering(model, predicate=None):
         "eligible": eligible,
         "fused": fused,
         "unfused": unfused,
+        "fused_attention": fused_attention,
+        "unfused_attention": unfused_attention,
         "skipped": skipped,
         "left_on_cpu": dict(sorted(left.items())),
         "fully_offloaded": not left and not skipped,
@@ -3006,6 +3438,7 @@ def _compile_model(model, device: str = "NPU", library: str | None = None,
         )
     swapped, left, skipped = [], {}, []
     fused, unfused = [], []
+    fused_attention, unfused_attention = [], []
     moved_parameters = 0
     # None during the walk, deliberately. The walk needs no OpenVINO -- it is
     # `named_children()` plus the pure `linear_ir` eligibility check -- and
@@ -3024,6 +3457,19 @@ def _compile_model(model, device: str = "NPU", library: str | None = None,
         nonlocal moved_parameters
         for name, child in list(parent.named_children()):
             path = f"{prefix}{name}"
+            if isinstance(child, _NPULinear) or _is_fused_attention_part(child):
+                continue
+            afuse, awhy = _attention_decision(path, child, predicate)
+            if afuse:
+                numel = sum(getattr(child, n).weight.numel() for n in _QKV_FUSED)
+                _fuse_qwen3_attention(child, device, library, core)
+                swapped.append(f"{path}.q_proj")
+                fused_attention.append(path)
+                moved_parameters += numel
+                walk(child, f"{path}.")
+                continue
+            if awhy is not None:
+                unfused_attention.append((path, awhy))
             # A gated MLP is tested BEFORE recursing into it, so it is lowered
             # as one graph rather than as its three projections. Order is the
             # mechanism: recursing first would silently produce the slower
@@ -3251,6 +3697,11 @@ def _compile_model(model, device: str = "NPU", library: str | None = None,
         # Gated-MLP subtrees lowered as one graph each (`_NPUGatedMLP`). Every
         # entry is also in `swapped`.
         "fused": fused,
+        # Qwen3-shaped attentions whose q/k/v and q_norm/k_norm run as one graph
+        # (`_NPUQKVNorm` at `<path>.q_proj`, #470), and `(path, reason)` for
+        # those refused by name; a refused one's leaves are still lowered.
+        "fused_attention": fused_attention,
+        "unfused_attention": unfused_attention,
         # `(path, reason)` for modules shaped like a gated MLP that were NOT
         # fused, with what is missing. Their Linears were still offered to the
         # leaf path, so they may well be in `swapped`; this says why they are
