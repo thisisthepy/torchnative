@@ -230,7 +230,7 @@ _SHAPES = (
 def test_counters_name_the_build():
     c = _counters()
     for key in ("built", "routed", "enabled", "calls", "threaded_calls", "threads",
-                "thread_madds", "lanes", "simd"):
+                "thread_madds", "lanes", "simd", "prefill_rows", "tile_rows", "prefill_tiles"):
         assert key in c, (key, c)
     assert c["built"] is True
     assert c["routed"] is True, "routed on every build (#466)"
@@ -594,6 +594,57 @@ def test_a_request_s_rows_do_not_depend_on_what_shares_the_call():
     assert not failures, "request A's rows depend on what shares the call: " + "; ".join(failures)
     print(f"    sdpa: request A's {len(alone)} outputs equal bit for bit alone, packed, "
           f"with masked keys and with more query rows")
+
+def _prefill_rows_equal_one_row_calls(shape, mask_kind, causal, seed):
+    """A prefill call of `shape` against its rows called one at a time, bit for
+    bit; returns how many prefill tiles the call took (counter delta)."""
+    b, h, hk, l, s, d = shape
+    whole = _case(shape, seed=seed, mask_kind=mask_kind)
+    before = _counters()
+    out_t, lse_t = _sdpa(whole["q"], whole["k"], whole["v"], whole["mt"], None, causal)
+    after = _counters()
+    assert after["calls"] - before["calls"] == 1
+    out, lse = _flat(out_t), _flat(lse_t)
+    for bi in range(b):
+        k1 = _dense(whole["kf"][bi * hk * s * d:(bi + 1) * hk * s * d], (1, hk, s, d))
+        v1 = _dense(whole["vf"][bi * hk * s * d:(bi + 1) * hk * s * d], (1, hk, s, d))
+        for i in range(l):
+            qrows = []
+            for hi in range(h):
+                base = ((bi * h + hi) * l + i) * d
+                qrows.extend(whole["qf"][base:base + d])
+            q1 = _dense(qrows, (1, h, 1, d))
+            if causal:
+                # row i of the causal rule as the explicit mask entry
+                m1 = _dense([0.0 if j <= i else float("-inf") for j in range(s)], (1, 1, 1, s))
+            else:
+                m1 = _dense(whole["mask"][i * s:(i + 1) * s], (1, 1, 1, s))
+            o1, l1 = _sdpa(q1, k1, v1, m1)
+            o1f, l1f = _flat(o1), _flat(l1)
+            for hi in range(h):
+                r = (bi * h + hi) * l + i
+                assert _bits(o1f[hi * d:(hi + 1) * d]) == _bits(out[r * d:(r + 1) * d]), \
+                    f"{shape} batch {bi} row {i} head {hi}"
+                assert _bits([l1f[hi]]) == _bits([lse[r]]), f"{shape} batch {bi} row {i} head {hi} lse"
+    return after["prefill_tiles"] - before["prefill_tiles"]
+
+
+def test_a_prefill_takes_row_tiles_and_each_row_equals_its_one_row_call():
+    """#467: from `PREFILL_ROWS` query rows a call computes several rows of one
+    head per pass over the cache (for speed), each row in the stated order, so
+    every row still equals its one-row call bit for bit. 37 rows leave a tail
+    tile; 31 rows stay on the one-row path."""
+    c = _counters()
+    assert c["prefill_rows"] == 32, c
+    assert c["tile_rows"] >= 2, c
+    tiles = _prefill_rows_equal_one_row_calls((2, 3, 1, 37, 41, 24), "11ls", False, 70)
+    per_head = -(-37 // c["tile_rows"])
+    assert tiles == 2 * 3 * per_head, (tiles, per_head)
+    tiles = _prefill_rows_equal_one_row_calls((1, 2, 2, 37, 37, 19), None, True, 71)
+    assert tiles == 2 * per_head, tiles
+    assert _prefill_rows_equal_one_row_calls((1, 2, 1, 31, 31, 16), "11ls", False, 72) == 0
+    print(f"    sdpa_decode: 37-row prefills took {c['tile_rows']}-row tiles, every row == its one-row call bit for bit; 31 rows took none")
+
 
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
