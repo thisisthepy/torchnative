@@ -180,6 +180,30 @@ static THREAD_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_BYTES);
 static SHARE_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_SHARE_BYTES);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static THREADED_CALLS: AtomicU64 = AtomicU64::new(0);
+static REDUCED_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Widened `float32` a reduced-precision call keeps per participant: one block
+/// of weight columns, sized to stay in the first-level cache (#475).
+const BLOCK_FLOATS: usize = 8 * 1024;
+
+/// The weight as stored: `float32` is read in place; `bfloat16` and `float16`
+/// are widened one block of columns at a time.
+#[derive(Clone, Copy)]
+enum Weight<'a> {
+    F32(&'a [f32]),
+    Bf16(&'a [half::bf16]),
+    F16(&'a [half::f16]),
+}
+
+impl Weight<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Weight::F32(v) => v.len(),
+            Weight::Bf16(v) => v.len(),
+            Weight::F16(v) => v.len(),
+        }
+    }
+}
 /// 0 automatic, 1 baseline, 2 avx2, 3 avx512: a ceiling, never a promise.
 static SIMD_CEILING: AtomicU8 = AtomicU8::new(0);
 /// 0 means automatic (see `configured_threads`).
@@ -562,7 +586,11 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
     if !ENABLED.load(Ordering::Relaxed) || !routed() {
         return None;
     }
-    if lhs.dtype() != DType::F32 || rhs.dtype() != DType::F32 {
+    // `float32`, or `bfloat16` / `float16` on both sides (#475): the GEMM of
+    // those accumulates in `float32` (`aten.rs::gemm_accumulate_in`), and the
+    // kernel computes exactly that from the exactly widened operands.
+    let dtype = lhs.dtype();
+    if rhs.dtype() != dtype || !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
         return None;
     }
     if !matches!(lhs.device(), Device::Cpu) || !matches!(rhs.device(), Device::Cpu) {
@@ -582,22 +610,58 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
 
     let (lhs_guard, lhs_layout) = lhs.storage_and_layout();
     let (rhs_guard, rhs_layout) = rhs.storage_and_layout();
-    let a = match &*lhs_guard {
-        Storage::Cpu(CpuStorage::F32(v)) => v.get(lhs_layout.start_offset()..)?,
-        _ => return None,
-    };
     let b = match &*rhs_guard {
-        Storage::Cpu(CpuStorage::F32(v)) => v.get(rhs_layout.start_offset()..)?,
+        Storage::Cpu(CpuStorage::F32(v)) => Weight::F32(v.get(rhs_layout.start_offset()..)?),
+        Storage::Cpu(CpuStorage::BF16(v)) => Weight::Bf16(v.get(rhs_layout.start_offset()..)?),
+        Storage::Cpu(CpuStorage::F16(v)) => Weight::F16(v.get(rhs_layout.start_offset()..)?),
         _ => return None,
     };
     // The slices every row and column read must exist. candle's layouts are
     // in bounds by construction; this is the check that makes the reads below
     // safe code rather than a promise.
-    if a.len() < (m - 1) * lhs_rs + k || b.len() < (n - 1) * rhs_cs + k {
+    if b.len() < (n - 1) * rhs_cs + k {
+        return None;
+    }
+    // The activation rows, `m * k` values: read in place in `float32`, else
+    // widened whole (a few kilobytes) into rows of stride `k`.
+    let widened_lhs: Vec<f32>;
+    let (a, lhs_rs): (&[f32], usize) = match &*lhs_guard {
+        Storage::Cpu(CpuStorage::F32(v)) => (v.get(lhs_layout.start_offset()..)?, lhs_rs),
+        Storage::Cpu(CpuStorage::BF16(v)) => {
+            let v = v.get(lhs_layout.start_offset()..)?;
+            if v.len() < (m - 1) * lhs_rs + k {
+                return None;
+            }
+            let mut w = vec![0f32; m * k];
+            for i in 0..m {
+                crate::reduced::widen_bf16_slice(&v[i * lhs_rs..i * lhs_rs + k], &mut w[i * k..(i + 1) * k]);
+            }
+            widened_lhs = w;
+            (&widened_lhs, k)
+        }
+        Storage::Cpu(CpuStorage::F16(v)) => {
+            let v = v.get(lhs_layout.start_offset()..)?;
+            if v.len() < (m - 1) * lhs_rs + k {
+                return None;
+            }
+            let mut w = vec![0f32; m * k];
+            for i in 0..m {
+                crate::reduced::widen_f16_slice(&v[i * lhs_rs..i * lhs_rs + k], &mut w[i * k..(i + 1) * k]);
+            }
+            widened_lhs = w;
+            (&widened_lhs, k)
+        }
+        _ => return None,
+    };
+    if a.len() < (m - 1) * lhs_rs + k {
         return None;
     }
 
     let mut dst = vec![0f32; m * n];
+    // The split is sized by the `float32` weight the bodies read: a reduced
+    // weight streams half the bytes but is widened first, so its work per
+    // element is at least the `float32` work (#475: sizing by storage bytes
+    // halved the threads and left `bfloat16` slower).
     let bytes = k.saturating_mul(n).saturating_mul(std::mem::size_of::<f32>());
     let (threads, _) = configured_threads();
     // Participants of this call: the configured threads, at most one per
@@ -616,10 +680,13 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
     }
 
     CALLS.fetch_add(1, Ordering::Relaxed);
+    if !matches!(b, Weight::F32(_)) {
+        REDUCED_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     let dst_ptr = dst.as_mut_ptr() as usize;
     let isa = isa();
     match pool {
-        None => dispatch_rows(isa, m, k, n, a, lhs_rs, b, rhs_cs, dst_ptr, 0, n),
+        None => dispatch_weight(isa, m, k, n, a, lhs_rs, b, rhs_cs, dst_ptr, 0, n),
         Some(pool) => {
             THREADED_CALLS.fetch_add(1, Ordering::Relaxed);
             // Whole groups of four columns per thread (the AVX-512 body's group).
@@ -634,11 +701,93 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
                 // `start..end` of every row of `dst` and no other worker writes
                 // them; `dst` outlives `execute`, which joins every worker before
                 // it returns; nothing reads `dst` until then.
-                dispatch_rows(isa, m, k, n, a, lhs_rs, b, rhs_cs, dst_ptr, start, end);
+                dispatch_weight(isa, m, k, n, a, lhs_rs, b, rhs_cs, dst_ptr, start, end);
             });
         }
     }
     Some(Tensor::from_vec(dst, (m, n), &Device::Cpu))
+}
+
+/// Columns `col_start..col_end` against the weight as stored. `float32` goes
+/// straight to `dispatch_rows`; a reduced-precision weight is widened one
+/// block of columns at a time into a buffer of this call's own (columns of
+/// stride `k`), and the block runs through the same `dispatch_rows` with the
+/// destination shifted to its first column. Widening is exact and the body
+/// sees the same `float32` columns a whole-tensor widen would have given it,
+/// so every element is the same bits as before #475; only the copy of the
+/// whole weight is gone.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_weight(
+    isa: Isa,
+    m: usize,
+    k: usize,
+    n: usize,
+    lhs: &[f32],
+    lhs_rs: usize,
+    rhs: Weight<'_>,
+    rhs_cs: usize,
+    dst: usize,
+    col_start: usize,
+    col_end: usize,
+) {
+    if let Weight::F32(b) = rhs {
+        return dispatch_rows(isa, m, k, n, lhs, lhs_rs, b, rhs_cs, dst, col_start, col_end);
+    }
+    if col_start >= col_end {
+        return;
+    }
+    thread_local! {
+        // One widened block per thread, kept across calls: a decode step makes
+        // about two hundred of these calls, and allocating and zeroing the
+        // block each time cost as much as the widening itself.
+        static BLOCK_BUF: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let block = (BLOCK_FLOATS / k).max(1).next_multiple_of(4);
+    let need = block.min(col_end - col_start) * k;
+    BLOCK_BUF.with(|cell| {
+        let mut held = cell.borrow_mut();
+        if held.len() < need {
+            held.resize(need, 0.0);
+        }
+        widen_blocks(isa, m, k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end, block, &mut held[..need]);
+    });
+}
+
+/// The block loop of `dispatch_weight`, over the caller's buffer.
+#[allow(clippy::too_many_arguments)]
+fn widen_blocks(
+    isa: Isa,
+    m: usize,
+    k: usize,
+    n: usize,
+    lhs: &[f32],
+    lhs_rs: usize,
+    rhs: Weight<'_>,
+    rhs_cs: usize,
+    dst: usize,
+    col_start: usize,
+    col_end: usize,
+    block: usize,
+    buf: &mut [f32],
+) {
+    let mut j0 = col_start;
+    while j0 < col_end {
+        let cols = block.min(col_end - j0);
+        for q in 0..cols {
+            let src = (j0 + q) * rhs_cs;
+            let out = &mut buf[q * k..(q + 1) * k];
+            match rhs {
+                Weight::Bf16(v) => crate::reduced::widen_bf16_slice(&v[src..src + k], out),
+                Weight::F16(v) => crate::reduced::widen_f16_slice(&v[src..src + k], out),
+                Weight::F32(_) => unreachable!(),
+            }
+        }
+        // Column `q` of the block is column `j0 + q` of the product: the
+        // destination pointer moves by `j0` floats and keeps row stride `n`.
+        let shifted = dst + j0 * std::mem::size_of::<f32>();
+        dispatch_rows(isa, m, k, n, lhs, lhs_rs, &buf[..cols * k], k, shifted, 0, cols);
+        j0 += cols;
+    }
 }
 
 /// Pick the row-count instantiation and the instruction set.
@@ -1003,6 +1152,7 @@ fn skinny_gemm_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
     d.set_item("enabled", ENABLED.load(Ordering::Relaxed))?;
     d.set_item("calls", CALLS.load(Ordering::Relaxed))?;
     d.set_item("threaded_calls", THREADED_CALLS.load(Ordering::Relaxed))?;
+    d.set_item("reduced_calls", REDUCED_CALLS.load(Ordering::Relaxed))?;
     let (threads, source) = configured_threads();
     d.set_item("threads", threads)?;
     d.set_item("threads_source", source)?;
