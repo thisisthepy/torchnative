@@ -43,7 +43,8 @@
 //!    general path (it turns a negative zero positive). Then `+ mask[b, h, i, j]`
 //!    when there is a mask.
 //! 2. `max` over the scores (NaN if any score is NaN, as `amax` answers),
-//!    `w[j] = exp(score[j] - max)` with the standard library's `f32::exp`,
+//!    `w[j] = exp(score[j] - max)` with the kernel's own `exp_s` (#467; vector
+//!    lanes answer the same bits),
 //!    `sum` of the `w` in key order, `p[j] = w[j] / sum`.
 //! 3. `out[d] = sum over j in key order of p[j] * v[j][d]`, one fused
 //!    multiply-add per term where the target has one; `logsumexp = ln(sum) + max`.
@@ -509,17 +510,17 @@ fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
             max[t] = if nan { f32::NAN } else { mx };
         }
 
-        // 2. the weights and their sum, per row in key order
-        let mut sum = [0f32; TILE_ROWS];
+        // 2. the weights `exp(score - max)`, four lanes at a time where the
+        // target has NEON (the lanes answer `exp_s`'s bits), then each row's
+        // sum in key order, the rows' chains interleaved.
         for t in 0..n {
-            let row = &mut scores[t * s..(t + 1) * s];
-            let mut acc = 0f32;
-            for w in row.iter_mut() {
-                let e = (*w - max[t]).exp();
-                *w = e;
-                acc += e;
+            exp_shifted(&mut scores[t * s..(t + 1) * s], max[t]);
+        }
+        let mut sum = [0f32; TILE_ROWS];
+        for j in 0..s {
+            for t in 0..n {
+                sum[t] += scores[t * s + j];
             }
-            sum[t] = acc;
         }
 
         // 3. the weighted sums. `p[j] = w[j] / sum` in place, then the output
@@ -618,6 +619,91 @@ fn dot_tile<const FMA: bool>(q: &[&[f32]; TILE_ROWS], k: &[f32]) -> [f32; TILE_R
         }
         s
     })
+}
+
+// The exponential of the stated arithmetic (#467): Cephes' `expf`
+// (Cody-Waite reduction by `ln 2` in two parts, a degree-5 polynomial,
+// scaling by `2^n` in two halves so the subnormal range rounds once). Every
+// step is one IEEE operation or one fused multiply-add, written the same way in
+// `exp_s` and in the NEON lanes, so both answer the same bits; NaN in, NaN
+// out; below `EXP_LO` exactly zero, so a masked key weighs nothing.
+const EXP_LO: f32 = -103.5;
+const EXP_HI: f32 = 89.0;
+const LOG2E: f32 = 1.442_695_04;
+const LN2_HI: f32 = 0.693_359_375;
+const LN2_LO: f32 = -2.121_944_4e-4;
+const EXP_P: [f32; 6] = [1.987_569_15e-4, 1.398_199_95e-3, 8.333_451_9e-3, 4.166_579_59e-2, 1.666_666_55e-1, 5.000_000_12e-1];
+
+/// The scalar twin of the NEON exponential, bit for bit.
+#[inline(always)]
+pub(crate) fn exp_s(x: f32) -> f32 {
+    if x.is_nan() {
+        return x;
+    }
+    if x < EXP_LO {
+        return 0.0;
+    }
+    let xc = x.min(EXP_HI);
+    let fx = (xc * LOG2E + 0.5).floor();
+    let r = fx.mul_add(-LN2_HI, xc);
+    let r = fx.mul_add(-LN2_LO, r);
+    let mut p = EXP_P[0];
+    for &c in &EXP_P[1..] {
+        p = p.mul_add(r, c);
+    }
+    let r2 = r * r;
+    let y = p.mul_add(r2, r) + 1.0;
+    let n = fx as i32;
+    let n1 = n >> 1;
+    let n2 = n - n1;
+    y * f32::from_bits(((n1 + 127) as u32) << 23) * f32::from_bits(((n2 + 127) as u32) << 23)
+}
+
+/// `row[j] = exp(row[j] - max)` for every `j`: the subtraction rounded once,
+/// then `exp_s`'s bits, four lanes at a time on aarch64.
+#[inline(always)]
+fn exp_shifted(row: &mut [f32], max: f32) {
+    let mut j = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: loads and stores `j..j + 4` with `j + 4 <= row.len()`.
+        unsafe {
+            let m = vdupq_n_f32(max);
+            let lo = vdupq_n_f32(EXP_LO);
+            let hi = vdupq_n_f32(EXP_HI);
+            let half = vdupq_n_f32(0.5);
+            let one = vdupq_n_f32(1.0);
+            let bias = vdupq_n_s32(127);
+            while j + 4 <= row.len() {
+                let x = vsubq_f32(vld1q_f32(row.as_ptr().add(j)), m);
+                let xc = vminnmq_f32(x, hi);
+                let fx = vrndmq_f32(vaddq_f32(vmulq_f32(xc, vdupq_n_f32(LOG2E)), half));
+                let r = vfmaq_f32(xc, fx, vdupq_n_f32(-LN2_HI));
+                let r = vfmaq_f32(r, fx, vdupq_n_f32(-LN2_LO));
+                let mut p = vdupq_n_f32(EXP_P[0]);
+                for &c in &EXP_P[1..] {
+                    p = vfmaq_f32(vdupq_n_f32(c), p, r);
+                }
+                let r2 = vmulq_f32(r, r);
+                let y = vaddq_f32(vfmaq_f32(r, p, r2), one);
+                let n = vcvtq_s32_f32(fx);
+                let n1 = vshrq_n_s32::<1>(n);
+                let n2 = vsubq_s32(n, n1);
+                let s1 = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(n1, bias)));
+                let s2 = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(n2, bias)));
+                let mut e = vmulq_f32(vmulq_f32(y, s1), s2);
+                // below EXP_LO: zero; NaN: the NaN itself
+                e = vbslq_f32(vcltq_f32(x, lo), vdupq_n_f32(0.0), e);
+                e = vbslq_f32(vceqq_f32(x, x), e, x);
+                vst1q_f32(row.as_mut_ptr().add(j), e);
+                j += 4;
+            }
+        }
+    }
+    for w in row[j..].iter_mut() {
+        *w = exp_s(*w - max);
+    }
 }
 
 /// `dot_tile` against two key rows at once, each result in `dot`'s order.
@@ -807,7 +893,7 @@ fn rows<const FMA: bool>(p: &Problem<'_>, row_start: usize, row_end: usize) {
         // 2. the weights and their sum
         let mut sum = 0f32;
         for score in scores.iter_mut() {
-            let w = (*score - max).exp();
+            let w = exp_s(*score - max);
             *score = w;
             sum += w;
         }
@@ -846,6 +932,7 @@ fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
     d.set_item("lanes", LANES)?;
     d.set_item("simd", simd_name())?;
     d.set_item("prefill_rows", PREFILL_ROWS)?;
+    d.set_item("exp", "polynomial (Cephes expf, Cody-Waite), one op sequence for vector lanes and scalar")?;
     d.set_item("tile_rows", TILE_ROWS)?;
     d.set_item("prefill_tiles", PREFILL_TILES.load(Ordering::Relaxed))?;
     Ok(d.into_any().unbind())
@@ -854,4 +941,36 @@ fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sdpa_decode_counters, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod exp_tests {
+    use super::*;
+
+    #[test]
+    fn vector_lanes_equal_the_scalar_twin_and_stay_within_two_ulp() {
+        let mut xs: Vec<f32> = (0..200_000).map(|i| -110.0 + i as f32 * 0.001_005).collect();
+        xs.extend([0.0, -0.0, f32::NEG_INFINITY, f32::NAN, 88.0, 89.5, -87.3, -103.4, -103.6, 1e-30]);
+        let mut row = xs.clone();
+        exp_shifted(&mut row, 0.0);
+        let mut worst = 0f64;
+        for (&x, &got) in xs.iter().zip(&row) {
+            let twin = exp_s(x - 0.0);
+            assert!(got.to_bits() == twin.to_bits() || (got.is_nan() && twin.is_nan()), "x={x}: {got} vs {twin}");
+            if x.is_nan() {
+                assert!(got.is_nan());
+                continue;
+            }
+            if x < EXP_LO {
+                assert_eq!(got, 0.0, "x={x}");
+                continue;
+            }
+            let want = (x as f64).exp();
+            if want >= f32::MIN_POSITIVE as f64 && want < f32::MAX as f64 {
+                let ulp = (want as f32).abs() * f32::EPSILON;
+                worst = worst.max(((got as f64) - want).abs() / ulp as f64);
+            }
+        }
+        assert!(worst <= 2.0, "worst {worst} ulp");
+    }
 }

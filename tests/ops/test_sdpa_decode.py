@@ -230,7 +230,7 @@ _SHAPES = (
 def test_counters_name_the_build():
     c = _counters()
     for key in ("built", "routed", "enabled", "calls", "threaded_calls", "threads",
-                "thread_madds", "lanes", "simd", "prefill_rows", "tile_rows", "prefill_tiles"):
+                "thread_madds", "lanes", "simd", "prefill_rows", "tile_rows", "prefill_tiles", "exp"):
         assert key in c, (key, c)
     assert c["built"] is True
     assert c["routed"] is True, "routed on every build (#466)"
@@ -644,6 +644,29 @@ def test_a_prefill_takes_row_tiles_and_each_row_equals_its_one_row_call():
     assert tiles == 2 * per_head, tiles
     assert _prefill_rows_equal_one_row_calls((1, 2, 1, 31, 31, 16), "11ls", False, 72) == 0
     print(f"    sdpa_decode: 37-row prefills took {c['tile_rows']}-row tiles, every row == its one-row call bit for bit; 31 rows took none")
+
+
+def test_one_vector_exp_serves_rows_and_tiles_and_a_masked_key_weighs_zero():
+    """#467: both paths take the kernel's own polynomial exp (vector lanes and
+    the scalar twin answer the same bits), so the row and tile paths still
+    agree bit for bit; a masked key's weight is exactly zero, so a huge value
+    row behind it cannot leak into the output."""
+    c = _counters()
+    assert c["exp"].startswith("polynomial"), c["exp"]
+    for l in (1, 3, 40):
+        b, h, hk, s, d = 1, 2, 1, 37, 16
+        q = _dense(_lcg(b * h * l * d, 90), (b, h, l, d))
+        k = _dense(_lcg(b * hk * s * d, 91), (b, hk, s, d))
+        vf = _lcg(b * hk * s * d, 92)
+        mask = [0.0] * (l * s)
+        for i in range(l):
+            mask[i * s + 5] = float("-inf")
+        for e in range(d):
+            vf[5 * d + e] = 1e30
+        out, _ = _sdpa(q, k, _dense(vf, (b, hk, s, d)), _dense(mask, (1, 1, l, s)))
+        worst = max(abs(x) for x in _flat(out))
+        assert worst < 10.0, (l, worst)
+    print(f"    sdpa_decode: exp = {c['exp']}; a masked key with value 1e30 leaks nothing at 1, 3 and 40 rows")
 
 
 def _main():
