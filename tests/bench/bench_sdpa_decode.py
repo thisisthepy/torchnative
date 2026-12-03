@@ -182,7 +182,8 @@ def main():
         for label, _ in sides:
             t = pooled[label].get(name)
             if t:
-                line += "%8.3f %s" % (statistics.median(t), "(%.2f..%.2f)" % (min(t), max(t)))[:16].rjust(16)
+                cell = "%.3f (%.2f..%.2f)" % (statistics.median(t), min(t), max(t))
+                line += " " + cell.rjust(24)
             else:
                 line += "%16s" % ("error" if name in errors[label] else "-")
         shim_meta = meta.get("shim")
