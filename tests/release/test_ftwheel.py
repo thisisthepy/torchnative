@@ -204,12 +204,39 @@ def test_android_ft_carries_the_executorch_runtime():
     assert "--features executorch" in cmd, cmd
 
 
-def test_android_ft_is_local_only_until_publishing_is_approved():
-    """Derivable here, not in publish-pypi.yml: a cp315t Android or iOS simulator wheel
-    on PyPI is a new published artefact, and that is the owner's call (AGENTS.md
-    section 7)."""
-    assert ftabi.FT_LOCAL_ONLY == ("android-arm64-v8a", "ios-arm64-sim"), ftabi.FT_LOCAL_ONLY
+def test_android_ft_is_published_and_only_the_ios_simulator_stays_local():
+    """#477: Gemstone (LogitAI/Gemstone#42) installs torchnative on Android through
+    toolchain pip, whose runtime is CPython 3.15.0t; an abi3 wheel cannot load there.
+    The iOS simulator wheel stays local (AGENTS.md section 7)."""
+    assert ftabi.FT_LOCAL_ONLY == ("ios-arm64-sim",), ftabi.FT_LOCAL_ONLY
     assert set(ftabi.FT_LOCAL_ONLY) <= set(ftabi.FT_TARGETS)
+
+
+def _android_sha():
+    m = re.search(r"sha256 ([0-9a-f]{64})", ftabi.FT_PREFIX_HINTS["android-arm64-v8a"])
+    assert m, ftabi.FT_PREFIX_HINTS["android-arm64-v8a"]
+    return m.group(1)
+
+
+def test_the_android_ft_job_fetches_the_pinned_prefix_and_builds_with_executorch():
+    """The workflow builds the same thing FT_PREFIX_HINTS and FT_REBUILD_HINTS name:
+    python-multiplatform's 3.15t Android prefix, checked against its sha256, and
+    `cargo ndk --platform 24 ... --no-default-features --features executorch`."""
+    doc = _yaml()
+    if doc is None:
+        raise _skip.Skip("pyyaml is not installed in this interpreter")
+    job = doc["jobs"]["build-ft"]
+    rows = [e for e in job["strategy"]["matrix"]["include"] if e["target"] == "android-arm64-v8a"]
+    assert len(rows) == 1 and rows[0]["triple"] == "aarch64-linux-android", rows
+    steps = "\n".join(str(st.get("run", "")) for st in job["steps"])
+    assert "cpython-3.15.0t-mobile/python-3.15.0t-aarch64-linux-android.tar.gz" in steps, steps
+    assert _android_sha() in steps, "the prefix is not checked against its pinned sha256"
+    assert "shasum -a 256 -c" in steps
+    assert "aarch64-linux-android-freethreaded" in steps
+    assert re.search(r"cargo ndk -t arm64-v8a --platform 24 build --release "
+                     r"--no-default-features --features executorch", steps), steps
+    assert "rustup target add aarch64-linux-android" in steps
+    assert "cargo install cargo-ndk --locked" in steps
 
 
 # --------------------------------------------------------------- naming
@@ -414,7 +441,8 @@ def test_collect_needs_build_ft_and_names_the_ft_wheels():
     needs = doc["jobs"]["collect"]["needs"]
     assert "build-ft" in needs and "build" in needs and "gate" in needs, needs
     text = WORKFLOW.read_text()
-    for plat in ("macosx_11_0_arm64", "manylinux_2_17_x86_64", "manylinux_2_17_aarch64"):
+    for plat in ("macosx_11_0_arm64", "manylinux_2_17_x86_64", "manylinux_2_17_aarch64",
+                 "android_24_arm64_v8a"):
         assert f"cp315-cp315t-{plat}" in text, plat
 
 
