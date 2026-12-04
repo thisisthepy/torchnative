@@ -558,6 +558,27 @@ def _create_partitions(
     return backend_id_to_call_submodules
 
 
+class _DeepcopyOnRead:  # torchnative: issue #443
+    """The partitions of one method, each deep-copied when it is read, not all
+    up front: a backend's `preprocess` then holds one copy (weights included)
+    at a time instead of every partition's at once."""
+
+    def __init__(self, nodes):
+        self._nodes = nodes
+
+    def __len__(self):
+        return len(self._nodes)
+
+    def __iter__(self):
+        for node in self._nodes:
+            yield copy.deepcopy(node.meta["submodule_program"])
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [copy.deepcopy(n.meta["submodule_program"]) for n in self._nodes[i]]
+        return copy.deepcopy(self._nodes[i].meta["submodule_program"])
+
+
 def lower_all_submodules_to_backend(
     backend_id: str,
     method_to_submodules_nodes: Dict[str, List[torch.fx.Node]],
@@ -569,11 +590,9 @@ def lower_all_submodules_to_backend(
     # The created exported program for the submodules are in the call_module node's meta data
     # We just map the method_to_submodule_nodes directly to the method_to_partitioned_exported_programs
     method_to_partitioned_program = {
-        method_name: [
-            # perform deep copy here in case backends change graph inside preprocess method
-            copy.deepcopy(node.meta["submodule_program"])
-            for node in call_submodule_nodes
-        ]
+        # perform deep copy here in case backends change graph inside preprocess method
+        # torchnative (#443): one partition at a time, as preprocess reads it
+        method_name: _DeepcopyOnRead(call_submodule_nodes)
         for method_name, call_submodule_nodes in method_to_submodules_nodes.items()
     }
     method_to_compile_specs = {

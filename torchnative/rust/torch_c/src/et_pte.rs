@@ -34,6 +34,7 @@
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyFloat, PyList, PyString, PyTuple};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -1204,15 +1205,51 @@ fn mk(sch: &Schema, table: &str, vals: Vec<(&str, Val)>) -> Node {
     Node { t, v }
 }
 
+/// A serialised program not yet written out (issue #443): the flatbuffer and
+/// extended header, padded to the segment base, then each segment at its
+/// absolute offset. Named data is borrowed from the caller's buffers, so the
+/// weights are copied once, into the destination, instead of into
+/// intermediate vectors (measured on the Flip4: `to_executorch` peaked 1.6 GB
+/// over its input for SmolLM2-135M float32).
+pub(crate) struct PteImage<'a> {
+    head: Vec<u8>,
+    segments: Vec<(usize, Cow<'a, [u8]>)>,
+    total: usize,
+}
+
+impl PteImage<'_> {
+    /// The byte count of the program.
+    pub(crate) fn len(&self) -> usize {
+        self.total
+    }
+
+    /// Writes the program into `dst`, which is `len()` bytes, zero-filled.
+    pub(crate) fn write_to(&self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.total);
+        dst[..self.head.len()].copy_from_slice(&self.head);
+        for (at, data) in &self.segments {
+            dst[*at..*at + data.len()].copy_from_slice(data);
+        }
+    }
+
+    /// The program as one vector.
+    #[allow(dead_code)]
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.total];
+        self.write_to(&mut out);
+        out
+    }
+}
+
 /// `serialize_pte_binary(pte_file, extract_delegate_segments=...,
 /// segment_alignment=..., constant_tensor_alignment=...,
-/// delegate_alignment=...)`, returning the bytes of its `Cord`.
-pub(crate) fn serialize_pte(
+/// delegate_alignment=...)`: the bytes of its `Cord`, as a `PteImage`.
+pub(crate) fn serialize_pte<'a>(
     program: &Bound<'_, PyAny>,
     mutable_data: Option<Vec<Vec<u8>>>,
-    named: Option<(Vec<Vec<u8>>, Vec<NamedEntry>)>,
+    named: Option<(&'a [Cow<'a, [u8]>], Vec<NamedEntry>)>,
     opt: &PteOptions,
-) -> PyResult<Vec<u8>> {
+) -> PyResult<PteImage<'a>> {
     let sch = program_schema()?;
     let tensor_alignment = opt.constant_tensor_alignment.unwrap_or(16);
     if !valid_alignment(tensor_alignment) {
@@ -1247,12 +1284,16 @@ pub(crate) fn serialize_pte(
     let fi = |name: &str| sch.field(pt, name);
 
     // Segments: (data, alignment), in order.
-    let mut segments: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut segments: Vec<(Cow<'a, [u8]>, usize)> = Vec::new();
 
-    // _extract_constant_segment
-    let constant = match &prog.v[fi("constant_buffer")] {
-        Val::Tables(v) => v.clone(),
-        _ => Vec::new(),
+    // _extract_constant_segment. Taken out of the program, not cloned (#443):
+    // the field is emptied below whenever it held anything.
+    let constant = match std::mem::replace(&mut prog.v[fi("constant_buffer")], Val::Absent) {
+        Val::Tables(v) if !v.is_empty() => v,
+        other => {
+            prog.v[fi("constant_buffer")] = other;
+            Vec::new()
+        }
     };
     if !constant.is_empty() {
         let bt = sch.table("Buffer");
@@ -1277,7 +1318,8 @@ pub(crate) fn serialize_pte(
             vec![("segment_index", Val::Num(Num::I(segments.len() as i128))), ("offsets", u64_list(&offsets))],
         )));
         prog.v[fi("constant_buffer")] = Val::Tables(Vec::new());
-        segments.push((data, 1));
+        drop(constant);
+        segments.push((Cow::Owned(data), 1));
     }
 
     if let Some(mutable) = mutable_data {
@@ -1293,7 +1335,7 @@ pub(crate) fn serialize_pte(
                 "SubsegmentOffsets",
                 vec![("segment_index", Val::Num(Num::I(segments.len() as i128))), ("offsets", u64_list(&offsets))],
             )]);
-            segments.push((data, 1));
+            segments.push((Cow::Owned(data), 1));
         }
     }
 
@@ -1319,7 +1361,7 @@ pub(crate) fn serialize_pte(
                         .ok_or_else(|| err(format!("named data {:?}: buffer index {} out of range", e.key, e.buffer_index)))?;
                     let i = segments.len();
                     map.insert(e.buffer_index, i);
-                    segments.push((buf.clone(), e.alignment.max(1)));
+                    segments.push((Cow::Borrowed(buf.as_ref()), e.alignment.max(1)));
                     i
                 }
             };
@@ -1340,10 +1382,13 @@ pub(crate) fn serialize_pte(
         Val::Tables(v) => v,
         _ => Vec::new(),
     };
-    let mut segments_data: Vec<u8> = Vec::new();
-    for (data, align) in &segments {
+    // Where each segment goes, relative to the segment base; no aggregate
+    // copy of the segment data is built (#443).
+    let mut placed: Vec<(usize, Cow<'a, [u8]>)> = Vec::with_capacity(segments.len());
+    let mut segments_len = 0usize;
+    for (data, align) in segments {
         let prev_end = table.last().map(|s| (num_of(&s.v[off_f]) + num_of(&s.v[size_f])) as usize).unwrap_or(0);
-        let alignment = lcm(opt.segment_alignment, *align);
+        let alignment = lcm(opt.segment_alignment, align);
         table.push(mk(
             sch,
             "DataSegment",
@@ -1352,9 +1397,9 @@ pub(crate) fn serialize_pte(
                 ("size", Val::Num(Num::I(data.len() as i128))),
             ],
         ));
-        let pad = padding_required(segments_data.len(), alignment);
-        segments_data.extend(std::iter::repeat_n(0u8, pad));
-        segments_data.extend_from_slice(data);
+        let at = segments_len + padding_required(segments_len, alignment);
+        segments_len = at + data.len();
+        placed.push((at, data));
     }
     prog.v[sf] = Val::Tables(table);
 
@@ -1362,8 +1407,9 @@ pub(crate) fn serialize_pte(
     let root = pack(&mut b, sch, &prog)?;
     let fb = b.finish(root, Some(sch.file_identifier))?;
 
-    if segments_data.is_empty() {
-        return Ok(fb);
+    if segments_len == 0 {
+        let total = fb.len();
+        return Ok(PteImage { head: fb, segments: Vec::new(), total });
     }
     const EH_LEN: usize = 32;
     let padded_header = aligned_size(EH_LEN, max_alignment.max(1));
@@ -1374,7 +1420,7 @@ pub(crate) fn serialize_pte(
     header.extend((EH_LEN as u32).to_le_bytes());
     header.extend((program_size as u64).to_le_bytes());
     header.extend((segment_base as u64).to_le_bytes());
-    header.extend((segments_data.len() as u64).to_le_bytes());
+    header.extend((segments_len as u64).to_le_bytes());
     header.resize(padded_header, 0);
 
     let magic = &fb[4..8];
@@ -1382,23 +1428,28 @@ pub(crate) fn serialize_pte(
         return Err(err(format!("Flatbuffer data magic bytes {magic:?} does not match pattern /ET[0-9a-zA-Z][0-9a-zA-Z]/")));
     }
     let root_offset = u32::from_le_bytes(fb[0..4].try_into().unwrap()) as usize;
-    let mut out = Vec::with_capacity(segment_base + segments_data.len());
+    let mut out = Vec::with_capacity(segment_base);
     out.extend(((root_offset + header.len()) as u32).to_le_bytes());
     out.extend_from_slice(&fb[4..8]);
     out.extend_from_slice(&header);
     out.extend_from_slice(&fb[8..]);
     debug_assert_eq!(out.len(), program_size);
     out.resize(segment_base, 0);
-    out.extend_from_slice(&segments_data);
-    Ok(out)
+    let segments = placed.into_iter().map(|(at, d)| (segment_base + at, d)).collect();
+    Ok(PteImage { head: out, segments, total: segment_base + segments_len })
 }
 
 /// `_extract_delegate_segments`.
-fn extract_delegate_segments(sch: &Schema, prog: &mut Node, segments: &mut Vec<(Vec<u8>, usize)>) -> PyResult<()> {
+fn extract_delegate_segments<'a>(
+    sch: &Schema,
+    prog: &mut Node,
+    segments: &mut Vec<(Cow<'a, [u8]>, usize)>,
+) -> PyResult<()> {
     let pt = sch.root;
     let bdd_f = sch.field(pt, "backend_delegate_data");
-    let inline_all = match &prog.v[bdd_f] {
-        Val::Tables(v) => v.clone(),
+    // Taken, not cloned (#443); the field is replaced with `remaining` below.
+    let inline_all = match std::mem::replace(&mut prog.v[bdd_f], Val::Absent) {
+        Val::Tables(v) => v,
         _ => Vec::new(),
     };
     let ept = sch.table("ExecutionPlan");
@@ -1441,7 +1492,7 @@ fn extract_delegate_segments(sch: &Schema, prog: &mut Node, segments: &mut Vec<(
                         None => {
                             let s = segments.len();
                             seg_map.insert(data.clone(), s);
-                            segments.push((data, 1));
+                            segments.push((Cow::Owned(data), 1));
                             s
                         }
                     };

@@ -10,6 +10,7 @@ use crate::et_pte::{self, NamedEntry, PteOptions};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
+use std::borrow::Cow;
 
 fn alignment(name: &str, v: Option<i64>) -> PyResult<Option<usize>> {
     match v {
@@ -56,20 +57,40 @@ fn et_serialize_pte(
         None => None,
         Some(v) => Some(v.iter().map(et_pte::coerce_bytes).collect::<PyResult<Vec<_>>>()?),
     };
-    let named = match (named_buffers, named_entries) {
+    // Issue #443: the named buffers (XNNPACK's weights) are borrowed from the
+    // Python `bytes` objects, not copied, and the program is written straight
+    // into the returned `bytes`, so the weights are copied once here.
+    let named_objs = match (named_buffers, named_entries) {
         (None, None) => None,
-        (Some(b), Some(e)) => {
-            let buffers = b.iter().map(et_pte::coerce_bytes).collect::<PyResult<Vec<_>>>()?;
-            let entries = e
-                .into_iter()
-                .map(|(key, buffer_index, alignment)| NamedEntry { key, buffer_index, alignment: alignment.unwrap_or(1) })
-                .collect();
-            Some((buffers, entries))
-        }
+        (Some(b), Some(e)) => Some((b, e)),
         _ => return Err(PyValueError::new_err("named_buffers and named_entries go together")),
     };
-    let out = et_pte::serialize_pte(program, mutable, named, &opt)?;
-    Ok(PyBytes::new(py, &out).unbind())
+    let mut borrowed: Vec<Cow<'_, [u8]>> = Vec::new();
+    let mut entries: Vec<NamedEntry> = Vec::new();
+    let has_named = named_objs.is_some();
+    if let Some((b, e)) = &named_objs {
+        for o in b {
+            borrowed.push(match o.cast::<PyBytes>() {
+                Ok(pb) => Cow::Borrowed(pb.as_bytes()),
+                Err(_) => Cow::Owned(et_pte::coerce_bytes(o)?),
+            });
+        }
+        entries = e
+            .iter()
+            .map(|(key, buffer_index, alignment)| NamedEntry {
+                key: key.clone(),
+                buffer_index: *buffer_index,
+                alignment: alignment.unwrap_or(1),
+            })
+            .collect();
+    }
+    let named = if has_named { Some((borrowed.as_slice(), entries)) } else { None };
+    let image = et_pte::serialize_pte(program, mutable, named, &opt)?;
+    let out = PyBytes::new_with(py, image.len(), |dst| {
+        image.write_to(dst);
+        Ok(())
+    })?;
+    Ok(out.unbind())
 }
 
 /// `torch._C._et_dataclass_json(obj) -> str`: the text of
