@@ -180,6 +180,61 @@ static THREAD_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_BYTES);
 static SHARE_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_SHARE_BYTES);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static THREADED_CALLS: AtomicU64 = AtomicU64::new(0);
+static REDUCED_CALLS: AtomicU64 = AtomicU64::new(0);
+/// Reduced-precision calls whose weight the x86 SIMD body widened in its own
+/// registers (`bfloat16` under AVX2 or AVX-512), with no block buffer (#475).
+static REDUCED_FUSED_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Widened `float32` a reduced-precision call keeps per participant: one block
+/// of weight columns, sized to stay in the first-level cache (#475).
+const BLOCK_FLOATS: usize = 8 * 1024;
+
+/// The weight as stored: `float32` is read in place; `bfloat16` and `float16`
+/// are widened one block of columns at a time.
+#[derive(Clone, Copy)]
+enum Weight<'a> {
+    F32(&'a [f32]),
+    Bf16(&'a [half::bf16]),
+    F16(&'a [half::f16]),
+}
+
+/// A weight element the bodies read: `float32` as is, `bfloat16` widened.
+/// `bfloat16 -> float32` is exact: the 16 bits become the high half of the
+/// `float32`. That is `half`'s conversion bit for bit except for a signalling
+/// NaN, which `half` quietens; the first fused multiply-add quietens it the
+/// same way, so the sums are the same bits either way.
+trait Elem: Copy + Send + Sync + 'static {
+    /// True for `bfloat16`: the AVX-512 body loads 8 lanes as `u16`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    const BF16: bool;
+    fn f32(self) -> f32;
+}
+
+impl Elem for f32 {
+    const BF16: bool = false;
+    #[inline(always)]
+    fn f32(self) -> f32 {
+        self
+    }
+}
+
+impl Elem for half::bf16 {
+    const BF16: bool = true;
+    #[inline(always)]
+    fn f32(self) -> f32 {
+        f32::from_bits((self.to_bits() as u32) << 16)
+    }
+}
+
+impl Weight<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Weight::F32(v) => v.len(),
+            Weight::Bf16(v) => v.len(),
+            Weight::F16(v) => v.len(),
+        }
+    }
+}
 /// 0 automatic, 1 baseline, 2 avx2, 3 avx512: a ceiling, never a promise.
 static SIMD_CEILING: AtomicU8 = AtomicU8::new(0);
 /// 0 means automatic (see `configured_threads`).
@@ -562,7 +617,11 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
     if !ENABLED.load(Ordering::Relaxed) || !routed() {
         return None;
     }
-    if lhs.dtype() != DType::F32 || rhs.dtype() != DType::F32 {
+    // `float32`, or `bfloat16` / `float16` on both sides (#475): the GEMM of
+    // those accumulates in `float32` (`aten.rs::gemm_accumulate_in`), and the
+    // kernel computes exactly that from the exactly widened operands.
+    let dtype = lhs.dtype();
+    if rhs.dtype() != dtype || !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
         return None;
     }
     if !matches!(lhs.device(), Device::Cpu) || !matches!(rhs.device(), Device::Cpu) {
@@ -582,22 +641,58 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
 
     let (lhs_guard, lhs_layout) = lhs.storage_and_layout();
     let (rhs_guard, rhs_layout) = rhs.storage_and_layout();
-    let a = match &*lhs_guard {
-        Storage::Cpu(CpuStorage::F32(v)) => v.get(lhs_layout.start_offset()..)?,
-        _ => return None,
-    };
     let b = match &*rhs_guard {
-        Storage::Cpu(CpuStorage::F32(v)) => v.get(rhs_layout.start_offset()..)?,
+        Storage::Cpu(CpuStorage::F32(v)) => Weight::F32(v.get(rhs_layout.start_offset()..)?),
+        Storage::Cpu(CpuStorage::BF16(v)) => Weight::Bf16(v.get(rhs_layout.start_offset()..)?),
+        Storage::Cpu(CpuStorage::F16(v)) => Weight::F16(v.get(rhs_layout.start_offset()..)?),
         _ => return None,
     };
     // The slices every row and column read must exist. candle's layouts are
     // in bounds by construction; this is the check that makes the reads below
     // safe code rather than a promise.
-    if a.len() < (m - 1) * lhs_rs + k || b.len() < (n - 1) * rhs_cs + k {
+    if b.len() < (n - 1) * rhs_cs + k {
+        return None;
+    }
+    // The activation rows, `m * k` values: read in place in `float32`, else
+    // widened whole (a few kilobytes) into rows of stride `k`.
+    let widened_lhs: Vec<f32>;
+    let (a, lhs_rs): (&[f32], usize) = match &*lhs_guard {
+        Storage::Cpu(CpuStorage::F32(v)) => (v.get(lhs_layout.start_offset()..)?, lhs_rs),
+        Storage::Cpu(CpuStorage::BF16(v)) => {
+            let v = v.get(lhs_layout.start_offset()..)?;
+            if v.len() < (m - 1) * lhs_rs + k {
+                return None;
+            }
+            let mut w = vec![0f32; m * k];
+            for i in 0..m {
+                crate::reduced::widen_bf16_slice(&v[i * lhs_rs..i * lhs_rs + k], &mut w[i * k..(i + 1) * k]);
+            }
+            widened_lhs = w;
+            (&widened_lhs, k)
+        }
+        Storage::Cpu(CpuStorage::F16(v)) => {
+            let v = v.get(lhs_layout.start_offset()..)?;
+            if v.len() < (m - 1) * lhs_rs + k {
+                return None;
+            }
+            let mut w = vec![0f32; m * k];
+            for i in 0..m {
+                crate::reduced::widen_f16_slice(&v[i * lhs_rs..i * lhs_rs + k], &mut w[i * k..(i + 1) * k]);
+            }
+            widened_lhs = w;
+            (&widened_lhs, k)
+        }
+        _ => return None,
+    };
+    if a.len() < (m - 1) * lhs_rs + k {
         return None;
     }
 
     let mut dst = vec![0f32; m * n];
+    // The split is sized by the `float32` weight the bodies read: a reduced
+    // weight streams half the bytes but is widened first, so its work per
+    // element is at least the `float32` work (#475: sizing by storage bytes
+    // halved the threads and left `bfloat16` slower).
     let bytes = k.saturating_mul(n).saturating_mul(std::mem::size_of::<f32>());
     let (threads, _) = configured_threads();
     // Participants of this call: the configured threads, at most one per
@@ -616,10 +711,16 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
     }
 
     CALLS.fetch_add(1, Ordering::Relaxed);
-    let dst_ptr = dst.as_mut_ptr() as usize;
     let isa = isa();
+    if !matches!(b, Weight::F32(_)) {
+        REDUCED_CALLS.fetch_add(1, Ordering::Relaxed);
+        if fused_bf16(isa, b) {
+            REDUCED_FUSED_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let dst_ptr = dst.as_mut_ptr() as usize;
     match pool {
-        None => dispatch_rows(isa, m, k, n, a, lhs_rs, b, rhs_cs, dst_ptr, 0, n),
+        None => dispatch_weight(isa, m, k, n, a, lhs_rs, b, rhs_cs, dst_ptr, 0, n),
         Some(pool) => {
             THREADED_CALLS.fetch_add(1, Ordering::Relaxed);
             // Whole groups of four columns per thread (the AVX-512 body's group).
@@ -634,11 +735,165 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
                 // `start..end` of every row of `dst` and no other worker writes
                 // them; `dst` outlives `execute`, which joins every worker before
                 // it returns; nothing reads `dst` until then.
-                dispatch_rows(isa, m, k, n, a, lhs_rs, b, rhs_cs, dst_ptr, start, end);
+                dispatch_weight(isa, m, k, n, a, lhs_rs, b, rhs_cs, dst_ptr, start, end);
             });
         }
     }
     Some(Tensor::from_vec(dst, (m, n), &Device::Cpu))
+}
+
+/// Columns `col_start..col_end` against the weight as stored. `float32` goes
+/// straight to `dispatch_rows`; a reduced-precision weight is widened one
+/// block of columns at a time into a buffer of this call's own (columns of
+/// stride `k`), and the block runs through the same `dispatch_rows` with the
+/// destination shifted to its first column. Widening is exact and the body
+/// sees the same `float32` columns a whole-tensor widen would have given it,
+/// so every element is the same bits as before #475; only the copy of the
+/// whole weight is gone. On x86 under the AVX2 or AVX-512 body a `bfloat16`
+/// weight skips the buffer: the body itself widens its lanes in registers
+/// (`fused_bf16`, counted by `reduced_fused_calls`), the same values in the
+/// same order, so the bits are those of the block path.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_weight(
+    isa: Isa,
+    m: usize,
+    k: usize,
+    n: usize,
+    lhs: &[f32],
+    lhs_rs: usize,
+    rhs: Weight<'_>,
+    rhs_cs: usize,
+    dst: usize,
+    col_start: usize,
+    col_end: usize,
+) {
+    if let Weight::F32(b) = rhs {
+        return dispatch_rows(isa, m, k, n, lhs, lhs_rs, b, rhs_cs, dst, col_start, col_end);
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if let (true, Weight::Bf16(b)) = (fused_bf16(isa, rhs), rhs) {
+        return dispatch_rows_bf16(isa, m, k, n, lhs, lhs_rs, b, rhs_cs, dst, col_start, col_end);
+    }
+    if col_start >= col_end {
+        return;
+    }
+    thread_local! {
+        // One widened block per thread, kept across calls: a decode step makes
+        // about two hundred of these calls, and allocating and zeroing the
+        // block each time cost as much as the widening itself.
+        static BLOCK_BUF: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let block = (BLOCK_FLOATS / k).max(1).next_multiple_of(4);
+    let need = block.min(col_end - col_start) * k;
+    BLOCK_BUF.with(|cell| {
+        let mut held = cell.borrow_mut();
+        if held.len() < need {
+            held.resize(need, 0.0);
+        }
+        widen_blocks(isa, m, k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end, block, &mut held[..need]);
+    });
+}
+
+/// Whether this call's weight is read by the fused x86 body: `bfloat16`
+/// under the AVX2 or AVX-512 body. `float16` (no F16C check in `isa`), NEON
+/// and the baseline bodies keep the block buffer.
+#[inline]
+fn fused_bf16(isa: Isa, rhs: Weight<'_>) -> bool {
+    if !matches!(rhs, Weight::Bf16(_)) {
+        return false;
+    }
+    match isa {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx512 => true,
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        Isa::Avx2Fma => true,
+        _ => false,
+    }
+}
+
+/// `dispatch_rows` for a `bfloat16` weight on x86: the same bodies,
+/// instantiated over `bfloat16` lanes, which they widen in registers. Only the
+/// two bodies `fused_bf16` admits are reachable.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_rows_bf16(
+    isa: Isa,
+    m: usize,
+    k: usize,
+    n: usize,
+    lhs: &[f32],
+    lhs_rs: usize,
+    rhs: &[half::bf16],
+    rhs_cs: usize,
+    dst: usize,
+    col_start: usize,
+    col_end: usize,
+) {
+    macro_rules! rows {
+        ($M:literal) => {{
+            match isa {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: `isa()` returned `Avx512` only after detecting
+                // `avx512f`, `avx512dq` and `fma` on this CPU.
+                Isa::Avx512 => unsafe {
+                    columns_avx512::<$M, half::bf16>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end)
+                },
+                // SAFETY: `isa()` returned `Avx2Fma` only after detecting both.
+                Isa::Avx2Fma => unsafe {
+                    columns_avx2_fma::<$M, half::bf16>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end)
+                },
+                _ => unreachable!("skinny_gemm: fused bfloat16 body on a non-x86-SIMD isa"),
+            }
+        }};
+    }
+    match m {
+        1 => rows!(1),
+        2 => rows!(2),
+        3 => rows!(3),
+        4 => rows!(4),
+        5 => rows!(5),
+        6 => rows!(6),
+        7 => rows!(7),
+        8 => rows!(8),
+        _ => unreachable!("skinny_gemm: try_mm admits 1..={MAX_ROWS} rows, got {m}"),
+    }
+}
+
+/// The block loop of `dispatch_weight`, over the caller's buffer.
+#[allow(clippy::too_many_arguments)]
+fn widen_blocks(
+    isa: Isa,
+    m: usize,
+    k: usize,
+    n: usize,
+    lhs: &[f32],
+    lhs_rs: usize,
+    rhs: Weight<'_>,
+    rhs_cs: usize,
+    dst: usize,
+    col_start: usize,
+    col_end: usize,
+    block: usize,
+    buf: &mut [f32],
+) {
+    let mut j0 = col_start;
+    while j0 < col_end {
+        let cols = block.min(col_end - j0);
+        for q in 0..cols {
+            let src = (j0 + q) * rhs_cs;
+            let out = &mut buf[q * k..(q + 1) * k];
+            match rhs {
+                Weight::Bf16(v) => crate::reduced::widen_bf16_slice(&v[src..src + k], out),
+                Weight::F16(v) => crate::reduced::widen_f16_slice(&v[src..src + k], out),
+                Weight::F32(_) => unreachable!(),
+            }
+        }
+        // Column `q` of the block is column `j0 + q` of the product: the
+        // destination pointer moves by `j0` floats and keeps row stride `n`.
+        let shifted = dst + j0 * std::mem::size_of::<f32>();
+        dispatch_rows(isa, m, k, n, lhs, lhs_rs, &buf[..cols * k], k, shifted, 0, cols);
+        j0 += cols;
+    }
 }
 
 /// Pick the row-count instantiation and the instruction set.
@@ -670,17 +925,17 @@ fn dispatch_rows(
                 // SAFETY: `isa()` returned `Avx512` only after detecting
                 // `avx512f`, `avx512dq` and `fma` on this CPU.
                 Isa::Avx512 => unsafe {
-                    columns_avx512::<$M>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end)
+                    columns_avx512::<$M, f32>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end)
                 },
                 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
                 // SAFETY: `isa()` returned `Avx2Fma` only after detecting both.
                 Isa::Avx2Fma => unsafe {
-                    columns_avx2_fma::<$M>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end)
+                    columns_avx2_fma::<$M, f32>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end)
                 },
                 #[cfg(target_arch = "aarch64")]
                 Isa::Neon => columns_neon_rows::<$M>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
-                Isa::PortableFma => columns::<$M, true>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
-                _ => columns::<$M, false>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
+                Isa::PortableFma => columns::<$M, true, f32>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
+                _ => columns::<$M, false, f32>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end),
             }
         }};
     }
@@ -700,18 +955,18 @@ fn dispatch_rows(
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn columns_avx2_fma<const M: usize>(
+unsafe fn columns_avx2_fma<const M: usize, E: Elem>(
     k: usize,
     n: usize,
     lhs: &[f32],
     lhs_rs: usize,
-    rhs: &[f32],
+    rhs: &[E],
     rhs_cs: usize,
     dst: usize,
     col_start: usize,
     col_end: usize,
 ) {
-    columns::<M, true>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end)
+    columns::<M, true, E>(k, n, lhs, lhs_rs, rhs, rhs_cs, dst, col_start, col_end)
 }
 
 /// The AVX-512 body. Same arithmetic as `columns` (module docs): a 512-bit
@@ -726,12 +981,12 @@ unsafe fn columns_avx2_fma<const M: usize>(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512dq,avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn columns_avx512<const M: usize>(
+unsafe fn columns_avx512<const M: usize, E: Elem>(
     k: usize,
     n: usize,
     lhs: &[f32],
     lhs_rs: usize,
-    rhs: &[f32],
+    rhs: &[E],
     rhs_cs: usize,
     dst: usize,
     col_start: usize,
@@ -748,19 +1003,43 @@ unsafe fn columns_avx512<const M: usize>(
     let mut j0 = col_start;
     while j0 < col_end {
         let cj: [usize; 4] = std::array::from_fn(|q| (j0 + q).min(last));
-        let cols: [&[f32]; 4] = std::array::from_fn(|q| &rhs[cj[q] * rhs_cs..cj[q] * rhs_cs + k]);
+        let cols: [&[E]; 4] = std::array::from_fn(|q| &rhs[cj[q] * rhs_cs..cj[q] * rhs_cs + k]);
+        // Sixteen weight lanes as `float32`, columns `a` (low 256 bits) and
+        // `b` (high 256 bits), eight depths each. `float32` is two loads and
+        // an insert. `bfloat16` (#475) puts the two columns' eight `u16` side
+        // by side in one 256-bit register (a 128-bit load and an insert from
+        // memory), zero-extends all sixteen to 32 bits in one 512-bit
+        // `vpmovzxwd` and shifts them into the high half: the exact widening,
+        // in the lane order of the `float32` pair, so the multiply-adds below
+        // see the same values in the same lanes. Three operations per pair
+        // instead of five (two 256-bit widen-and-shift and an insert): at
+        // four rows the earlier sequence competed with the multiply-adds for
+        // the vector ports and left `bfloat16` slower than `float32` on the
+        // cache-resident shapes.
+        // SAFETY (of the callers): `a` and `b` each point at 8 readable elements.
+        let pair = |a: *const E, b: *const E| unsafe {
+            if E::BF16 {
+                let ab = _mm256_inserti128_si256::<1>(
+                    _mm256_castsi128_si256(_mm_loadu_si128(a as *const __m128i)),
+                    _mm_loadu_si128(b as *const __m128i),
+                );
+                _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(ab)))
+            } else {
+                _mm512_insertf32x8::<1>(
+                    _mm512_castps256_ps512(_mm256_loadu_ps(a as *const f32)),
+                    _mm256_loadu_ps(b as *const f32),
+                )
+            }
+        };
         let mut acc = [[_mm512_setzero_ps(); 2]; M];
         let mut t = 0;
         while t < full {
             // SAFETY: `t + LANES <= full <= k` and every slice holds `k` floats.
             let (c0, c1) = unsafe {
-                let pair = |a: &[f32], b: &[f32]| {
-                    _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(_mm256_loadu_ps(a.as_ptr().add(t))),
-                        _mm256_loadu_ps(b.as_ptr().add(t)),
-                    )
-                };
-                (pair(cols[0], cols[1]), pair(cols[2], cols[3]))
+                (
+                    pair(cols[0].as_ptr().add(t), cols[1].as_ptr().add(t)),
+                    pair(cols[2].as_ptr().add(t), cols[3].as_ptr().add(t)),
+                )
             };
             for i in 0..M {
                 // SAFETY: as above.
@@ -778,8 +1057,8 @@ unsafe fn columns_avx512<const M: usize>(
                 let (ca, cb) = (cols[2 * p], cols[2 * p + 1]);
                 // The tail keeps the rule "product t goes to lane t mod LANES".
                 for (l, t) in (full..k).enumerate() {
-                    lanes[l] = rows[i][t].mul_add(ca[t], lanes[l]);
-                    lanes[LANES + l] = rows[i][t].mul_add(cb[t], lanes[LANES + l]);
+                    lanes[l] = rows[i][t].mul_add(ca[t].f32(), lanes[l]);
+                    lanes[LANES + l] = rows[i][t].mul_add(cb[t].f32(), lanes[LANES + l]);
                 }
                 for half in 0..2 {
                     let j = j0 + 2 * p + half;
@@ -942,12 +1221,12 @@ fn madd<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
 /// vector instructions; the body itself is safe code over slices.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn columns<const M: usize, const FMA: bool>(
+fn columns<const M: usize, const FMA: bool, E: Elem>(
     k: usize,
     n: usize,
     lhs: &[f32],
     lhs_rs: usize,
-    rhs: &[f32],
+    rhs: &[E],
     rhs_cs: usize,
     dst: usize,
     col_start: usize,
@@ -960,11 +1239,11 @@ fn columns<const M: usize, const FMA: bool>(
         let mut acc = [[0f32; LANES]; M];
         let mut t = 0;
         while t < full {
-            let r: &[f32; LANES] = col[t..t + LANES].try_into().unwrap();
+            let r: &[E; LANES] = col[t..t + LANES].try_into().unwrap();
             for i in 0..M {
                 let a: &[f32; LANES] = rows[i][t..t + LANES].try_into().unwrap();
                 for l in 0..LANES {
-                    acc[i][l] = madd::<FMA>(a[l], r[l], acc[i][l]);
+                    acc[i][l] = madd::<FMA>(a[l], r[l].f32(), acc[i][l]);
                 }
             }
             t += LANES;
@@ -972,7 +1251,7 @@ fn columns<const M: usize, const FMA: bool>(
         // The tail keeps the rule "product t goes to lane t mod LANES".
         for (l, t) in (full..k).enumerate() {
             for i in 0..M {
-                acc[i][l] = madd::<FMA>(rows[i][t], col[t], acc[i][l]);
+                acc[i][l] = madd::<FMA>(rows[i][t], col[t].f32(), acc[i][l]);
             }
         }
         for i in 0..M {
@@ -1003,6 +1282,8 @@ fn skinny_gemm_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
     d.set_item("enabled", ENABLED.load(Ordering::Relaxed))?;
     d.set_item("calls", CALLS.load(Ordering::Relaxed))?;
     d.set_item("threaded_calls", THREADED_CALLS.load(Ordering::Relaxed))?;
+    d.set_item("reduced_calls", REDUCED_CALLS.load(Ordering::Relaxed))?;
+    d.set_item("reduced_fused_calls", REDUCED_FUSED_CALLS.load(Ordering::Relaxed))?;
     let (threads, source) = configured_threads();
     d.set_item("threads", threads)?;
     d.set_item("threads_source", source)?;
@@ -1019,4 +1300,68 @@ fn skinny_gemm_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(skinny_gemm_counters, m)?)?;
     Ok(())
+}
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "x86")))]
+mod fused_bf16_tests {
+    use super::*;
+
+    fn lcg(len: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed.wrapping_mul(2654435761).wrapping_add(12345);
+        (0..len)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((x >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// #475: the x86 bodies over `bfloat16` lanes give the bits of the same
+    /// body over the exactly widened `float32` weight, on depth tails (odd
+    /// `k`, `k` not a multiple of 8), column tails (`n` not a multiple of the
+    /// four-column group) and a column sub-range, with a column stride larger
+    /// than `k`. Runs each body the CPU has; says which ran.
+    #[test]
+    fn fused_bf16_bodies_are_bit_identical_to_widen_then_f32() {
+        let mut isas = vec![];
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq") && is_x86_feature_detected!("fma") {
+            isas.push(Isa::Avx512);
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            isas.push(Isa::Avx2Fma);
+        }
+        if isas.is_empty() {
+            eprintln!("SKIP fused_bf16_bodies: no AVX2+FMA on this cpu");
+            return;
+        }
+        let mut seed = 1;
+        let mut checked = 0;
+        for &isa in &isas {
+            for m in 1..=MAX_ROWS {
+                for k in [32usize, 33, 41, 577] {
+                    for n in [1usize, 3, 5, 13] {
+                        seed += 2;
+                        let cs = k + 3;
+                        let lhs = lcg(m * k, seed);
+                        let w16: Vec<half::bf16> = lcg(n * cs, seed + 1).into_iter().map(half::bf16::from_f32).collect();
+                        let mut wide = vec![0f32; w16.len()];
+                        crate::reduced::widen_bf16_slice(&w16, &mut wide);
+                        for (c0, c1) in [(0, n), (n / 2, n)] {
+                            let mut want = vec![0f32; m * n];
+                            let mut got = vec![0f32; m * n];
+                            dispatch_rows(isa, m, k, n, &lhs, k, &wide, cs, want.as_mut_ptr() as usize, c0, c1);
+                            assert!(fused_bf16(isa, Weight::Bf16(&w16)));
+                            dispatch_weight(isa, m, k, n, &lhs, k, Weight::Bf16(&w16), cs, got.as_mut_ptr() as usize, c0, c1);
+                            let wb: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+                            let gb: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                            assert_eq!(gb, wb, "isa {:?} m={m} k={k} n={n} cols {c0}..{c1}", isa as u8);
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("fused_bf16_bodies: {checked} cases on {} bodies", isas.len());
+    }
 }

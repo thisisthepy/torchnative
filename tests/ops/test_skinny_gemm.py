@@ -241,6 +241,89 @@ def test_the_fold_path_of_linear_reaches_the_kernel():
 # --- agreement ----------------------------------------------------------------
 
 
+def _to(t, dtype):
+    return _C._aten_dispatch("aten._to_copy.default", t, dtype=dtype)
+
+
+def test_a_reduced_precision_decode_reads_its_weight_in_place():
+    """#475: a `bfloat16` or `float16` decode `mm` against `t(weight)` takes the
+    kernel on its own operands (the `reduced_calls` counter), widening one
+    block of weight columns at a time, instead of first writing the whole
+    weight out as `float32`. Widening is exact, so the answer is the old one bit
+    for bit: the `float32` product of the widened operands, narrowed once."""
+    c = _counters()
+    if not (c["routed"] and c["enabled"]):
+        _skip.skip("the skinny kernel is not routed on this build (BLAS matmul)")
+        return
+    n = 1536
+    for dtype in (_C.bfloat16, _C.float16):
+        for m in (1, 4):
+            x, w, xt, wt = _case(m, _DECODE_K, n, seed=60 + m)
+            xr, wr = _to(xt, dtype), _to(wt, dtype)
+            want = _to(_mm(_to(xr, _C.float32), _t(_to(wr, _C.float32))), dtype)
+            before = _counters()
+            got = _mm(xr, _t(wr))
+            after = _counters()
+            assert after["reduced_calls"] - before["reduced_calls"] == 1, (dtype, m, before, after)
+            assert after["calls"] - before["calls"] == 1, (dtype, m)
+            assert got.dtype == dtype, got.dtype
+            assert _flat(got) == _flat(want), f"{dtype} rows={m}: not the widened float32 product"
+    # through F.linear's door: matmul((batch, 1, k), t(weight)) folds to mm
+    x, w, _, wt = _case(4, _DECODE_K, n, seed=70)
+    x3 = _to(_dense(x, [4, 1, _DECODE_K]), _C.bfloat16)
+    before = _counters()["reduced_calls"]
+    _C._aten_dispatch("aten.matmul.default", x3, _t(_to(wt, _C.bfloat16)))
+    assert _counters()["reduced_calls"] - before == 1
+    print("    skinny_gemm: bfloat16 and float16 decode mm read the weight in place, "
+          "bit for bit the widened float32 product")
+
+
+def test_x86_bfloat16_weight_is_widened_inside_the_simd_body():
+    """#475: on x86 with the AVX2 or AVX-512 body, a `bfloat16` weight is read
+    by the SIMD body itself (bf16 lanes widened in registers, no block buffer),
+    which the `reduced_fused_calls` counter names. Widening is exact and the
+    fused body keeps the f32 body's order, so the bits are still the widened
+    float32 product, checked on ragged shapes: odd depths, and column counts
+    that are not a multiple of the lane width or of the four-column group.
+    `float16` keeps the block path, so it must not move the fused counter.
+    Skips by name off x86 and where neither body is selected."""
+    import platform
+
+    c = _counters()
+    if not (c["routed"] and c["enabled"]):
+        _skip.skip("the skinny kernel is not routed on this build (BLAS matmul)")
+        return
+    if platform.machine().lower() not in ("x86_64", "amd64", "i686", "x86"):
+        _skip.skip(f"not x86 ({platform.machine()}); the fused bf16 body is x86-only")
+        return
+    if not c["simd"].startswith(("avx2", "avx512")):
+        _skip.skip(f"no AVX2/AVX-512 body selected (simd: {c['simd']!r})")
+        return
+    seed = 300
+    shapes = 0
+    for m in (1, 3, 8):
+        for k in (_DECODE_K, 33, 577, 41):
+            for n in (1, 5, 13, 1537):
+                seed += 1
+                x, w, xt, wt = _case(m, k, n, seed=seed)
+                xr, wr = _to(xt, _C.bfloat16), _to(wt, _C.bfloat16)
+                want = _to(_mm(_to(xr, _C.float32), _t(_to(wr, _C.float32))), _C.bfloat16)
+                before = _counters()
+                got = _mm(xr, _t(wr))
+                after = _counters()
+                assert after["calls"] - before["calls"] == 1, (m, k, n, "not routed")
+                shapes += 1
+                assert after["reduced_fused_calls"] - before["reduced_fused_calls"] == 1, (
+                    m, k, n, before, after)
+                assert _flat(got) == _flat(want), f"bf16 m={m} k={k} n={n}: fused body moved a bit"
+    x, w, xt, wt = _case(4, _DECODE_K, 1536, seed=399)
+    before = _counters()["reduced_fused_calls"]
+    _mm(_to(xt, _C.float16), _t(_to(wt, _C.float16)))
+    assert _counters()["reduced_fused_calls"] == before, "float16 claimed the fused bf16 body"
+    print(f"    skinny_gemm: bfloat16 weight widened in the {c['simd']!r} body on {shapes} shapes, "
+          f"bit for bit the widened float32 product")
+
+
 def test_every_claimed_shape_agrees_with_float64_within_the_gemm_bound():
     """Depths that are and are not multiples of the 8-lane block, one column,
     a column count that leaves a tail after the thread split, and SmolLM2's
