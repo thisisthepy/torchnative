@@ -1004,17 +1004,31 @@ unsafe fn columns_avx512<const M: usize, E: Elem>(
     while j0 < col_end {
         let cj: [usize; 4] = std::array::from_fn(|q| (j0 + q).min(last));
         let cols: [&[E]; 4] = std::array::from_fn(|q| &rhs[cj[q] * rhs_cs..cj[q] * rhs_cs + k]);
-        // Eight weight lanes as `float32`: loaded as is, or (#475) eight
-        // `bfloat16` zero-extended to 32 bits and shifted into the high half,
-        // the exact widening, so the multiply-adds below see the same values.
-        // SAFETY (of the callers): `p` points at 8 readable elements.
-        let load8 = |p: *const E| unsafe {
+        // Sixteen weight lanes as `float32`, columns `a` (low 256 bits) and
+        // `b` (high 256 bits), eight depths each. `float32` is two loads and
+        // an insert. `bfloat16` (#475) puts the two columns' eight `u16` side
+        // by side in one 256-bit register (a 128-bit load and an insert from
+        // memory), zero-extends all sixteen to 32 bits in one 512-bit
+        // `vpmovzxwd` and shifts them into the high half: the exact widening,
+        // in the lane order of the `float32` pair, so the multiply-adds below
+        // see the same values in the same lanes. Three operations per pair
+        // instead of five (two 256-bit widen-and-shift and an insert): at
+        // four rows the earlier sequence competed with the multiply-adds for
+        // the vector ports and left `bfloat16` slower than `float32` on the
+        // cache-resident shapes.
+        // SAFETY (of the callers): `a` and `b` each point at 8 readable elements.
+        let pair = |a: *const E, b: *const E| unsafe {
             if E::BF16 {
-                _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(_mm_loadu_si128(
-                    p as *const __m128i,
-                ))))
+                let ab = _mm256_inserti128_si256::<1>(
+                    _mm256_castsi128_si256(_mm_loadu_si128(a as *const __m128i)),
+                    _mm_loadu_si128(b as *const __m128i),
+                );
+                _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(ab)))
             } else {
-                _mm256_loadu_ps(p as *const f32)
+                _mm512_insertf32x8::<1>(
+                    _mm512_castps256_ps512(_mm256_loadu_ps(a as *const f32)),
+                    _mm256_loadu_ps(b as *const f32),
+                )
             }
         };
         let mut acc = [[_mm512_setzero_ps(); 2]; M];
@@ -1022,13 +1036,10 @@ unsafe fn columns_avx512<const M: usize, E: Elem>(
         while t < full {
             // SAFETY: `t + LANES <= full <= k` and every slice holds `k` floats.
             let (c0, c1) = unsafe {
-                let pair = |a: &[E], b: &[E]| {
-                    _mm512_insertf32x8::<1>(
-                        _mm512_castps256_ps512(load8(a.as_ptr().add(t))),
-                        load8(b.as_ptr().add(t)),
-                    )
-                };
-                (pair(cols[0], cols[1]), pair(cols[2], cols[3]))
+                (
+                    pair(cols[0].as_ptr().add(t), cols[1].as_ptr().add(t)),
+                    pair(cols[2].as_ptr().add(t), cols[3].as_ptr().add(t)),
+                )
             };
             for i in 0..M {
                 // SAFETY: as above.
