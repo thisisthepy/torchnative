@@ -8648,6 +8648,27 @@ fn widen_gemm_operand(t: &Tensor, acc: candle_core::DType) -> candle_core::Resul
     t.fast_to(acc)
 }
 
+/// The product of two GEMM operands accumulated in `acc`: the widened
+/// operands through `gemm_with_layout_fallback`, except that a decode-shaped
+/// `bfloat16` / `float16` pair is first offered to `skinny_gemm` as stored
+/// (#475). That kernel widens one block of weight columns at a time and
+/// computes the same `float32` product bit for bit, without writing the whole
+/// weight out as `float32` on every call (on SmolLM2-135M about 1.35 GB of
+/// memory traffic per token on x86, where `bfloat16` decode ran 2.8x slower
+/// than `float32`).
+fn gemm_in(lhs: &Tensor, rhs: &Tensor, acc: candle_core::DType) -> candle_core::Result<Tensor> {
+    if acc == candle_core::DType::F32
+        && matches!(lhs.dtype(), candle_core::DType::BF16 | candle_core::DType::F16)
+    {
+        if let Some(product) = crate::skinny_gemm::try_mm(lhs, rhs) {
+            return product;
+        }
+    }
+    let l = widen_gemm_operand(lhs, acc)?;
+    let r = widen_gemm_operand(rhs, acc)?;
+    gemm_with_layout_fallback(&l, &r, gemm_multiply)
+}
+
 /// Is this candle error "I cannot consume that layout" rather than anything
 /// else?
 ///
@@ -9019,6 +9040,36 @@ fn batched_matmul(lhs: &Tensor, rhs: &Tensor) -> candle_core::Result<Tensor> {
     }
 }
 
+/// `batched_matmul` accumulated in `acc`. A `bfloat16` / `float16` activation
+/// of rank above 2 against a rank-2 weight (`F.linear`'s `(batch, 1, k) @
+/// t(weight)`) is folded as stored and offered to `gemm_in` (#475) before
+/// anything is widened, so the decode projection reaches `skinny_gemm`
+/// without a `float32` copy of the weight; every other case widens first, as
+/// before. The fold is a reshape of the rows, so the product is the one
+/// `batched_matmul` computes from the widened operands, bit for bit.
+fn batched_matmul_in(lhs: &Tensor, rhs: &Tensor, acc: candle_core::DType) -> candle_core::Result<Tensor> {
+    if acc == candle_core::DType::F32
+        && matches!(lhs.dtype(), candle_core::DType::BF16 | candle_core::DType::F16)
+        && lhs.rank() > 2
+        && rhs.rank() == 2
+    {
+        let dims = lhs.dims();
+        let (lead, k) = dims.split_at(dims.len() - 1);
+        let rows: usize = lead.iter().product();
+        if rows <= crate::skinny_gemm::MAX_ROWS {
+            let folded = lhs.reshape((rows, k[0]))?;
+            if let Some(product) = crate::skinny_gemm::try_mm(&folded, rhs) {
+                let mut out_shape = lead.to_vec();
+                out_shape.push(rhs.dims()[1]);
+                return product?.reshape(out_shape);
+            }
+        }
+    }
+    let l = widen_gemm_operand(lhs, acc)?;
+    let r = widen_gemm_operand(rhs, acc)?;
+    batched_matmul(&l, &r)
+}
+
 /// The rank-5 matmul, and **why `.contiguous()` is not the fix for it.**
 ///
 /// `docs/architectures/ARCH100.md` recorded `aten.matmul.default:
@@ -9263,11 +9314,7 @@ fn mm_default(
     reject_device_int_gemm(OP, tag, storage, lhs.tensor()?.device())?;
     let acc = gemm_accumulate_in(storage);
     let rhs_inner = rhs.tensor()?;
-    let out = widen_gemm_operand(lhs.tensor()?, acc)
-        .and_then(|l| {
-            widen_gemm_operand(rhs_inner, acc)
-                .and_then(|r| gemm_with_layout_fallback(&l, &r, gemm_multiply))
-        })
+    let out = gemm_in(lhs.tensor()?, rhs_inner, acc)
         .and_then(|p| p.fast_to(storage))
         .map_err(|e| candle_err(OP, e))?;
     finish(py, out, tag)
@@ -9329,11 +9376,7 @@ fn bmm_default(
     reject_device_int_gemm(OP, tag, storage, lhs.tensor()?.device())?;
     let acc = gemm_accumulate_in(storage);
     let rhs_inner = rhs.tensor()?;
-    let out = widen_gemm_operand(lhs.tensor()?, acc)
-        .and_then(|l| {
-            widen_gemm_operand(rhs_inner, acc)
-                .and_then(|r| gemm_with_layout_fallback(&l, &r, gemm_multiply))
-        })
+    let out = gemm_in(lhs.tensor()?, rhs_inner, acc)
         .and_then(|p| p.fast_to(storage))
         .map_err(|e| candle_err(OP, e))?;
     finish(py, out, tag)
@@ -9880,11 +9923,7 @@ fn addmm_default(
     let mut acc: Option<Tensor> = None;
     if !alpha_zero {
         let mat2_inner = mat2.tensor()?;
-        let product = widen_gemm_operand(mat1.tensor()?, acc_dtype)
-            .and_then(|l| {
-                widen_gemm_operand(mat2_inner, acc_dtype)
-                    .and_then(|r| gemm_with_layout_fallback(&l, &r, gemm_multiply))
-            })
+        let product = gemm_in(mat1.tensor()?, mat2_inner, acc_dtype)
             .map_err(|e| candle_err(OP, e))?;
         acc = Some(addmm_scale(OP, &product, alpha, acc_dtype)?);
     }
@@ -13864,10 +13903,7 @@ fn matmul_default(
     reject_device_int_gemm(OP, tag, storage, lhs.tensor()?.device())?;
     let acc = gemm_accumulate_in(storage);
     let rhs_inner = rhs.tensor()?;
-    let out = widen_gemm_operand(lhs.tensor()?, acc)
-        .and_then(|l| {
-            widen_gemm_operand(rhs_inner, acc).and_then(|r| batched_matmul(&l, &r))
-        })
+    let out = batched_matmul_in(lhs.tensor()?, rhs_inner, acc)
         .and_then(|p| p.fast_to(storage))
         .map_err(|e| candle_err(OP, e))?;
     finish(py, out, tag)

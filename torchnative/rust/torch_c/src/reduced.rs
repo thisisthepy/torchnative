@@ -230,6 +230,22 @@ unsafe fn narrow_bf16_x4(f: float32x4_t) -> uint16x4_t {
 // straight into a fresh `Vec`'s capacity, and a wrapper left compiled in the
 // shipping build would be dead weight the linker has to reason about.
 
+/// The widening `fast_to` uses, into a caller's buffer: `skinny_gemm` widens
+/// one block of weight columns at a time with it (#475), so its bits are the
+/// ones a whole-tensor `fast_to` would have produced.
+pub(crate) fn widen_bf16_slice(src: &[bf16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    // SAFETY: `dst` holds `src.len()` floats (asserted).
+    unsafe { widen_bf16_into(src, dst.as_mut_ptr()) }
+}
+
+/// `widen_bf16_slice` for `float16`.
+pub(crate) fn widen_f16_slice(src: &[f16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    // SAFETY: as above.
+    unsafe { widen_f16_into(src, dst.as_mut_ptr()) }
+}
+
 #[cfg(test)]
 pub fn widen_f16(src: &[f16], dst: &mut [f32]) {
     assert_eq!(src.len(), dst.len());
