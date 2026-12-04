@@ -4383,6 +4383,7 @@ def _distributed_roots(roots, platform=None) -> set:
 def install(module, surface_json: str, overloads_json: str, methods_json: str) -> None:
     surface = json.loads(surface_json)
     dispatch = module._aten_dispatch
+    _NAMED_RETURN_MODULE[0] = module
     # Before torch/__init__.py reaches torch.multiprocessing (#437).
     module._shim_ipc_installed = _ipc_stand_ins()
     module._shim_ipc_stand_ins = _ipc_stand_ins
@@ -6335,6 +6336,69 @@ def _CAPTURE_ACTIVE() -> bool:
 _NOT_ON_VARFNS = frozenset({"_sync"})
 
 
+#: Issue #474. Upstream's generated `torch.<op>` / `Tensor.<op>` binding wraps
+#: a multi-value answer in its `torch.return_types` structseq *after* dispatch,
+#: whatever answered. Here a kernel builds the named result itself, so when a
+#: `TorchDispatchMode` answers instead, `reshape_to_schema` (aten.rs) has
+#: re-boxed it to a plain `tuple`, as upstream's `OpOverload.__call__` does,
+#: and the public call lost `.values` / `.indices`. Field names are upstream's
+#: `torch.return_types.<name>._fields` (torch 2.13.0). Only names upstream has
+#: a structseq for belong here: `var_mean` is a plain tuple upstream too.
+_NAMED_RETURNS = {
+    "max": ("values", "indices"),
+    "min": ("values", "indices"),
+    "sort": ("values", "indices"),
+    "topk": ("values", "indices"),
+    "kthvalue": ("values", "indices"),
+    "mode": ("values", "indices"),
+    "aminmax": ("min", "max"),
+}
+
+#: `name -> type`, filled on first use. The kernel's own cached type
+#: (`_C._shim_return_type`) when it has one, so both paths agree on one class.
+_NAMED_RETURN_TYPES = {}
+
+#: `[module]`, set by `install()`.
+_NAMED_RETURN_MODULE = [None]
+
+
+def _named_return_type(name):
+    ty = _NAMED_RETURN_TYPES.get(name)
+    if ty is None:
+        module = _NAMED_RETURN_MODULE[0]
+        ty = module._shim_return_type(name) if module is not None else None
+        if ty is None:
+            import collections
+
+            ty = collections.namedtuple(name, _NAMED_RETURNS[name])
+        _NAMED_RETURN_TYPES[name] = ty
+    return ty
+
+
+def _named_public_result(name, raw, through_modes):
+    """`raw`, with an exact-`tuple` answer of the right arity named `name`.
+
+    Anything else (a single Tensor from `max()` or `max(a, b)`, a result that
+    is already named) passes through untouched. `through_modes` keeps a
+    torch-function mode seeing the public object as `func`, which is what
+    `torch.max` is upstream.
+    """
+    arity = len(_NAMED_RETURNS[name])
+
+    def public(*args, **kwargs):
+        if through_modes and _MODE_STACK:
+            return _through_torch_function_modes(public, args, kwargs)
+        out = raw(*args, **kwargs)
+        if type(out) is tuple and len(out) == arity:
+            return _named_return_type(name)(*out)
+        return out
+
+    public.__name__ = raw.__name__
+    public.__qualname__ = raw.__qualname__
+    public._unnamed = raw
+    return public
+
+
 def _torch_level_function(name: str, dispatch, overloads):
     """A `torch.<name>` harvested from `_VariableFunctions`.
 
@@ -6419,6 +6483,8 @@ def _torch_level_function(name: str, dispatch, overloads):
 
     fn.__name__ = name
     fn.__qualname__ = name
+    if entry is not None and name in _NAMED_RETURNS:
+        return _named_public_result(name, fn, through_modes=True)
     return fn
 
 
@@ -6580,7 +6646,10 @@ def _install_tensor_size_list_tensor_forms(module, tensorbase) -> None:
 
 def _install_tensor_methods(module, tensorbase, dispatch, methods) -> None:
     for name, entry in methods.items():
-        setattr(tensorbase, name, _tensor_method(name, dispatch, entry))
+        method = _tensor_method(name, dispatch, entry)
+        if name in _NAMED_RETURNS:
+            method = _named_public_result(name, method, through_modes=False)
+        setattr(tensorbase, name, method)
 
     _install_tensor_size_list_tensor_forms(module, tensorbase)
     _install_tensor_T(tensorbase)

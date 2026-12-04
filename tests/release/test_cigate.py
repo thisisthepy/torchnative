@@ -918,6 +918,33 @@ def test_the_android_check_passes_a_clean_artefact_and_names_each_defect():
         assert len(found) == 1 and needle in found[0], (needle, found)
 
 
+def test_a_dispatch_runs_the_decode_bench_on_x86_for_both_dtypes():
+    """Issue #475 (leader decision 2026-12-04: "(a) test.yml에 bench job 추가로
+    진행"): `bfloat16` decode is accepted when it is not slower than `float32` on
+    the x86 GitHub runner, so a dispatch runs `tests/bench/bench_skinny_mm.py`
+    there for both dtypes, on the shim it installed (asserted, AGENTS.md
+    §15.2), with upstream torch as the third side, and keeps the logs. It is a
+    measurement, never a gate: the report job does not wait on it, and a slow
+    number cannot turn the run red; a bench that crashes does."""
+    doc = _yaml()
+    job = doc["jobs"].get("bench-decode")
+    assert job is not None, sorted(doc["jobs"])
+    assert job.get("needs") == "vendor", job.get("needs")
+    assert str(job["runs-on"]) == "ubuntu-24.04", job["runs-on"]
+    assert "inputs.bench_decode" in str(job.get("if", "")), job.get("if")
+    inp = doc["on"]["workflow_dispatch"]["inputs"]["bench_decode"]
+    assert inp["type"] == "boolean" and inp["default"] is True, inp
+    runs = "\n".join(str(st.get("run", "")) for st in job["steps"])
+    assert "install_shim.sh" in runs, runs
+    assert "_aten_implemented" in runs, "the job must assert the shim, not upstream"
+    assert "bench_skinny_mm.py" in runs and "--dtype" in runs, runs
+    for dtype in ("bfloat16", "float32"):
+        assert dtype in runs, dtype
+    assert "|| true" not in runs
+    assert any("upload-artifact" in str(st.get("uses", "")) for st in job["steps"])
+    assert "bench-decode" not in str(doc["jobs"]["report"].get("needs")), doc["jobs"]["report"]["needs"]
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]
