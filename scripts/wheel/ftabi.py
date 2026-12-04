@@ -115,9 +115,9 @@ def interpreter_variables(python: str) -> dict:
 FT_TARGETS = ("host", "linux-x86_64", "linux-aarch64", "android-arm64-v8a", "ios-arm64-sim")
 
 #: Derivable and built here, but not in publish-pypi.yml's `build-ft` job: a
-#: cp315t Android wheel on PyPI is a new published artefact, which waits for the
-#: owner's approval (AGENTS.md section 7).
-FT_LOCAL_ONLY = ("android-arm64-v8a", "ios-arm64-sim")
+#: cp315t iOS simulator wheel on PyPI is a new published artefact, which waits for
+#: the owner's approval (AGENTS.md section 7). The Android one is published (#477).
+FT_LOCAL_ONLY = ("ios-arm64-sim",)
 
 #: Where a target's 3.15t prefix comes from, named when it is missing. The
 #: Android one is python-multiplatform's own release asset, the same file (and

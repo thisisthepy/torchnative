@@ -754,6 +754,11 @@ jobs:
           - target: linux-aarch64
             runner: ubuntu-24.04
             triple: aarch64-unknown-linux-gnu
+          # #477: python-multiplatform's 3.15t Android prefix, the one
+          # scripts/wheel/ftabi.py FT_PREFIX_HINTS names.
+          - target: android-arm64-v8a
+            runner: ubuntu-24.04
+            triple: aarch64-linux-android
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
@@ -794,6 +799,7 @@ jobs:
         run: python -m pip install --upgrade setuptools wheel packaging build
 
       - name: target CPython 3.15t (python-build-standalone, freethreaded)
+        if: matrix.target != 'android-arm64-v8a'
         run: |
           set -eu
           mkdir -p _target-python _dl
@@ -805,12 +811,38 @@ jobs:
           mv _dl/python "_target-python/${triple}-freethreaded"
           test -x "_target-python/${triple}-freethreaded/bin/python3.15t"
 
+      # The same file and sha256 python-multiplatform's Gradle build pins in
+      # python-checksums.properties (ftabi.FT_PREFIX_HINTS).
+      - name: target CPython 3.15t (python-multiplatform, Android prefix)
+        if: matrix.target == 'android-arm64-v8a'
+        run: |
+          set -eu
+          mkdir -p _target-python _dl
+          curl -sSfL "https://github.com/thisisthepy/python-multiplatform/releases/download/cpython-3.15.0t-mobile/python-3.15.0t-aarch64-linux-android.tar.gz" -o _dl/android.tar.gz
+          echo "40995c530c3e454d829b4fdea8404d8c0b0e58f60c2d41d400daa1fb0ab65991  _dl/android.tar.gz" | shasum -a 256 -c -
+          rm -rf _dl/android && mkdir _dl/android
+          tar -C _dl/android -xzf _dl/android.tar.gz
+          mv _dl/android/prefix _target-python/aarch64-linux-android-freethreaded
+          ls _target-python/aarch64-linux-android-freethreaded/lib/libpython3.15t.so
+
+      # cargo-ndk reads ANDROID_NDK_HOME first; pinned to what the image ships.
+      - name: Android NDK
+        if: matrix.target == 'android-arm64-v8a'
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" || { echo "::error::no NDK at '$ndk'"; exit 1; }
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          grep Pkg.Revision "$ndk/source.properties"
+          cargo install cargo-ndk --locked
+
       - name: rust target
         run: |
           case "${{ matrix.target }}" in
             host)           exit 0 ;;
             linux-x86_64)   rustup target add x86_64-unknown-linux-gnu ;;
             linux-aarch64)  rustup target add aarch64-unknown-linux-gnu ;;
+            android-arm64-v8a) rustup target add aarch64-linux-android ;;
           esac
 
       - name: cargo-zigbuild and ziglang
@@ -835,6 +867,12 @@ jobs:
               PYO3_CROSS_LIB_DIR="$TP/${{ matrix.triple }}-freethreaded/lib" \
                 cargo zigbuild --release --no-default-features \
                   --target "${{ matrix.triple }}.2.17" ;;
+            # API 24 is the prefix's own ANDROID_API_LEVEL; the executorch
+            # runtime is what .to(device.npu) runs on the phone (#423).
+            android-arm64-v8a)
+              PYO3_CROSS=1 PYO3_CROSS_PYTHON_VERSION=3.15 \
+              PYO3_CROSS_LIB_DIR="$TP/aarch64-linux-android-freethreaded/lib" \
+                cargo ndk -t arm64-v8a --platform 24 build --release --no-default-features --features executorch ;;
           esac
 
       - name: build the wheel
@@ -920,7 +958,7 @@ jobs:
           print(f"ok  all nine wheels present for {v}")
           EOF
 
-      - name: exactly these three free-threaded wheels, by name
+      - name: exactly these four free-threaded wheels, by name
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
@@ -931,6 +969,7 @@ jobs:
               f"torchnative-{v}-cp315-cp315t-macosx_11_0_arm64.whl",
               f"torchnative-{v}-cp315-cp315t-manylinux_2_17_x86_64.whl",
               f"torchnative-{v}-cp315-cp315t-manylinux_2_17_aarch64.whl",
+              f"torchnative-{v}-cp315-cp315t-android_24_arm64_v8a.whl",
           }
           have = {p.name for p in pathlib.Path("_wheels").glob("*-cp315-cp315t-*.whl")}
           missing, extra = sorted(want - have), sorted(have - want)
@@ -940,7 +979,7 @@ jobs:
               print(f"::error::unexpected free-threaded wheel {e}")
           if missing or extra:
               sys.exit(1)
-          print(f"ok  all three free-threaded wheels present for {v}")
+          print(f"ok  all four free-threaded wheels present for {v}")
           EOF
 
       # twine's own metadata check, on every wheel. A wheel that twine refuses
