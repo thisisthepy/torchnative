@@ -5,7 +5,7 @@ Intel NPU call-count plan, the last pending CompositeImplicit bodies, per-platfo
 examples, a Windows-native CUDA build, and Windows and aarch64 Linux golden
 parity.** The range is `git log --merges 9cfc3138..origin/develop`, where
 `9cfc3138` is the 0.1.0b11 release commit. Two open pull requests are listed as
-pending merge into this release (#476, #478); they are marked where they appear.
+pending merge into this release (#478, #480); they are marked where they appear.
 The release and the cp315t Android wheel on PyPI were approved by the owner:
 "올릴거 올려" (2026-12-04, relayed by the team leader).
 
@@ -104,12 +104,12 @@ re-run when this file was written.
   Accelerate's `sgemm` reduced a row differently with the row count, which
   flipped Gemstone's greedy token at a near-tie. `skinny_gemm::routed()` is now
   true on aarch64 on every build. x86 is unchanged.
-- **Pending merge: bfloat16 and float16 decode `mm` widened the whole weight
-  (#476, closes #475).** On x86 each decode `mm` widened both operands to a
-  fresh float32 tensor first. The skinny kernel now reads a bfloat16 or float16
-  weight in place and widens one L1-sized block of columns at a time. Widening
-  is exact, so the PR states the bits are unchanged. Acceptance numbers: pending
-  CI. Status: open pull request.
+- **Pending merge: a dispatch mode's `max`/`min`/`sort`/`topk` lost their
+  named result (#480, closes #474).** Under a `TorchDispatchMode` the public
+  `torch.max(x, 1)` returned a plain `tuple`, so `.values` raised. The public
+  bindings now name the answer with the kernels' own result type, as upstream
+  does with `torch.return_types`. `torch.kthvalue` and `torch.mode` still have
+  no binding and refuse.
 - **Namedtuple return types could deadlock (#421).** The `max`, `min`, `sort`,
   `topk` and `linalg.qr` return types were built under a mutex held across a
   Python call. They are now built under a GIL-aware once cell. This was the
@@ -199,7 +199,8 @@ Four `cp315-cp315t` free-threaded wheels:
 ## 7. Measured but not implemented
 
 - **No benchmark was run for this release.** The NPU infer counts (#469, #471,
-  #473) are estimates. #476's acceptance numbers are pending CI.
+  #473) are estimates. The bfloat16 decode `mm` work (#475, #476) is not in this release: its
+  x86 CI bench did not meet the issue's bar (bfloat16 at or below float32).
 - Fusion (#231) matches and reports; it builds no fused kernel yet.
 - On Linux x86_64, float32 `lstm` follows the native path while upstream takes
   oneDNN; a test pins the difference (#430). Complex `stft` input is not in the
