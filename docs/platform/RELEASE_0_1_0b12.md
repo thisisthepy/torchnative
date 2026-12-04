@@ -75,6 +75,11 @@ re-run when this file was written.
     CI job.
   - `examples/web` (#451): 11 tensor cases in Pyodide against upstream 2.13.0's
     answers.
+    0.1.0b11 from PyPI stops at `import torch` under Pyodide
+    (`No module named '_multiprocessing'`). This release carries the shim's
+    `_multiprocessing` and `_posixshmem` stand-ins on Emscripten as well as on
+    Android (a1e031fe, `tests/api/test_ipc_stand_ins.py`); the stand-in
+    functions refuse by name.
   - `examples/ios` (#450): the app on the arm64 simulator, with a locally built
     cp315t simulator wheel. That wheel is not published.
   - #445 (closes #444): an `hf-xet` recipe for the Android example reads TLS
