@@ -4,8 +4,8 @@
 Intel NPU call-count plan, the last pending CompositeImplicit bodies, per-platform
 examples, a Windows-native CUDA build, and Windows and aarch64 Linux golden
 parity.** The range is `git log --merges 9cfc3138..origin/develop`, where
-`9cfc3138` is the 0.1.0b11 release commit. Two open pull requests are listed as
-pending merge into this release (#478, #480); they are marked where they appear.
+`9cfc3138` is the 0.1.0b11 release commit. One open pull request is listed as
+pending merge into this release (#478); it is marked where it appears.
 The release and the cp315t Android wheel on PyPI were approved by the owner:
 "올릴거 올려" (2026-12-04, relayed by the team leader).
 
@@ -109,7 +109,12 @@ re-run when this file was written.
   Accelerate's `sgemm` reduced a row differently with the row count, which
   flipped Gemstone's greedy token at a near-tie. `skinny_gemm::routed()` is now
   true on aarch64 on every build. x86 is unchanged.
-- **Pending merge: a dispatch mode's `max`/`min`/`sort`/`topk` lost their
+- **bfloat16 decode `mm` on x86 widens the weight inside the AVX-512/AVX2 dot
+  body (#476, closes #475).** It no longer makes a float32 copy of the weight
+  first. The result is bit for bit the widened float32 product. CI bench, shim
+  per-step ms: bfloat16 6.24 (batch 1) and 10.83 (batch 4), float32 11.43 and
+  13.60.
+- **A dispatch mode's `max`/`min`/`sort`/`topk` lost their
   named result (#480, closes #474).** Under a `TorchDispatchMode` the public
   `torch.max(x, 1)` returned a plain `tuple`, so `.values` raised. The public
   bindings now name the answer with the kernels' own result type, as upstream
@@ -203,9 +208,9 @@ Four `cp315-cp315t` free-threaded wheels:
 
 ## 7. Measured but not implemented
 
-- **No benchmark was run for this release.** The NPU infer counts (#469, #471,
-  #473) are estimates. The bfloat16 decode `mm` work (#475, #476) is not in this release: its
-  x86 CI bench did not meet the issue's bar (bfloat16 at or below float32).
+- **No local benchmark was run for this release.** The NPU infer counts (#469, #471,
+  #473) are estimates. The bfloat16 decode `mm` numbers (#475, #476) come from one
+  CI bench run on a shared Linux x86 runner (47266431594), not a measurement alone.
 - Fusion (#231) matches and reports; it builds no fused kernel yet.
 - On Linux x86_64, float32 `lstm` follows the native path while upstream takes
   oneDNN; a test pins the difference (#430). Complex `stft` input is not in the
