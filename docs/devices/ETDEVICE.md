@@ -1,6 +1,6 @@
 # ETDEVICE: ExecuTorch on the device at `.to(device.npu)` (issue #423)
 
-Status: **R5a and R5b built, not yet graded on CI.** This note records the decisions for step R5 of the Android NPU back end
+Status: **R5a and R5b built and graded on the macOS arm64 CI gate (fork run 47334091417, 2026-12-04); the device run (R5-D, #21) is missing.** This note records the decisions for step R5 of the Android NPU back end
 and the plan that follows from them. Sections 6 and 7 are built (`et_device.py`, tested locally by
 `tests/devices/npu/test_etnpu.py`); a real device (R5-D) is not.
 
@@ -12,8 +12,8 @@ and the plan that follows from them. Sections 6 and 7 are built (`et_device.py`,
 | `executorch_rt`: runtime core, portable kernels, XNNPACK delegate, macOS arm64 and aarch64 Android | #315, #337, #350 | agrees with upstream's runtime bit for bit on macOS arm64 (S5.9, S5.12, S5.14) |
 | exir's `flatc` call replaced by the linked flatbuffers parser | #357 | byte for byte (S5.15) |
 
-What is missing is the step that joins them: `model.to(device.npu)` on Android still raises
-`NotImplementedError` in `torchnative/device/_module_to.py::_to_compiled`.
+What was missing when this note was written is the step that joins them; it is now
+`torchnative/device/_module_to.py::_lower_for_executorch` (sections 6 and 7).
 
 ## 2. Decisions
 
