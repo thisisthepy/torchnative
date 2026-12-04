@@ -46,6 +46,14 @@ against upstream's eager DynamicCache.
   cache recomputed by full forwards, or not restarted, fails here.
 * `test_what_the_cache_path_does_not_do_is_refused_by_name`: batch 2, a padded mask,
   a generate past `max_seq_len`, and an option the backend does not take.
+* `test_the_lowering_stages_are_released_before_the_program_is_loaded` (issue #443):
+  `_lower` runs on stand-in stages that each hold a reference cycle; a stage still
+  referenced when `torch._C._et_load` runs (a kept local, a dropped `del`, a missing
+  `gc.collect()`) fails, naming it.
+* `test_the_partitions_are_deepcopied_one_at_a_time_for_preprocess` (issue #443):
+  exir's `lower_all_submodules_to_backend` with a probe backend; upstream's eager list
+  of deep copies keeps every earlier copy alive and fails, and handing `preprocess`
+  the partition itself instead of a copy fails.
 
 **What this suite cannot find.** Whether a real Android device runs it (R5-D, the
 Galaxy Tab, #21). Real checkpoints (the tiny model has the real architecture, not
@@ -427,6 +435,161 @@ def test_what_the_cache_path_does_not_do_is_refused_by_name():
     assert "past_the_cache" in ref and "max_seq_len" in ref["past_the_cache"], ref
     assert "precision" in ref and "executorch" in ref["precision"], ref
     print("ok   etnpu: batch 2, a padded mask, a generate past the cache and precision= refuse by name")
+
+
+def _need_vendored_tree():
+    if not os.path.isfile(os.path.join(_VENDOR_DIR, "torch", "__init__.py")):
+        _skip.skip("no vendored torch tree")
+        return False
+    return True
+
+
+def test_the_lowering_stages_are_released_before_the_program_is_loaded():
+    """Issue #443: on the Flip4 `_et_load` went 1926 -> 2554 MB with the exported,
+    edge and executorch programs still referenced by `_lower`'s frame. Each stage
+    here is a stand-in holding a reference cycle, so only `del` plus a collection
+    frees it; at `_et_load` time none may be alive."""
+    if not _need_vendored_tree():
+        return
+    import weakref
+
+    import torch
+
+    from torchnative._vendor.executorch import exir
+    from torchnative.export import et_device
+
+    assert hasattr(torch._C, "_aten_implemented"), "the shim, not upstream"
+    refs, seen = {}, {}
+
+    def executorch_call_delegate():
+        pass
+
+    class _Node:
+        op = "call_function"
+        target = executorch_call_delegate
+
+    class _Graph:
+        nodes = [_Node()]
+
+    class _Stage:
+        def __init__(self, name):
+            self.cycle = self   # only the cycle collector frees this
+            refs[name] = weakref.ref(self)
+
+    class _EP(_Stage):
+        class graph:  # noqa: N801 - ExportedProgram's attribute names
+            nodes = []
+
+        class graph_signature:  # noqa: N801
+            user_inputs = []
+
+        range_constraints = {}
+
+    class _ET(_Stage):
+        buffer = b"\x00" * 64
+
+    class _Edge(_Stage):
+        def exported_program(self):
+            return type("_Lowered", (), {"graph": _Graph()})()
+
+        def to_executorch(self):
+            return _ET("executorch")
+
+    class _Prog:
+        def load_method(self, name):
+            return object()
+
+        def method_meta(self, name):
+            return {"backends": ["XnnpackBackend"]}
+
+    def fake_export(mod, args, **kwargs):
+        mod(*args)   # fills the output record `_bound_module` keeps
+        return _EP("exported")
+
+    def fake_lower(ep, partitioner=None):
+        return _Edge("edge")
+
+    def fake_load(buf):
+        # No collection here: freeing the cycles is `_lower`'s job, and a
+        # collection in the probe would hide a missing one there.
+        seen.update({name: r() is not None for name, r in refs.items()})
+        seen["bytes"] = len(buf)
+        return _Prog()
+
+    old_export, old_lower = torch.export.export, exir.to_edge_transform_and_lower
+    old_load = getattr(torch._C, "_et_load", None)
+    torch.export.export, exir.to_edge_transform_and_lower = fake_export, fake_lower
+    torch._C._et_load = fake_load
+    try:
+        model = torch.nn.Linear(3, 2)
+        x = torch.ones(2, 3)
+        leaves, spec, tensor_pos, consts = et_device._flatten_call((x,), {})
+        with torch.no_grad():
+            prog = et_device._lower(model, model.forward, leaves, spec, tensor_pos, consts, 16)
+    finally:
+        torch.export.export, exir.to_edge_transform_and_lower = old_export, old_lower
+        if old_load is None:
+            del torch._C._et_load
+        else:
+            torch._C._et_load = old_load
+    assert set(seen) == {"exported", "edge", "executorch", "bytes"}, seen
+    alive = sorted(k for k in ("exported", "edge", "executorch") if seen[k])
+    assert not alive, f"still referenced when _et_load ran: {alive}"
+    assert seen["bytes"] == 64 and prog.info["program_bytes"] == 64, (seen, prog.info)
+    print("ok   etnpu: the exported, edge and executorch programs are released before _et_load")
+
+
+def test_the_partitions_are_deepcopied_one_at_a_time_for_preprocess():
+    """Issue #443: exir's `lower_all_submodules_to_backend` built a list of deep
+    copies of every partition (weights included) before preprocessing any, so
+    all 333 copies of SmolLM2's partitions were alive at once. Each must be a
+    deep copy (a backend may change the graph) made when it is read."""
+    if not _need_vendored_tree():
+        return
+    import weakref
+
+    import torch
+
+    from torchnative._vendor.executorch.exir.backend import backend_api
+    from torchnative._vendor.executorch.exir.backend.backend_details import BackendDetails
+
+    assert hasattr(torch._C, "_aten_implemented"), "the shim, not upstream"
+    n = 4
+    got = []
+
+    class _Payload:
+        def __init__(self, k):
+            self.k = k
+            self.weights = bytes(1024)
+
+    class _CallNode:
+        def __init__(self, k):
+            self.meta = {"submodule_program": _Payload(k), "compile_spec": []}
+
+    class _Done(Exception):
+        pass
+
+    class A443ProbeBackend(BackendDetails):
+        @staticmethod
+        def preprocess(edge_program, compile_specs):
+            got.append({"ref": weakref.ref(edge_program), "k": edge_program.k,
+                        "original": edge_program is nodes[len(got)].meta["submodule_program"],
+                        "earlier_alive": sum(1 for r in got if r["ref"]() is not None)})
+            if len(got) == n:
+                raise _Done()
+            return None
+
+    nodes = [_CallNode(k) for k in range(n)]
+    try:
+        backend_api.lower_all_submodules_to_backend("A443ProbeBackend", {"forward": nodes},
+                                                    {"forward": None})
+    except _Done:
+        pass
+    assert [r["k"] for r in got] == list(range(n)), [r["k"] for r in got]
+    assert not any(r["original"] for r in got), "preprocess received the partition itself, not a copy"
+    worst = max(r["earlier_alive"] for r in got)
+    assert worst <= 1, f"{worst} earlier partition copies alive while preprocessing the last"
+    print(f"ok   etnpu: {n} partitions deepcopied one at a time (at most {worst} earlier copy alive)")
 
 if __name__ == "__main__":
     failures = 0
