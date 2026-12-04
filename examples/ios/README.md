@@ -5,8 +5,8 @@ float32, greedy, 32 new tokens after "On-device inference is", on the simulator'
 are checked against upstream torch's (`src/commonMain/python/src/main/tn_example/reference.json`, the
 same ids as every other example).
 
-Status: `partial`. The app, its build, the cp315t simulator wheel and its CI step exist; the app has
-not run yet. pypackpack builds all six dependencies for the iOS simulator since pypackpack#185 (the
+Status: `partial`. In the simulator, `cpu` agrees: CI run 46295185611 (macOS runner) generated 32
+tokens whose ids equal upstream's (`agrees_with_upstream: true`, 5.77 tokens/s). pypackpack builds all six dependencies for the iOS simulator since pypackpack#185 (the
 maturin three, `safetensors`, `tokenizers` and `hf-xet`, through pypackpack#182). Not started: a
 physical iPhone (the device wheel is not wired, `scripts/wheel/ftabi.py`) and CoreML on a device.
 
