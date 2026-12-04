@@ -4,8 +4,7 @@
 Intel NPU call-count plan, the last pending CompositeImplicit bodies, per-platform
 examples, a Windows-native CUDA build, and Windows and aarch64 Linux golden
 parity.** The range is `git log --merges 9cfc3138..origin/develop`, where
-`9cfc3138` is the 0.1.0b11 release commit. One open pull request is listed as
-pending merge into this release (#478); it is marked where it appears.
+`9cfc3138` is the 0.1.0b11 release commit.
 The release and the cp315t Android wheel on PyPI were approved by the owner:
 "올릴거 올려" (2026-12-04, relayed by the team leader).
 
@@ -91,7 +90,7 @@ re-run when this file was written.
 - **Qwen3-1.7B agreement tests (#425, closes #37).** Seven opt-in tests on the
   Linux runner, skipped by name unless `TORCHNATIVE_QWEN3_1_7B=1` and the
   checkpoint is cached. The float64 oracle streams one decoder layer at a time.
-- **Pending merge: a cp315t Android wheel (#478, closes #477).** `build-ft`
+- **A cp315t Android wheel (#478, closes #477).** `build-ft`
   gains an `android-arm64-v8a` row. It builds
   `cp315-cp315t-android_24_arm64_v8a` beside the macOS and manylinux cp315t
   wheels, and `collect` expects four free-threaded wheels. Status: open pull
@@ -203,8 +202,7 @@ Four `cp315-cp315t` free-threaded wheels:
 - `macosx_11_0_arm64`
 - `manylinux_2_17_x86_64`
 - `manylinux_2_17_aarch64`
-- `android_24_arm64_v8a` (pending merge of #478; `collect` on develop names
-  the other three only)
+- `android_24_arm64_v8a`
 
 ## 7. Measured but not implemented
 
