@@ -46,6 +46,9 @@ Nullification plan -- what to break, and which test must go red:
     dequantised weights) -> tests 6 and 7 -- runnable without a rebuild
   * `accumulation_k` returning `100 * K`                 -> tests 6 and 7, through
     their own "the bound must refuse the wrong matmul" assertion
+  * `tests/bench/q4_quality.py`'s KL reversed to KL(Q || P), its standard error
+    taken with ddof=0 or over sqrt(n-1), or its paired error computed unpaired
+    -> the three `test_q4_quality_*` tests at the end
 """
 
 import json
@@ -287,6 +290,61 @@ def test_the_bound_is_counted_and_not_a_free_parameter():
     assert gguf_ref.gamma(k) == k * 2.0**-24 / (1 - k * 2.0**-24)
     one = np.ones(1)
     assert gguf_ref.linear_bound("q4_0", 512, one, 0 * one)[0] == gguf_ref.gamma(k)
+
+
+# --- tests/bench/q4_quality.py's arithmetic (the harness itself is bench-only) ---
+
+
+def _q4_quality():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "q4_quality", os.path.join(REPO, "tests", "bench", "q4_quality.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_q4_quality_kl_is_kl_of_reference_against_candidate():
+    """KL(P || Q) on two classes, by hand: P = (1/2, 1/2), Q = (1/4, 3/4) gives
+    0.5 ln(4/3); the reverse direction is 0.25 ln(1/2) + 0.75 ln(3/2), which differs,
+    so swapping the arguments is caught. A shift of every logit changes nothing."""
+    m = _q4_quality()
+    p = np.array([[0.0, 0.0], [5.0, 5.0], [1.0, 1.0]])
+    q = np.array([[0.0, np.log(3.0)], [7.0, 7.0 + np.log(3.0)], [1.0, 1.0]])
+    kl = m.kl_per_position(p, q)
+    want = 0.5 * np.log(4.0 / 3.0)
+    assert abs(kl[0] - want) < 1e-15, kl
+    assert abs(kl[1] - want) < 1e-14, kl
+    assert kl[2] == 0.0, kl
+    rev = 0.25 * np.log(0.5) + 0.75 * np.log(1.5)
+    assert abs(m.kl_per_position(q[:1], p[:1])[0] - rev) < 1e-15
+    assert abs(rev - want) > 1e-2
+
+
+def test_q4_quality_standard_error_is_sample_sd_over_root_n():
+    m = _q4_quality()
+    x = np.array([1.0, 2.0, 3.0, 4.0])
+    mean, se = m.mean_se(x)
+    assert mean == 2.5
+    # sample variance (ddof=1) of 1..4 is 5/3; se = sqrt(5/3) / sqrt(4)
+    assert abs(se - np.sqrt(5.0 / 3.0) / 2.0) < 1e-15, se
+
+
+def test_q4_quality_paired_error_is_the_error_of_the_differences():
+    """Two series sharing a large per-position component: the paired standard
+    error sees only the difference (exactly 0.1 everywhere, so 0), while an
+    unpaired combination would be large. Top-1 agreement is counted, not guessed."""
+    m = _q4_quality()
+    rng = np.random.default_rng(16)
+    common = rng.exponential(1.0, 64)
+    mean, se = m.paired(common + 0.1, common)
+    assert abs(mean - 0.1) < 1e-12 and se < 1e-12, (mean, se)
+    unpaired = np.hypot(m.mean_se(common + 0.1)[1], m.mean_se(common)[1])
+    assert unpaired > 0.1, unpaired
+    a = np.array([[0.0, 1.0], [1.0, 0.0], [0.0, 1.0], [2.0, 0.0]])
+    b = np.array([[0.0, 2.0], [0.0, 1.0], [0.0, 1.0], [3.0, 0.0]])
+    assert m.top1_agreement(a, b) == 0.75
 
 
 def _main():
