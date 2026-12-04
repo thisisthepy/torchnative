@@ -17346,6 +17346,27 @@ fn extremum_result_type(py: Python<'_>, which: Extremum) -> PyResult<&'static Py
     result_namedtuple(py, cell, name, ("values", "indices"))
 }
 
+/// `torch._C._shim_return_type(name)`: the cached result type a kernel builds
+/// for `name`, or `None` when no kernel owns one.
+///
+/// Issue #474. The public binding (`bootstrap.py::_named_public_result`) names
+/// a multi-value answer after dispatch, as upstream's generated binding does,
+/// because a `TorchDispatchMode` answer has been re-boxed to a plain `tuple`
+/// by `reshape_to_schema`. It asks here first so the mode path and the kernel
+/// path hand back one class per op, not two classes with the same name.
+#[pyfunction]
+#[pyo3(name = "_shim_return_type")]
+pub fn shim_return_type(py: Python<'_>, name: &str) -> PyResult<Option<Py<PyAny>>> {
+    let ty = match name {
+        "max" => extremum_result_type(py, Extremum::Max)?,
+        "min" => extremum_result_type(py, Extremum::Min)?,
+        "sort" => values_indices_type(py, &SORT_RESULT, "sort")?,
+        "topk" => values_indices_type(py, &TOPK_RESULT, "topk")?,
+        _ => return Ok(None),
+    };
+    Ok(Some(ty.clone_ref(py)))
+}
+
 /// `aten::max.dim(Tensor self, int dim, bool keepdim=False) -> (Tensor values,
 /// Tensor indices)` and its `min` mirror.
 ///
@@ -31195,6 +31216,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(disarm_python_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(armed_python_kernels, m)?)?;
     m.add_function(wrap_pyfunction!(arm_cia, m)?)?;
+    m.add_function(wrap_pyfunction!(shim_return_type, m)?)?;
     m.add_function(wrap_pyfunction!(disarm_cia, m)?)?;
     m.add_function(wrap_pyfunction!(set_cia_hook, m)?)?;
     m.add_function(wrap_pyfunction!(armed_cia, m)?)?;
