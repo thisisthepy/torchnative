@@ -22,7 +22,9 @@ What this suite checks, and what each check cannot see:
   archive, and `collect` names the ft wheels.
 
 What none of it can see: that a built wheel loads on a device. iOS and Android
-are refused, so they are not even "builds".
+x86_64 are refused, so they are not even "builds". Android arm64 is derived from
+python-multiplatform's 3.15t prefix and built locally only (#437); that it loads
+is examples/android's run on a phone.
 """
 
 import os
@@ -136,10 +138,105 @@ def test_every_target_is_either_derivable_or_refused_by_name():
         assert why.strip() and "3.15t" in why, (key, why)
 
 
-def test_ios_and_android_name_why_no_interpreter_exists():
-    for key in ("ios-arm64", "ios-arm64-sim", "android-arm64-v8a", "android-x86_64"):
+def test_ios_device_and_android_x86_64_name_why_they_are_refused():
+    for key in ("ios-arm64", "android-x86_64"):
         assert key in ftabi.FT_REFUSALS, key
         assert "free-threaded" in ftabi.FT_REFUSALS[key], key
+    # The device slice exists in python-multiplatform's XCframework (#437), so the
+    # refusal may not say that no distribution exists.
+    assert "no free-threaded 3.15t distribution exists" not in ftabi.FT_REFUSALS["ios-arm64"]
+
+
+#: python-multiplatform's iOS 3.15t XCframework (release cpython-3.15.0t-mobile,
+#: `python-3.15.0t-iOS-XCframework.tar.gz`, sha256 b8c0a4b3...e6b5), simulator slice,
+#: measured 2026-11-27 from `lib-arm64/python3.15t/_sysconfigdata_t_ios_arm64-iphonesimulator.py`.
+IOS_SIM_FT = {"Py_GIL_DISABLED": 1, "VERSION": "3.15",
+              "SOABI": "cpython-315t-iphonesimulator",
+              "EXT_SUFFIX": ".cpython-315t-iphonesimulator.so",
+              "MULTIARCH": "arm64-iphonesimulator", "IPHONEOS_DEPLOYMENT_TARGET": "13.0"}
+
+
+def test_ios_simulator_is_derivable_from_python_multiplatforms_xcframework():
+    """The app runtime the toolchain plugin embeds on iOS is CPython 3.15t (toolchain,
+    2026-11-27), so examples/ios needs a cp315t simulator wheel (#437)."""
+    assert "ios-arm64-sim" in ftabi.FT_TARGETS
+    assert "ios-arm64-sim" not in ftabi.FT_REFUSALS
+    ident = ftabi.ft_identity(IOS_SIM_FT)
+    assert ident.tag_prefix == "cp315-cp315t", ident
+    assert ident.member == "torch/_C.cpython-315t-iphonesimulator.so", ident
+    hint = ftabi.FT_PREFIX_HINTS["ios-arm64-sim"]
+    assert "python-3.15.0t-iOS-XCframework.tar.gz" in hint and "b8c0a4b32d31738f" in hint, hint
+    cmd = ftabi.FT_REBUILD_HINTS["ios-arm64-sim"]
+    assert "--target aarch64-apple-ios-sim" in cmd and "--no-default-features" in cmd, cmd
+
+
+#: python-multiplatform's Android 3.15t prefix (`python-3.15.0t-aarch64-linux-android.tar.gz`,
+#: sha256 pinned in its `python-checksums.properties`), measured 2026-11-25: the four
+#: variables `ft_identity` reads, plus the two the Android tag reads.
+ANDROID_FT = {"Py_GIL_DISABLED": 1, "VERSION": "3.15",
+              "SOABI": "cpython-315t-aarch64-linux-android",
+              "EXT_SUFFIX": ".cpython-315t-aarch64-linux-android.so",
+              "ANDROID_API_LEVEL": 24, "MULTIARCH": "aarch64-linux-android"}
+
+
+def test_android_arm64_is_derivable_from_python_multiplatforms_prefix():
+    """The app runtime of examples/android is CPython 3.15.0t only (toolchain's
+    `PythonSdk.PUBLISHED`), so the abi3 Android wheel cannot load there (#437)."""
+    assert "android-arm64-v8a" in ftabi.FT_TARGETS
+    assert "android-arm64-v8a" not in ftabi.FT_REFUSALS
+    ident = ftabi.ft_identity(ANDROID_FT)
+    assert ident.tag_prefix == "cp315-cp315t", ident
+    assert ident.member == "torch/_C.cpython-315t-aarch64-linux-android.so", ident
+    assert ftabi.ft_wheel_name(
+        "torchnative-0.1.0-cp313-abi3-android_24_arm64_v8a.whl", ident) == (
+        "torchnative-0.1.0-cp315-cp315t-android_24_arm64_v8a.whl")
+    hint = ftabi.FT_PREFIX_HINTS["android-arm64-v8a"]
+    assert "python-3.15.0t-aarch64-linux-android.tar.gz" in hint, hint
+    cmd = ftabi.FT_REBUILD_HINTS["android-arm64-v8a"]
+    assert "cargo ndk" in cmd and "--no-default-features" in cmd and "--platform 24" in cmd, cmd
+
+
+def test_android_ft_carries_the_executorch_runtime():
+    """`.to(device.npu)` on Android runs in `executorch_rt` (#423, AGENTS.md
+    section 20), and examples/android runs it from this wheel. Without the
+    `executorch` feature `torch._C._et_*` is absent and npu refuses on the phone."""
+    cmd = ftabi.FT_REBUILD_HINTS["android-arm64-v8a"]
+    assert "--features executorch" in cmd, cmd
+
+
+def test_android_ft_is_published_and_only_the_ios_simulator_stays_local():
+    """#477: Gemstone (LogitAI/Gemstone#42) installs torchnative on Android through
+    toolchain pip, whose runtime is CPython 3.15.0t; an abi3 wheel cannot load there.
+    The iOS simulator wheel stays local (AGENTS.md section 7)."""
+    assert ftabi.FT_LOCAL_ONLY == ("ios-arm64-sim",), ftabi.FT_LOCAL_ONLY
+    assert set(ftabi.FT_LOCAL_ONLY) <= set(ftabi.FT_TARGETS)
+
+
+def _android_sha():
+    m = re.search(r"sha256 ([0-9a-f]{64})", ftabi.FT_PREFIX_HINTS["android-arm64-v8a"])
+    assert m, ftabi.FT_PREFIX_HINTS["android-arm64-v8a"]
+    return m.group(1)
+
+
+def test_the_android_ft_job_fetches_the_pinned_prefix_and_builds_with_executorch():
+    """The workflow builds the same thing FT_PREFIX_HINTS and FT_REBUILD_HINTS name:
+    python-multiplatform's 3.15t Android prefix, checked against its sha256, and
+    `cargo ndk --platform 24 ... --no-default-features --features executorch`."""
+    doc = _yaml()
+    if doc is None:
+        raise _skip.Skip("pyyaml is not installed in this interpreter")
+    job = doc["jobs"]["build-ft"]
+    rows = [e for e in job["strategy"]["matrix"]["include"] if e["target"] == "android-arm64-v8a"]
+    assert len(rows) == 1 and rows[0]["triple"] == "aarch64-linux-android", rows
+    steps = "\n".join(str(st.get("run", "")) for st in job["steps"])
+    assert "cpython-3.15.0t-mobile/python-3.15.0t-aarch64-linux-android.tar.gz" in steps, steps
+    assert _android_sha() in steps, "the prefix is not checked against its pinned sha256"
+    assert "shasum -a 256 -c" in steps
+    assert "aarch64-linux-android-freethreaded" in steps
+    assert re.search(r"cargo ndk -t arm64-v8a --platform 24 build --release "
+                     r"--no-default-features --features executorch", steps), steps
+    assert "rustup target add aarch64-linux-android" in steps
+    assert "cargo install cargo-ndk --locked" in steps
 
 
 # --------------------------------------------------------------- naming
@@ -196,6 +293,87 @@ def test_verify_finds_the_ft_member_for_a_cross_target():
     assert seen and seen[0].endswith(ident.member), seen
 
 
+# --------------------------------------------------------------- the iOS 3.15t prefix
+
+def _fake_xcframework(root, with_sysconfig=True):
+    """A tar.gz with the XCframework layout the helper reads, and nothing else."""
+    import io
+    import tarfile
+    x = "./Python.xcframework"
+    s = x + "/ios-arm64_x86_64-simulator"
+    files = {x + "/lib/python3.15t/os.py": b"# stdlib\n",
+             s + "/Python.framework/Python": b"\xcf\xfa\xed\xfe",
+             s + "/Python.framework/Headers/Python.h": b"/* header */\n",
+             s + "/bin/arm64-apple-ios-simulator-clang": b"#!/bin/sh\n"}
+    if with_sysconfig:
+        files[s + "/lib-arm64/python3.15t/_sysconfigdata_t_ios_arm64-iphonesimulator.py"] = b"build_time_vars = {}\n"
+    path = root / "python-3.15.0t-iOS-XCframework.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return path
+
+
+def _sha256(path):
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_the_ios_prefix_is_composed_from_the_xcframework_simulator_slice():
+    """`ios_ft_prefix.compose` builds the layout build.py reads (#437): the shared stdlib plus
+    the arm64 simulator sysconfig module in lib/python3.15t, the slice's Python.framework and
+    bin, and its Headers as include/python3.15t."""
+    import tempfile
+    import ios_ft_prefix
+    with tempfile.TemporaryDirectory(dir=REPO / ".scratch") as tmp:
+        tmp = pathlib.Path(tmp)
+        archive = _fake_xcframework(tmp)
+        dest = tmp / "aarch64-apple-ios-sim-freethreaded"
+        ios_ft_prefix.compose(archive, dest, sha256=_sha256(archive))
+        for rel in ("lib/python3.15t/os.py",
+                    "lib/python3.15t/_sysconfigdata_t_ios_arm64-iphonesimulator.py",
+                    "Python.framework/Python", "include/python3.15t/Python.h",
+                    "bin/arm64-apple-ios-simulator-clang"):
+            assert (dest / rel).is_file(), rel
+
+
+def test_the_ios_prefix_refuses_a_different_archive_by_name():
+    import tempfile
+    import ios_ft_prefix
+    with tempfile.TemporaryDirectory(dir=REPO / ".scratch") as tmp:
+        tmp = pathlib.Path(tmp)
+        archive = _fake_xcframework(tmp)
+        try:
+            ios_ft_prefix.compose(archive, tmp / "out", sha256="0" * 64)
+        except ios_ft_prefix.PrefixRefusal as err:
+            assert "sha256" in str(err), err
+        else:
+            raise AssertionError("an archive with the wrong sha256 was accepted")
+        assert not (tmp / "out").exists()
+
+
+def test_the_ios_prefix_refuses_an_archive_without_the_simulator_sysconfig():
+    import tempfile
+    import ios_ft_prefix
+    with tempfile.TemporaryDirectory(dir=REPO / ".scratch") as tmp:
+        tmp = pathlib.Path(tmp)
+        archive = _fake_xcframework(tmp, with_sysconfig=False)
+        try:
+            ios_ft_prefix.compose(archive, tmp / "out", sha256=_sha256(archive))
+        except ios_ft_prefix.PrefixRefusal as err:
+            assert "_sysconfigdata_t_ios_arm64-iphonesimulator" in str(err), err
+        else:
+            raise AssertionError("an archive without the simulator sysconfig was accepted")
+
+
+def test_the_pinned_ios_archive_is_the_one_the_hint_names():
+    import ios_ft_prefix
+    assert ios_ft_prefix.ARCHIVE_SHA256 in ftabi.FT_PREFIX_HINTS["ios-arm64-sim"]
+    assert ios_ft_prefix.ARCHIVE_NAME in ftabi.FT_PREFIX_HINTS["ios-arm64-sim"]
+
+
 def _run_build(*args, env=None):
     return subprocess.run([sys.executable, str(BUILD_PY), *args], capture_output=True,
                           text=True, cwd=REPO, timeout=120, env=env)
@@ -208,10 +386,10 @@ def test_abi_ft_on_ios_refuses_by_name_before_building():
     assert "--abi ft" in out and "ios-arm64" in out and "free-threaded" in out, out
 
 
-def test_abi_ft_on_android_refuses_by_name_before_building():
-    r = _run_build("--abi", "ft", "--target", "android-arm64-v8a")
+def test_abi_ft_on_android_x86_64_refuses_by_name_before_building():
+    r = _run_build("--abi", "ft", "--target", "android-x86_64")
     assert r.returncode != 0, r.stdout
-    assert "android-arm64-v8a" in (r.stdout + r.stderr), r.stderr
+    assert "android-x86_64" in (r.stdout + r.stderr), r.stderr
 
 
 def test_abi_ft_with_a_gil_interpreter_refuses_by_name():
@@ -250,7 +428,8 @@ def test_the_workflow_has_a_build_ft_job_for_exactly_the_derivable_targets():
         raise _skip.Skip("pyyaml is not installed in this interpreter")
     job = doc["jobs"]["build-ft"]
     got = tuple(sorted(e["target"] for e in job["strategy"]["matrix"]["include"]))
-    assert got == tuple(sorted(ftabi.FT_TARGETS)), got
+    published = set(ftabi.FT_TARGETS) - set(ftabi.FT_LOCAL_ONLY)
+    assert got == tuple(sorted(published)), got
     needs = job.get("needs") or []
     assert "preflight" in needs and "vendor" in needs, needs
 
@@ -262,7 +441,8 @@ def test_collect_needs_build_ft_and_names_the_ft_wheels():
     needs = doc["jobs"]["collect"]["needs"]
     assert "build-ft" in needs and "build" in needs and "gate" in needs, needs
     text = WORKFLOW.read_text()
-    for plat in ("macosx_11_0_arm64", "manylinux_2_17_x86_64", "manylinux_2_17_aarch64"):
+    for plat in ("macosx_11_0_arm64", "manylinux_2_17_x86_64", "manylinux_2_17_aarch64",
+                 "android_24_arm64_v8a"):
         assert f"cp315-cp315t-{plat}" in text, plat
 
 

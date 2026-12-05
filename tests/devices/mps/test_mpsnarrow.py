@@ -51,7 +51,15 @@ ONCE = 0.031280517578125     # f16(W16)
 TWICE = 0.03125              # f16(f32(W16))
 BF16_W = 1 + 3 * 2**-8 - 2**-30   # bf16(f32(x)) = 1.015625, bf16(x) = 1.0078125
 
-_ON_AARCH64 = platform.machine().lower() in ("arm64", "aarch64")
+# Upstream rounds a scalar f64 -> f16 once on aarch64, Linux included (run
+# 45973604649, #447); these witnesses are scalars (add.Scalar and the like).
+_F16_ONCE = platform.machine().lower() in ("arm64", "aarch64")
+# But add/sub/rsub.Scalar's operand is a wrapped number, a 0-d float64 tensor
+# that the copy kernel narrows, and upstream's Linux aarch64 copy kernel goes
+# through float: upstream cpu add.Scalar(zeros(f16), w) = 0.03125 there (run
+# 46211249757, #447). On macOS arm64 the copy kernel rounds once.
+_CPU_WRAPPED = (sys.platform.startswith("linux")
+                           and platform.machine().lower() == "aarch64")
 
 
 def _mps_or_skip(what):
@@ -193,16 +201,17 @@ def test_the_once_rounded_ops_stay_once_rounded_on_mps():
 
 
 def test_the_cpu_answers_are_unchanged():
-    if not _ON_AARCH64:
+    if not _F16_ONCE:
         # Off aarch64 c10 itself narrows f64 -> f16 through float, so the
         # witness cannot tell the Metal rule from the cpu rule there.
-        _skip.skip("   (skipped cpu witness: not aarch64, f16 one/two roundings coincide in c10)")
+        _skip.skip("   (skipped cpu witness: upstream narrows f64 -> f16 through float on this platform, so one and two roundings coincide)")
         return
     ref = _oracle("cpu")
     keys = ("add.Scalar", "sub.Scalar", "rsub.Scalar", "add.Scalar/alpha",
             "rsub.Scalar/alpha", "bf16/add.Scalar")
     for k in ("add.Scalar", "sub.Scalar", "rsub.Scalar"):
-        assert ref[k] == ONCE, "upstream cpu %s moved: %r (was %r)" % (k, ref[k], ONCE)
+        want = TWICE if _CPU_WRAPPED else ONCE
+        assert ref[k] == want, "upstream cpu %s moved: %r (was %r)" % (k, ref[k], want)
     _compare(keys, _shim(None), ref, "cpu")
 
 

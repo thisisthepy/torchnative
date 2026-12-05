@@ -37,6 +37,18 @@ Run (CI; locally only when told to, alone, after `uptime`)::
     # sweep the split floor without a rebuild (bytes of weight per call)
     ... --thread-bytes 0,262144,1048576,4194304
 
+    # the instruction set and the pool size are read from the environment of
+    # every shim worker, so one run per setting A/Bs them on the same binary
+    TORCHNATIVE_SKINNY_GEMM_SIMD=avx2 ... --sides shim      # forced AVX2 body
+    TORCHNATIVE_SKINNY_GEMM_THREADS=8 ... --sides shim      # pool of 8
+    TORCHNATIVE_SKINNY_GEMM_SHARE_BYTES=0 ... --sides shim  # no per-thread floor
+
+    # bfloat16 / float16 operands (#475: the default serving dtype of SmolLM2)
+    ... --dtype bfloat16
+
+The header line of each shim side prints the body that ran (`path=`), the best
+one the CPU has, the pool size and the rule that chose it.
+
 Reporting: median of the pooled timed repetitions with min and max, the load
 average around every worker run, and the counter deltas. No U+2014 anywhere.
 """
@@ -92,14 +104,15 @@ def worker():
     is_shim = hasattr(torch._C, "_aten_implemented")
     counters = getattr(torch._C, "_skinny_gemm_counters", None)
     aten = torch.ops.aten
+    dtype = getattr(torch, os.environ.get("BENCH_SKINNY_DTYPE", "float32"))
     torch.manual_seed(0)
     data = {}
     taken = {}
     for name, n, k, calls in SHAPES:
-        w = torch.randn(n, k)
+        w = torch.randn(n, k).to(dtype)
         wt = w.t()
         for rows in ROWS:
-            x = torch.randn(rows, k)
+            x = torch.randn(rows, k).to(dtype)
             key = f"{name} rows={rows}"
             before = counters()["calls"] if counters else None
             # lm_head is the one shape that is slow enough to need fewer reps.
@@ -112,6 +125,7 @@ def worker():
         "torch": torch.__version__,
         "file": torch.__file__,
         "shim": is_shim,
+        "dtype": str(dtype),
         "threads": torch.get_num_threads() if hasattr(torch, "get_num_threads") else None,
         "counters": counters() if counters else None,
         "taken": taken,
@@ -167,11 +181,14 @@ def main():
                     help="comma-separated TORCHNATIVE_SKINNY_GEMM_THREAD_BYTES values; "
                          "adds one 'shim@<bytes>' side per value")
     ap.add_argument("--out", default="", help="write the pooled results as JSON here")
+    ap.add_argument("--dtype", default="float32", choices=("float32", "bfloat16", "float16"),
+                    help="operand dtype of every timed mm (#475)")
     args = ap.parse_args()
 
     if args.worker:
         worker()
         return
+    os.environ["BENCH_SKINNY_DTYPE"] = args.dtype
 
     sides = [(s, None) for s in args.sides.split(",") if s]
     for raw in [v for v in args.thread_bytes.split(",") if v]:
@@ -191,12 +208,16 @@ def main():
 
     print("repo:    %s" % REPO)
     print("python:  %s" % args.python)
+    print("dtype:   %s" % args.dtype)
     print("rounds:  %d   warmup %d, reps %d per round and item (lm_head: reps/4)" % (args.rounds, WARMUP, REPS))
     for label, _ in sides:
         m = meta[label]
         c = m["counters"]
-        where = ("skinny routed=%s threads=%s thread_bytes=%s simd=%s" %
-                 (c["routed"], c["threads"], c["thread_bytes"], c["simd"])) if c else "upstream"
+        where = ("skinny routed=%s path=%s (best on this cpu: %s) skinny_threads=%s (%s) "
+                 "thread_bytes=%s share_bytes=%s" %
+                 (c["routed"], c["simd"], c.get("simd_best_available", "?"), c["threads"],
+                  c.get("threads_source", "?"), c["thread_bytes"], c.get("share_bytes", "?"))) \
+            if c else "upstream"
         print("%-12s torch %s threads=%s  %s" % (label, m["torch"], m["threads"], where))
     print()
     print("load average (1 min) around each worker run:")
