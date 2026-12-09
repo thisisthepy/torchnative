@@ -387,6 +387,13 @@ def first_divergence(ref: List[int], got: List[int]) -> Optional[int]:
     return None if len(ref) == len(got) else min(len(ref), len(got))
 
 
+def _alone(r: Dict[str, Any], max_load: float) -> bool:
+    """True only when the result has a load bracket and neither end of it is
+    above max_load (the 1-minute load average)."""
+    loads = [x[0] for x in (r.get("load_before"), r.get("load_after")) if x]
+    return len(loads) == 2 and max(loads) <= max_load
+
+
 def _record_refusal(res: Dict[str, Any], backend: str, why: str) -> None:
     res[backend] = {"refused": why if why.startswith(backend) else f"{backend}: {why}"}
     print(f"SKIP {backend}: {res[backend]['refused'].split(': ', 1)[-1]}")
@@ -482,9 +489,12 @@ def main() -> int:
             if not os.path.isfile(args.bench_python):
                 _record_refusal(results, b, f"no bench venv interpreter at {args.bench_python}")
                 continue
+            before = list(os.getloadavg())
             r = _run_worker(args.bench_python, {
                 "backend": b, "reps": args.repeats, "prompt_lens": lens, "decode_tokens": args.decode_tokens,
                 "threads": args.threads, "scratch": scratch}, shim=False)
+            if "refused" not in r:
+                r["load_before"], r["load_after"] = before, list(os.getloadavg())
             if "refused" in r:
                 _record_refusal(results, b, r["refused"])
                 continue
@@ -496,12 +506,18 @@ def main() -> int:
                               "oracle": "upstream torch float32 greedy"}
         else:
             r["agreement"] = {"grade": "not measured: reference unavailable"}
+        # Every backend carries the 1-minute load around its own run; a result
+        # whose load rose above --max-load was not measured alone (AGENTS.md rule 8)
+        # and says so, rather than reading as a clean number (#283, 2026-12-09:
+        # the competitors ran while the host load climbed to 7.35 unrecorded).
+        r["alone"] = _alone(r, args.max_load)
         results[b] = r
         print(f"done {b}: " + (f"decode median tok/s {r['decode'].get('median_decode_tok_s')}"
                                  if "decode" in r else "no decode"))
 
     meta["host"]["uptime_end"] = _uptime()
     meta["host"]["loadavg_end"] = os.getloadavg()
+    meta["not_alone"] = sorted(k for k, v in results.items() if "refused" not in v and not v.get("alone"))
     meta["reference_tokens"] = ref_tokens
     out_path = args.out if os.path.isabs(args.out) else os.path.join(L._ROOT, args.out)
     with open(out_path, "w", encoding="utf-8") as f:

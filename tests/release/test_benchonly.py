@@ -15,9 +15,11 @@ torchnative/python/torchnative/, or change `torch==2.13.0` in the requirements f
 synthetic input and require them to report.
 """
 
+import os
 import pathlib
 import re
 import subprocess
+import sys
 
 REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
 BENCH_ONLY = ("onnxruntime", "ai_edge_litert", "ai_edge_torch", "litert_torch", "tflite_runtime")
@@ -87,6 +89,25 @@ def test_requirements_competitors_pins_every_line_with_exact_equals():
 def test_the_pin_check_can_fail():
     assert _unpinned(["torch==2.13.0", "# c", "", "onnx>=1.0", "numpy", "x~=1.2"]) == [
         "onnx>=1.0", "numpy", "x~=1.2"]
+
+
+def _harness():
+    import importlib
+    bench = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bench")
+    if bench not in sys.path:
+        sys.path.insert(0, bench)
+    return importlib.import_module("bench_competitors")
+
+
+def test_a_competitor_result_measured_under_load_is_not_alone():
+    """#283: every backend carries its own load bracket, and a result whose
+    1-minute load rose above --max-load is marked `alone: False` (rule 8)."""
+    alone = _harness()._alone
+    assert alone({"load_before": [1.2, 1, 1], "load_after": [1.9, 1, 1]}, 2.0) is True
+    assert alone({"load_before": [1.2, 1, 1], "load_after": [7.35, 5, 3]}, 2.0) is False
+    assert alone({"load_before": [3.1, 1, 1], "load_after": [1.0, 1, 1]}, 2.0) is False
+    # A result without a load bracket cannot claim it ran alone.
+    assert alone({}, 2.0) is False
 
 
 def _main():
