@@ -93,8 +93,13 @@ re-run when this file was written.
 - **A cp315t Android wheel (#478, closes #477).** `build-ft`
   gains an `android-arm64-v8a` row. It builds
   `cp315-cp315t-android_24_arm64_v8a` beside the macOS and manylinux cp315t
-  wheels, and `collect` expects four free-threaded wheels. Status: open pull
-  request, not merged when this file was written.
+  wheels, and `collect` expects four free-threaded wheels. The job itself
+  runs only in the release workflow.
+- **`tests/bench/q4_quality.py` (#482, part of #16).** A bench-only harness that
+  compares the shim's Q4_0 and Q4_K with upstream float32, the Q4_K_M GGUF's
+  weights and a numpy reference: KL per position with paired standard errors,
+  and top-1 agreement. Each side runs in its own subprocess. It is not in the
+  gate.
 
 ## 2. Defects fixed
 
@@ -146,6 +151,15 @@ re-run when this file was written.
 - **`suite_ledger` failed on a progress descriptor not open at startup (#455,
   closes #454).**
 
+- **The first `.to(device.npu)` lowering on Android copied the weights
+  several times (#481, part of #443).** The Rust `.pte` serializer copied each
+  weight four or five times; it now borrows named buffers and copies each weight
+  once. The vendored exir deep-copied every partition at once; it now copies
+  each when `preprocess` reads it (recorded in `vendor_exir.py` and
+  `MANIFEST.tsv`). `et_device` now releases the export, edge and executorch
+  stages before `_et_load`. The memory saving is not measured on a device, and
+  #443's lowering time and partial delegation remain.
+
 ## 3. Tests added
 
 - `tests/ops/test_sdpa_decode.py`: a request's rows do not depend on what shares
@@ -166,6 +180,10 @@ re-run when this file was written.
 - `test_cia_frame` rows and golden builders for the new bodies and kernels
   (#401, #430).
 - `tests/release/test_cigate.py`: the examples steps in `test.yml` (#442, #449).
+- `tests/devices/npu/test_etnpu.py`: no stage and no earlier partition copy
+  is alive when `_et_load` runs (#481).
+- `tests/numerics/test_q4ref.py`: the KL and standard-error arithmetic of
+  `q4_quality.py` (#482).
 - Crate tests for the aarch64 f16 and contraction paths (#452), and a
   `suite_ledger` test (#455).
 
@@ -180,7 +198,10 @@ re-run when this file was written.
 - `docs/perf/SDPA_DECODE.md` and `docs/perf/EXTREMUM_INDEX.md` are new in this
   range (CPU decode attention and index reductions).
 - `docs/devices/CUDA.md` section 6 is a Windows-native procedure (#459).
-- `examples/README.md` (#438), with the Linux results recorded (#448).
+- `examples/README.md` (#438), with the Linux results recorded (#448), and the
+  iOS simulator cpu run that agrees (#456).
+- `docs/devices/NPUFUSE.md` and SPEC S5.3: the Intel NPU run of 2026-11-30
+  (#461, refs #21).
 
 ## 6. Wheels
 
@@ -206,6 +227,10 @@ Four `cp315-cp315t` free-threaded wheels:
 
 ## 7. Measured but not implemented
 
+- **Q4 quality (#482, #16)** was measured alone on 2026-12-04 (Qwen3-0.6B, 256
+  tokens): mean KL shim Q4_0 0.273 and Q4_K 0.278, each within one standard
+  error of llama.cpp's reference arithmetic. That is a measurement of the
+  harness's branch, not of this release's head.
 - **No local benchmark was run for this release.** The NPU infer counts (#469, #471,
   #473) are estimates. The bfloat16 decode `mm` numbers (#475, #476) come from one
   CI bench run on a shared Linux x86 runner (47266431594), not a measurement alone.
