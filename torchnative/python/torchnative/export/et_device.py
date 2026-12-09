@@ -232,6 +232,31 @@ def _graph_report(ep):
     return delegated, left
 
 
+def _emit_and_load(hand):
+    """Serialise the lowered program and load it, releasing each stage first.
+
+    Issue #443 (Flip4, SmolLM2-135M float32): `_et_load` went from 1926 to
+    2554 MB RSS while the exported, edge and executorch programs were still
+    referenced by the lowering frame; `torch._C._et_load` copies the bytes it is
+    given (et.rs), so none of them is needed once the bytes exist. `hand` is a
+    one-item list holding the caller's only reference to the
+    `EdgeProgramManager`, so it can be dropped here. FX graphs hold reference
+    cycles, so a collection is what actually frees them. Returns the loaded
+    program and the byte count."""
+    import gc
+
+    import torch
+
+    et = hand.pop().to_executorch()
+    buf = et.buffer
+    del et
+    gc.collect()
+    prog = torch._C._et_load(buf)
+    nbytes = len(buf)
+    del buf
+    return prog, nbytes
+
+
 def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
     import torch
 
@@ -280,15 +305,19 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
             f"part of this graph (ops left: {sorted(left)}), so nothing would run in "
             f"the delegate. Refusing rather than running the whole program on "
             f"ExecuTorch's portable kernels under an npu label.")
-    buf = bytes(edge.to_executorch().buffer)
-    prog = torch._C._et_load(buf)
+    # Issue #443: from here on only the bytes are needed. The exported program
+    # goes now, the edge program inside `_emit_and_load` once it is serialised.
+    del ep
+    hand = [edge]
+    del edge
+    prog, nbytes = _emit_and_load(hand)
     method = prog.load_method("forward")
     meta = dict(prog.method_meta("forward"))
     info = {
         "shapes": shapes_mode,
         "max_seq_len": max_seq_len if shapes_mode == "symbolic-seq" else None,
         "export_refusal": export_refusal,
-        "program_bytes": len(buf),
+        "program_bytes": nbytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
         "method_backends": list(meta.get("backends") or []),
@@ -394,13 +423,15 @@ def _lower_cache(model, forward, max_cache_len):
             f"{sorted(mutated)} are not all serialised with initial data (marked: "
             f"{sorted(initialized)}); an empty mutation set means torch.export recorded none, "
             f"and the program would not keep the cache between calls.")
-    buf = bytes(edge.to_executorch().buffer)
-    prog = torch._C._et_load(buf)
+    ep = lowered = sig = node = None  # issue #443: no stage outlives its use
+    hand = [edge]
+    del edge
+    prog, nbytes = _emit_and_load(hand)
     method = prog.load_method("forward")
     meta = dict(prog.method_meta("forward"))
     info = {
         "max_cache_len": max_cache_len,
-        "program_bytes": len(buf),
+        "program_bytes": nbytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
         "method_backends": list(meta.get("backends") or []),

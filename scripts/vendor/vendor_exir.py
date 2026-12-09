@@ -182,6 +182,17 @@ PATCHES = [
      "            FlatTensorSerializer,\n"
      "        )\n",
      2),
+    # Issue #443: exir deep-copies every partition (weights included) into one
+    # list before preprocessing any; on the Flip4 that was 333 copies of
+    # SmolLM2's partitions alive at once. Each is now copied as it is read.
+    ("exir/backend/backend_api.py",
+     'def lower_all_submodules_to_backend(\n',
+     'class _DeepcopyOnRead:  # torchnative: issue #443\n    """The partitions of one method, each deep-copied when it is read, not all\n    up front: a backend\'s `preprocess` then holds one copy (weights included)\n    at a time instead of every partition\'s at once."""\n\n    def __init__(self, nodes):\n        self._nodes = nodes\n\n    def __len__(self):\n        return len(self._nodes)\n\n    def __iter__(self):\n        for node in self._nodes:\n            yield copy.deepcopy(node.meta["submodule_program"])\n\n    def __getitem__(self, i):\n        if isinstance(i, slice):\n            return [copy.deepcopy(n.meta["submodule_program"]) for n in self._nodes[i]]\n        return copy.deepcopy(self._nodes[i].meta["submodule_program"])\n\n\ndef lower_all_submodules_to_backend(\n',
+     1),
+    ("exir/backend/backend_api.py",
+     '    method_to_partitioned_program = {\n        method_name: [\n            # perform deep copy here in case backends change graph inside preprocess method\n            copy.deepcopy(node.meta["submodule_program"])\n            for node in call_submodule_nodes\n        ]\n        for method_name, call_submodule_nodes in method_to_submodules_nodes.items()\n    }\n',
+     '    method_to_partitioned_program = {\n        # perform deep copy here in case backends change graph inside preprocess method\n        # torchnative (#443): one partition at a time, as preprocess reads it\n        method_name: _DeepcopyOnRead(call_submodule_nodes)\n        for method_name, call_submodule_nodes in method_to_submodules_nodes.items()\n    }\n',
+     1),
     ("exir/program/_program.py",
      f"    from {P}.devtools.etrecord import ETRecord\n"
      "\n"
