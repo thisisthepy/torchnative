@@ -29,7 +29,8 @@ The grades are `AGENTS.md` §16's: *builds* / *reaches* / *agrees*.
 | Fused MLP output = upstream torch's | **agrees** at f32 *execution* precision (ratio 0.92). At the plugin's default f16 execution it is within the derived tolerance, but **fails the 4x rule** (ratio 7.1) | real runtime, CPU plugin, upstream torch 2.13 in a separate subprocess | no |
 | Unsupported patterns refuse by name | builds/reaches (pure) | six patterns, pure | yes |
 | A refused dynamic axis is named, warned and visibly recompiles | reaches (faked device refusal) | faked | yes |
-| Anything on an Intel **NPU** | **nothing** | §5, Windows | n/a |
+| Qwen3-0.6B `generate()` on an Intel **NPU** gives the CPU's tokens | **agrees** (tokens equal at prompt lengths 5/16/27, one run), with every leaf `static-1-row` | §5.1, Core Ultra 7 155H, 2026-11-30 | no |
+| The NPU's dynamic-axis models compute | **no**: accepted, then wrong (relative error 1.000) | §5.1 | the guard's faked half: yes |
 
 The gate does not set `TORCHNATIVE_OPENVINO_C`, so every real-runtime row
 **skips in the gate**. Each row says what it is missing. The real-runtime rows
@@ -132,9 +133,16 @@ gives the same answer, so only a counter can show that a recompile happened
 the axis refused, the same `generate()` moves the counter by 30, so "moved by
 0" is not vacuous.
 
-**Open: whether the NPU accepts `-1`.** The NPU plugin is known to be
-stricter about dynamic dimensions than the CPU plugin. This Mac cannot find
-out. §5 step 6 reads `DYNAMIC_AXIS=` off the laptop.
+**Measured on the NPU (§5.1): accepting `-1` is not computing it.** The NPU
+refused the bounded axis for RMSNorm and the fused MLP. It accepted it for all
+112 `_NPULinear`, and those models then returned wrong numbers (relative error
+1.000 against the CPU module fed the same input). So a dynamic compile that
+succeeds is kept only after a fixed 3-row probe agrees with the module's own
+weights computed on the host (`_dynamic_probe_refusal`,
+`DYNAMIC_PROBE_TOLERANCE = 2**-4`, a gross-defect bound and not a derived
+tolerance; #457). Otherwise the module falls back to `static-1-row`, with the
+reason "accepted the bounded dynamic row axis ... but the model returned wrong
+numbers". Why the NPU's dynamic models are wrong is **not established** (§8).
 
 ## 4. Measured here (OpenVINO 2026.3.1, arm64 macOS, CPU plugin)
 
@@ -230,6 +238,28 @@ evidence.
 
 Until steps 6 and 7 have been run, no claim in this document is about an NPU.
 
+### 5.1 Measured on the Intel NPU, 2026-11-30
+
+The tester ran this on a Core Ultra 7 155H (Intel AI Boost, driver
+32.0.100.5540), with OpenVINO 2026.4.1, transformers 5.24.1 and Python 3.13.5.
+torchnative was 0.1.0b11 with `intelnpu.py` replaced by #457's (9140d377, sha256
+checked). The full log is in the team record `intelnpu-run-2026-11-30.md`;
+torchnative #21 has the interpretation. **One run each.**
+
+| Run | What it showed |
+|---|---|
+| Stage 2 on b11, before #457 | `DYNAMIC_AXIS=refused` for 141 leaves (norms, MLPs), accepted for 112 (`_NPULinear`). `MLP_AGREEMENT=pass` (worst 3.433e-04). `generate()` died with `ZE_RESULT_ERROR_DEVICE_LOST` in `k_norm`. Cause not established. |
+| Per-module localisation (probe e4), before #457 | q/k/v projections (84) all local error 1.000; `o_proj` only ever saw zero input; every static leaf agreed. All 6 generated tokens differed from the CPU's. |
+| e4 and e3 with #457 | All 112 dynamic models rejected as wrong; 0 of 197 modules over tolerance (q/k/v/o 1.4e-04..5.3e-04). Next token 264 on both. `generate()` tokens equal to the CPU's (q/k norms on the CPU). |
+| **Stage 2 with #457** | `VERDICT=PASS`, exit 0, 159 s; no DEVICE_LOST. Shape modes `{'static-1-row': 253}`. `EXECUTION_DEVICES=[('NPU',)]`. 253 lowered at `to()` (41.5 s, 365 `ov_core_compile_model`). `MLP_AGREEMENT=pass` (worst 3.428e-04). `COMPILES_DURING_GENERATE=0`. `TOKENS_EQUAL_TO_CPU=[True, True, True]` at prompt lengths 5/16/27. `generate` x3 in 68.3 s. `fraction_moved` 0.7390: `embed_tokens`, `lm_head` (151936 > `MAX_DIM` 131072) and rotary stay on the CPU. |
+
+What this does **not** show:
+* Speed. 68.3 s is a total over three prompts, with no CPU baseline and no
+  tokens per second.
+* A working dynamic path. Every leaf runs one row per infer request.
+* That the DEVICE_LOST is gone. It did not recur, but nothing runs dynamic
+  any more, so its link to the dynamic path is open.
+
 ## 6. A pre-existing defect this round found: variadic calls on Apple arm64
 
 `ov_core_compile_model` is variadic, and `load_openvino_c` declared only its
@@ -278,7 +308,13 @@ guarded only when someone runs `test_npufuse.py` with
 
 ## 8. Not done
 
-* **Nothing on an NPU** (§5).
+* **Why the NPU's dynamic models are wrong** (§5.1). Guess, not verified: the
+  NPU plugin does not compute on a request tensor reshaped in place with
+  `ov_tensor_set_shape` on the tensor `get_input_tensor` lends.
+* **Speed on the NPU**, and whether `static-1-row` prefill (one infer request
+  per row) is slower than the CPU.
+* **The DEVICE_LOST** of the first Stage 2 run: not reproduced, cause not
+  established.
 * **The NPU's execution precision is unknown.** If it is f16 accumulation, the
   §4 default-precision rows predict that the fused MLP will not meet the 4x
   rule there. A `precision=` option on the openvino arm of `to()` would then

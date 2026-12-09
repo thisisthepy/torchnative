@@ -47,6 +47,22 @@ on:
           the macosx wheel.
         required: false
         default: "macos-15"
+      qwen3_1_7b:
+        description: >-
+          Issue #37: also run tests/models/test_qwen3.py's Qwen/Qwen3-1.7B
+          agreement tests on the Linux runner, after the gate (downloads the
+          checkpoint, about 4 GB). Opt-in (leader, 2026-11-21).
+        type: boolean
+        required: false
+        default: false
+      bench_decode:
+        description: >-
+          Issue #475: also run tests/bench/bench_skinny_mm.py on the x86 Linux
+          runner for bfloat16 and float32 (upstream, shim, shim-off). A
+          measurement beside the gate, never part of it (leader, 2026-12-04).
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -127,6 +143,73 @@ jobs:
       # runs again inside the ledger on each runner; this one only fails fast.
       - name: every suite is on CI or local-only
         run: python .github/scripts/gate_suites.py check
+
+  # ------------------------------------------------------------ bench-decode
+  # Issue #475: the acceptance number (bfloat16 decode not slower than float32)
+  # is on this x86 runner, so it is measured here. Beside the gate, not part of
+  # it: `report` does not wait on this job, and the numbers cannot turn the run
+  # red (a bench that crashes does). Leader decision 2026-12-04.
+  bench-decode:
+    name: bench (linux x86, decode mm, bfloat16 + float32)
+    needs: vendor
+    if: ${{ inputs.bench_decode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: gate-vendored-tree
+
+      - name: unpack the vendored tree
+        run: tar -C torchnative/python -xzf vendored-tree.tgz
+
+      # The upstream side of the A/B, from the CPU index as the gate's oracle is.
+      - name: upstream torch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_WHEEL_VERSION}" numpy
+
+      - name: install the host shim into the vendored tree
+        run: bash scripts/vendor/install_shim.sh
+
+      - name: the vendored torch is the shim, not upstream
+        run: |
+          PYTHONPATH=torchnative/python TORCH_USE_RTLD_GLOBAL=1 python -c 'import torch; assert hasattr(torch._C, "_aten_implemented"), torch.__file__; print("shim:", torch.__file__)'
+          python -c 'import torch; assert not hasattr(torch._C, "_aten_implemented"); print("upstream:", torch.__version__)'
+
+      # One dtype after the other on the same runner, each interleaving its
+      # three sides per round. Exit codes are read from the command (rule 8).
+      - name: bench
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-200
+          rc=0
+          for dtype in bfloat16 float32; do
+            PYTHONPATH= python tests/bench/bench_skinny_mm.py --python "$(which python)" \
+              --rounds 3 --dtype $dtype --out "$RUNNER_TEMP/skinny_mm_$dtype.json" \
+              > "$RUNNER_TEMP/skinny_mm_$dtype.log" 2>&1
+            r=$?
+            echo "=== $dtype EXIT=$r"
+            cat "$RUNNER_TEMP/skinny_mm_$dtype.log"
+            [ $r -ne 0 ] && rc=$r
+          done
+          exit $rc
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-decode
+          path: |
+            ${{ runner.temp }}/skinny_mm_*.json
+            ${{ runner.temp }}/skinny_mm_*.log
+          retention-days: 14
 
   # ------------------------------------------------------------------- linux
   linux:
@@ -232,6 +315,48 @@ jobs:
           grep -E '^(FAIL|X86KNOWN|SUMMARY|EXIT=)' "$RUNNER_TEMP/golden.log"
           exit 0
 
+      # Issue #437: the Linux example (examples/linux/run.py), on the shim this
+      # job installed, after the gate and the golden step so it never changes
+      # what they measured (leader, 2026-11-26: the aarch64 Linux example runs
+      # on CI's linux runner; dispatch with linux_runner: ubuntu-24.04-arm for
+      # aarch64). The runner has no GPU, so it runs cpu and prints each GPU's
+      # availability with its reason. Its exit code is the step's: non-zero
+      # when a device fails or its ids differ from upstream's reference.json.
+      # Downloads SmolLM2-135M (about 270 MB).
+      - name: examples/linux (issue 437)
+        if: always()
+        run: |
+          set +e
+          export HF_HOME="$GITHUB_WORKSPACE/.caches/hf-home"
+          PYTHONPATH=torchnative/python TORCH_USE_RTLD_GLOBAL=1 \
+            python -X faulthandler examples/linux/run.py > "$RUNNER_TEMP/examples-linux.log" 2>&1
+          rc=$?
+          echo "EXIT=$rc" >> "$RUNNER_TEMP/examples-linux.log"
+          uname -m
+          cat "$RUNNER_TEMP/examples-linux.log"
+          exit $rc
+
+      # Issue #37, opt-in: the #23 agreement tests at Qwen3-1.7B. After the gate
+      # and the golden step, so it never changes what they measured, and alone
+      # on the runner, so its 7 GB float32 sides do not share memory with other
+      # suites (the float64 oracle streams its weights a layer at a time). The
+      # download is this step's; the suite itself never downloads.
+      - name: Qwen3-1.7B agreement (opt-in, issue 37)
+        if: ${{ always() && inputs.qwen3_1_7b }}
+        run: |
+          set +e
+          export HF_HOME="$GITHUB_WORKSPACE/.caches/hf-home"
+          python -c 'from huggingface_hub import snapshot_download; print(snapshot_download("Qwen/Qwen3-1.7B", allow_patterns=["*.json", "*.safetensors", "*.txt"]))'
+          rc=$?
+          if [ $rc -ne 0 ]; then echo "download failed: EXIT=$rc"; exit $rc; fi
+          free -g
+          TORCHNATIVE_QWEN3_1_7B=1 PYTHONPATH="$GITHUB_WORKSPACE/tests/_support" \
+            python -X faulthandler tests/models/test_qwen3.py > "$RUNNER_TEMP/qwen3-1.7b.log" 2>&1
+          rc=$?
+          echo "EXIT=$rc" >> "$RUNNER_TEMP/qwen3-1.7b.log"
+          cat "$RUNNER_TEMP/qwen3-1.7b.log"
+          exit $rc
+
       - name: upload the gate log
         if: always()
         uses: actions/upload-artifact@v4
@@ -240,6 +365,8 @@ jobs:
           path: |
             ${{ runner.temp }}/gate.log
             ${{ runner.temp }}/golden.log
+            ${{ runner.temp }}/examples-linux.log
+            ${{ runner.temp }}/qwen3-1.7b.log
             ${{ runner.temp }}/gate-stage/suite-logs.*/
           if-no-files-found: warn
           retention-days: 14
@@ -378,6 +505,25 @@ jobs:
           cat "$RUNNER_TEMP/gate.log"
           exit $rc
 
+      # Issue #437: examples/ios, built by the toolchain plugin and run in the simulator the way
+      # toolchain's ios-e2e runs its usage-example (leader, 2026-11-27). Shard 3 only, after the gate,
+      # so it never changes what the gate measured. The script checks out pypackpack, toolchain and
+      # python-multiplatform at develop and publishes them to mavenLocal (printing their SHAs) until
+      # they are on Maven Central, builds torchnative's cp315t simulator wheel, the app, and reads
+      # the common task's line from the app's Documents. Its exit code is the step's.
+      # Run 45990525704: python-multiplatform-ksp's typedpythonGateBundle runs `uv build` while
+      # the script publishes to mavenLocal, and this runner has no uv. Pinned as pypackpack's CI
+      # pins it, since pypackpack installs the app's dependencies with this uv (leader, 2026-11-28).
+      - uses: astral-sh/setup-uv@v10.4.0
+        if: ${{ always() && matrix.shard == 3 }}
+        with:
+          version: "0.13.6"
+
+      - name: examples/ios (issue 437, shard 3)
+        if: ${{ always() && matrix.shard == 3 }}
+        timeout-minutes: 90
+        run: bash .github/scripts/examples_ios.sh
+
       - name: upload the gate log
         if: always()
         uses: actions/upload-artifact@v4
@@ -477,6 +623,24 @@ jobs:
           grep -E '^(FAIL|X86KNOWN|SUMMARY|EXIT=)' "$RUNNER_TEMP/golden.log"
           exit 0
 
+      # Issue #437: the Windows example (examples/windows/run.py), on the shim
+      # this job installed, after the gate and the golden step so it never
+      # changes what they measured. The runner has no NPU and no GPU, so it
+      # runs cpu and prints why npu and cuda are unavailable. Its exit code is
+      # the step's: non-zero when a device fails or its ids differ from
+      # upstream's reference.json. Downloads SmolLM2-135M (about 270 MB).
+      - name: examples/windows (issue 437)
+        if: always()
+        run: |
+          set +e
+          export HF_HOME="$GITHUB_WORKSPACE/.caches/hf-home"
+          PYTHONPATH=torchnative/python \
+            python -X faulthandler examples/windows/run.py > "$RUNNER_TEMP/examples-windows.log" 2>&1
+          rc=$?
+          echo "EXIT=$rc" >> "$RUNNER_TEMP/examples-windows.log"
+          cat "$RUNNER_TEMP/examples-windows.log"
+          exit $rc
+
       - name: upload the gate log
         if: always()
         uses: actions/upload-artifact@v4
@@ -485,6 +649,7 @@ jobs:
           path: |
             ${{ runner.temp }}/gate.log
             ${{ runner.temp }}/golden.log
+            ${{ runner.temp }}/examples-windows.log
             ${{ runner.temp }}/gate-stage/suite-logs.*/
           if-no-files-found: warn
           retention-days: 14

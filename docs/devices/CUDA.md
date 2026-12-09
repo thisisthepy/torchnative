@@ -526,10 +526,12 @@ be disabled-and-watched here, because they cannot be exercised here at all.
 
 ## 6. The procedure, for someone with an NVIDIA GPU
 
-**Two hosts this is written for.** A Windows machine with an NVIDIA GPU (use
-WSL2, the toolkit, `nvidia-smi` and the build all work there, and the Windows
-build needs `cargo-xwin` wiring this round did not touch), or Google Colab with
-a T4 (`Runtime > Change runtime type > T4 GPU`; free tier is enough).
+**Windows native.** Owner's decision, relayed by the leader on 2026-11-30: "WSL2는
+쓰지 않는다. torchnative CUDA는 Windows 네이티브로 한다" (no WSL2; CUDA runs Windows
+native). The tester's PC has no CUDA toolkit and needs none. The extension
+comes prebuilt from `build-cuda-wheel.yml`'s `build-windows` job (#460), and the
+runtime DLLs come from NVIDIA's `nvidia-*-cu12` wheels in a venv. Only the
+driver is installed system-wide.
 
 The question the procedure answers is **not** "is the answer right". A host
 readback produces a right answer too, that is the entire content of
@@ -538,70 +540,87 @@ evidence that it succeeded and the value was correct, and the accusation was
 wrong because right answers do not distinguish the two. The question is **where
 the arithmetic happened.**
 
-### Step 1: establish what the GPU is, before anything is built
+Every command is PowerShell, run in `<MainLab>\torchnative-cuda`.
 
-```bash
+### Step 1: establish what the GPU is
+
+```powershell
 nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv
 ```
 
-Write the `compute_cap` down without the dot: `7.5` → `75`. A T4 is `75`.
+Write the `compute_cap` down without the dot: `8.9` becomes `89` (an RTX 4050).
+The artifact must be built for that number or a lower one. PTX JITs forward onto
+newer cards, never backward.
 
-### Step 2: the toolkit
+### Step 2: the artifact
 
-```bash
-nvcc --version | sed -n '4p'     # cudarc's build script parses exactly this line
+`build-cuda-wheel.yml`, dispatched with `compute_cap` set to step 1's number,
+uploads `cuda-shim-windows-sm<cap>`. That is `_C.pyd`, `needed.txt` (its import
+table) and `build-info.txt` (compute cap, commit, sha256). Unpack it into
+`stage\`, then check the hash against `build-info.txt`:
+
+```powershell
+(Get-FileHash stage\_C.pyd -Algorithm SHA256).Hash
+Get-Content stage\needed.txt
 ```
 
-If that fails, the build will fail with `` `nvcc --version` failed `` (§2.1) and
-nothing below applies. On Colab, nvcc is already installed.
+`needed.txt` must name `nvcuda.dll`, `cudart64_12.dll` and `cublas64_12.dll`.
+If it does not, the cfg did not reach the dependency table, and everything below
+would be measuring a CPU build wearing a CUDA name.
 
-### Step 3: build the extension with CUDA on
+### Step 3: the runtime DLLs, from wheels, in a venv
 
-```bash
-git clone <this repo> && cd torchnative
-mkdir -p "$HOME/.cargo"
-cat >> "$HOME/.cargo/config.toml" <<'EOF'
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["--cfg", "torch_c_cuda"]
-EOF
-export CUDA_COMPUTE_CAP=75          # the number from step 1
-cd torchnative/rust/torch_c && cargo build --release && cd ../..
+```powershell
+uv venv .venv --python 3.13
+uv pip install --python .venv "nvidia-cuda-runtime-cu12==12.6.*" "nvidia-cublas-cu12==12.6.*" "nvidia-curand-cu12==10.3.7.*" "nvidia-cuda-nvrtc-cu12==12.6.*"
 ```
 
-The config file rather than `RUSTFLAGS` for the reason `Cargo.toml` records:
-`RUSTFLAGS` *replaces* the rustflags from `.cargo/config.toml` instead of adding
-to them. The config file also reaches `scripts/vendor/install_shim.sh`'s own
-`cargo build`, so the shim that gets vendored is this artefact.
+These are the 12.6 runtimes the artifact was linked against. The installed
+driver serves CUDA 12 runtimes as well as its own newer one. Then check that
+every DLL in `needed.txt` resolves, so a failed import below can only mean
+something else:
 
-### Step 4: confirm the artefact really is a CUDA one
-
-```bash
-readelf -d torchnative/rust/torch_c/target/release/lib_C.so | grep -E "libcuda|libcublas|libcudart"
+```powershell
+.venv\Scripts\python -c "import glob,os,sysconfig; n=os.path.join(sysconfig.get_paths()['purelib'],'nvidia'); have={os.path.basename(p).lower() for p in glob.glob(os.path.join(n,'*','bin','*.dll'))}|{os.path.basename(p).lower() for p in glob.glob(os.path.join(os.environ['SystemRoot'],'System32','*.dll'))}; need=[l.split('Name:')[-1].strip().lower() for l in open('stage/needed.txt') if 'Name:' in l]; miss=[d for d in need if d not in have]; print('missing:', miss or 'none')"
 ```
 
-Nothing here means the cfg did not reach the dependency table, and everything
-below would then be measuring a CPU build wearing a CUDA name. `cargo tree -e
-features | grep 'candle-core feature "cuda"'` is the second opinion.
+Expected: `missing: none`.
 
-### Step 5: the probe, before any tensor exists
+### Step 4: the probe, before any tensor exists
 
-```bash
-mkdir -p /tmp/stage && cp torchnative/rust/torch_c/target/release/lib_C.so /tmp/stage/_C.abi3.so
-PYTHONPATH=/tmp/stage python -c "import _C, json; print(json.dumps(_C._cuda_probe(), indent=1))"
+Save the first block of step 5 (down to `import _C`) as `cudaenv.py`. Then:
+
+```powershell
+.venv\Scripts\python -c "import cudaenv, json; from _C import _cuda_probe; print(json.dumps(_cuda_probe(), indent=1))"
 ```
 
 Expected on a working host: `built: true`, `available: true`, `reason: null`, a
 `name`, a `compute_cap` matching step 1, and `free_bytes` below `total_bytes`.
 
-If `arch_exact` is `false`, the PTX kernels will JIT fine and the statically
+If `arch_exact` is `false`, the PTX kernels will JIT fine, but the statically
 compiled `moe`/`mmq` kernels have no binary for this device (§2.2). Rebuild with
-`CUDA_COMPUTE_CAP` set to the device's own capability if anything reaches them.
+`compute_cap` set to the device's own capability if anything reaches them.
 
-### Step 6: the measurement that separates "ran on the GPU" from "the answer is right"
+### Step 5: the measurement that separates "ran on the GPU" from "the answer is right"
+
+Save as `step6.py` and run `.venv\Scripts\python step6.py`.
 
 <!-- CUDA_PROCEDURE_PYTHON -->
 ```python
-# PYTHONPATH=/tmp/stage python this_file.py
+# .venv\Scripts\python step6.py   (from <MainLab>\torchnative-cuda, step 3)
+import glob
+import os
+import sys
+import sysconfig
+
+# The CUDA runtime DLLs come from the nvidia-*-cu12 wheels in this venv.
+# Python 3.8+ does not search PATH for an extension's DLLs, so each wheel's
+# bin directory is added explicitly. nvcuda.dll is the driver's, in System32.
+if os.name == "nt":
+    nvidia = os.path.join(sysconfig.get_paths()["purelib"], "nvidia")
+    for d in sorted(glob.glob(os.path.join(nvidia, "*", "bin"))):
+        os.add_dll_directory(d)
+sys.path.insert(0, os.path.abspath("stage"))
 import _C
 
 cuda = _C.device("cuda")
@@ -652,53 +671,49 @@ assert back.tolist()[0][0] == 4096.0
 print("counters:", _C._cuda_counters())
 ```
 
-### Step 7: the external witness, which is the one thing the process cannot fake
+### Step 6: the external witness, which is the one thing the process cannot fake
 
-Everything in step 6 is measured by the process under test. Two checks from
-outside it close that:
+Everything in step 5 is measured by the process under test. Two checks from
+outside it close that. Add `import time; time.sleep(60)` to the end of
+`step6.py`, run it, and in a second PowerShell:
 
-```bash
-# 7a. Does the OS agree that this PID holds GPU memory?
-#     Run step 6 with a sleep at the end, then in another shell:
+```powershell
+# 6a. Does the OS agree that this PID holds GPU memory?
 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
-
-# 7b. Did the SMs actually execute?  Run a loop of large matmuls for ~30s and
-#     watch utilisation. A host fallback shows 0%; real kernels do not.
-nvidia-smi dmon -s u -c 30
+# 6b. Did the SMs execute? Utilisation once a second for 30 s, while a loop of
+#     4096x4096 matmuls runs (wrap step 5b's mm in a loop for this).
+nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv -l 1
 ```
 
-`sm%` staying at 0 through a 4096×4096 matmul loop is the signature of an answer
-that was computed somewhere else. `sm%` rising is the evidence step 6 cannot
-produce from inside.
+Under WDDM, `used_memory` per process can read `N/A`. Then the PID in the list is
+the witness, and `memory.used` rising by at least 64 MiB while step 5 holds `big`
+is the second one. `utilization.gpu` staying at 0 through the matmul loop is the
+signature of an answer computed somewhere else.
 
-**A wall-clock sanity check belongs here too and is not a substitute.** A T4 does
-a 4096³ `float32` matmul in roughly a hundredth of the time a runner CPU does.
-An order of magnitude is suggestive; `dmon` is dispositive.
+### Step 7: the refusals, deliberately provoked
 
-### Step 8: the refusals, deliberately provoked
-
-Three of the five reasons in §4 can be entered on purpose on a machine that has
-a GPU, and each should name itself:
-
-```bash
-# no_device -- a working driver and nothing visible
-CUDA_VISIBLE_DEVICES= PYTHONPATH=/tmp/stage python -c \
-  "import _C; print(_C._cuda_probe()['reason'])"          # expect: no_device
-
+```powershell
+# no_device: a working driver and nothing visible
+$env:CUDA_VISIBLE_DEVICES=""; .venv\Scripts\python -c "import cudaenv; from _C import _cuda_probe; print(_cuda_probe()['reason'])"; Remove-Item Env:CUDA_VISIBLE_DEVICES
 # no_device again, by index
-PYTHONPATH=/tmp/stage python -c \
-  "import _C; print(_C._cuda_probe(99)['reason'])"        # expect: no_device
-
-# wrong_arch -- build for a newer card than you have, then probe.
-#   CUDA_COMPUTE_CAP=90 cargo build --release            (on a T4, sm_75)
-PYTHONPATH=/tmp/stage python -c \
-  "import _C; print(_C._cuda_probe()['reason'])"          # expect: wrong_arch
+.venv\Scripts\python -c "import cudaenv; from _C import _cuda_probe; print(_cuda_probe(99)['reason'])"
 ```
 
-`no_driver` needs a host with the libraries and no working driver: a container
-started without `--gpus` is the easy one. If any of these answers
-`unclassified`, the driver produced a token §4.1's table does not know; the
-`error` field holds its exact words and that is the report to file.
+Both must print `no_device`. `wrong_arch` needs an artifact built for a newer
+card than this one (for example `compute_cap=90` on an sm_89 card); its probe
+must print `wrong_arch`. If any of these answers `unclassified`, the driver
+produced a token §4.1's table does not know. The `error` field holds its exact
+words, and that is the report to file.
+
+### Step 8: import torch on a PC without the DLLs (§3 on Windows)
+
+The CUDA build imports `nvcuda.dll` and the runtime DLLs at load time, so it is
+a **separate wheel variant**, as on Linux. On a PC without them, `import _C` from
+this artifact fails with `ImportError: DLL load failed`. That is the expected
+answer and the reason the CPU wheel never carries it. Run step 4 in a fresh
+venv with no `nvidia-*` wheels installed and record the error. Then confirm the
+CPU wheel on the same PC still imports: `import torch` succeeds and
+`torch._C._cuda_probe()['reason']` is `not_built`.
 
 ---
 
@@ -788,7 +803,7 @@ part of this change rather than as a later regression.
   affected; that is a reading of Cargo's target matching, not a build.
 
 **The README's `computes` cell for `cuda` stays ⚠️, and it must stay ⚠️ until
-step 6 and step 7 of §6 have both been run and the `sm%` was not zero.** The
+step 5 and step 6 of §6 have both been run and the GPU utilisation was not zero.** The
 temptation this round was most exposed to is the one `docs/devices/MPS.md` §1.2 names:
 concluding from a right answer that the right device produced it. It does not
 follow, and until somebody runs §6 nobody knows.

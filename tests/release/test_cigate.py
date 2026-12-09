@@ -241,6 +241,359 @@ def test_run_sh_hands_the_runner_to_the_ledger():
         "a CI runner would run suites it cannot run")
 
 
+EXAMPLES_IOS = REPO / ".github" / "scripts" / "examples_ios.sh"
+
+
+def test_the_macos_job_runs_the_ios_example_in_the_simulator_on_shard_3():
+    """Issue #437: examples/ios is built and run in the simulator by the macOS job (leader,
+    2026-11-27: "shard 3 only, check out pypackpack, toolchain and python-multiplatform at
+    develop under .ci/, publishToMavenLocal, print the three SHAs in the log", as toolchain's
+    ios-e2e does).
+
+    The step runs once (shard 3), after the gate, even when the gate is red, and the script's
+    exit code is the step's. The script checks out the three repositories at develop and prints
+    their SHAs, says it switches to Maven Central coordinates once they are published, and passes
+    only on a COMMON_TASK line whose ids agree with upstream's.
+
+    Able to fail: drop the step, run it on every shard or before the gate, swallow its exit code,
+    drop a checkout or the SHA print, or let a run that does not agree pass, and one assertion is
+    red. What it cannot see: whether the app runs; that is the step's own verdict.
+    """
+    doc = _yaml()
+    steps = doc["jobs"]["macos"]["steps"]
+    runs = [str(s.get("run", "")) for s in steps]
+    example = [i for i, r in enumerate(runs) if ".github/scripts/examples_ios.sh" in r]
+    assert len(example) == 1, example
+    i = example[0]
+    gate = [k for k, r in enumerate(runs) if "tests/run.sh" in r][0]
+    assert i > gate, (i, gate)
+    step = steps[i]
+    cond = str(step.get("if", ""))
+    assert "always()" in cond and "matrix.shard == 3" in cond, cond
+    assert not step.get("continue-on-error"), step
+    assert "|| true" not in step["run"], step["run"]
+    script = EXAMPLES_IOS.read_text()
+    loop = [line for line in script.splitlines() if line.startswith("for name in ")]
+    assert len(loop) == 1, loop
+    for repo in ("pypackpack", "toolchain", "python-multiplatform"):
+        assert repo in [w.strip(";") for w in loop[0].split()], (repo, loop)
+    assert "https://github.com/thisisthepy/$name" in script, "the checkouts are not thisisthepy's"
+    assert "--branch develop" in script and ".ci/" in script, "the three are not checked out at develop under .ci/"
+    assert "rev-parse HEAD" in script, "the three SHAs are not printed"
+    assert "Maven Central" in script, "no note that the step switches to Maven Central coordinates"
+    assert "set -euo pipefail" in script
+    assert '"agrees_with_upstream": true' in script, "a run that disagrees would pass"
+
+
+def test_the_ios_example_step_has_a_pinned_uv_before_it_publishes_to_maven_local():
+    """Run 45990525704: the examples/ios step stopped in python-multiplatform-ksp's
+    `typedpythonGateBundle`, which runs `uv build` while it publishes to mavenLocal, with
+    `FileNotFoundError: ... 'uv'`. The macOS runner has no uv. Leader, 2026-11-28: "install uv
+    in that step (astral-sh/setup-uv, pinned)".
+
+    A setup-uv step comes before the example step in the macOS job, under the same shard-3
+    condition. The action is pinned to an exact release, and uv to an exact version (pypackpack's
+    own CI pins, since pypackpack installs the app's dependencies with it). The script does not
+    install a second, unpinned uv.
+
+    Able to fail: drop the step, move it after the example, run it on another shard only, use a
+    floating tag (`@v5`) or no `version`, or pip-install uv in the script, and one assertion is
+    red. What it cannot see: whether that uv version builds the bundle; the step's run is that check.
+    """
+    import re
+    steps = _yaml()["jobs"]["macos"]["steps"]
+    runs = [str(s.get("run", "")) for s in steps]
+    example = [i for i, r in enumerate(runs) if ".github/scripts/examples_ios.sh" in r][0]
+    uv = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("astral-sh/setup-uv@")]
+    assert len(uv) == 1, uv
+    step = steps[uv[0]]
+    assert uv[0] < example, (uv[0], example)
+    assert str(step.get("if", "")) == str(steps[example].get("if", "")), (step.get("if"), steps[example].get("if"))
+    assert re.fullmatch(r"astral-sh/setup-uv@v\d+\.\d+\.\d+", step["uses"]), step["uses"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+", str(step.get("with", {}).get("version", ""))), step.get("with")
+    script = EXAMPLES_IOS.read_text()
+    assert not re.search(r"pip install\b.*\buv\b", script), "the script installs its own unpinned uv"
+
+
+def test_the_ios_example_skips_the_global_deps_dlopen_before_importing_torch():
+    """In the app, python-multiplatform's install-python.sh moves every `.so` into
+    `Frameworks/` and leaves a `.fwork` placeholder, so upstream's `_load_global_deps()`
+    finds no `torch/lib/libtorch_global_deps.so` and `import torch` dies (run
+    46233427486, #437). Upstream's `TORCH_USE_RTLD_GLOBAL` skips that dlopen; the iOS
+    common task must set it on iOS, before `import torch`, and nowhere else."""
+    import importlib.abc
+    import importlib.util
+
+    path = (pathlib.Path(__file__).resolve().parents[2] / "examples/ios/src/commonMain/python"
+            "/src/main/tn_example/common_task.py")
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    class _Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, target=None, spec=None):
+            if name == "torch":
+                seen["env"] = os.environ.get("TORCH_USE_RTLD_GLOBAL")
+                raise _Stop
+            return None
+
+    for platform_name, want in (("ios", "1"), ("darwin", None)):
+        spec = importlib.util.spec_from_file_location("_tn_ios_common_task", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        saved_env = os.environ.pop("TORCH_USE_RTLD_GLOBAL", None)
+        saved_torch = sys.modules.pop("torch", None)
+        saved_platform = sys.platform
+        finder = _Finder()
+        sys.meta_path.insert(0, finder)
+        seen.clear()
+        try:
+            sys.platform = platform_name
+            try:
+                module.run("cpu", lambda _text: None)
+            except _Stop:
+                pass
+        finally:
+            sys.platform = saved_platform
+            sys.meta_path.remove(finder)
+            os.environ.pop("TORCH_USE_RTLD_GLOBAL", None)
+            if saved_env is not None:
+                os.environ["TORCH_USE_RTLD_GLOBAL"] = saved_env
+            if saved_torch is not None:
+                sys.modules["torch"] = saved_torch
+        assert seen, f"{platform_name}: run() never reached import torch"
+        assert seen["env"] == want, (platform_name, seen["env"])
+
+
+def test_the_ios_example_stubs_the_missing_multiprocessing_modules_before_importing_torch():
+    """iOS's CPython has no `_multiprocessing` or `_posixshmem` (no fork, no POSIX shm).
+    Upstream's `torch/multiprocessing/__init__.py` imports
+    `multiprocessing.resource_tracker`, which imports both on posix, so `import torch`
+    dies with "No module named '_multiprocessing'" (run 46247364999, #437). On iOS
+    only, and only when the module is really missing, the common task installs stubs
+    whose functions refuse by name (AGENTS.md section 18)."""
+    import importlib.abc
+    import importlib.util
+
+    path = (pathlib.Path(__file__).resolve().parents[2] / "examples/ios/src/commonMain/python"
+            "/src/main/tn_example/common_task.py")
+    names = ("_multiprocessing", "_posixshmem")
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    class _Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, target=None, spec=None):
+            if name in names:
+                raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+            if name == "torch":
+                seen["mods"] = {n: sys.modules.get(n) for n in names}
+                raise _Stop
+            return None
+
+    for platform_name in ("ios", "darwin"):
+        spec = importlib.util.spec_from_file_location("_tn_ios_common_task", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        saved = {n: sys.modules.pop(n, None) for n in names + ("torch",)}
+        saved_env = os.environ.get("TORCH_USE_RTLD_GLOBAL")
+        saved_platform = sys.platform
+        finder = _Finder()
+        sys.meta_path.insert(0, finder)
+        seen.clear()
+        try:
+            sys.platform = platform_name
+            try:
+                module.run("cpu", lambda _text: None)
+            except _Stop:
+                pass
+        finally:
+            sys.platform = saved_platform
+            sys.meta_path.remove(finder)
+            for n in names + ("torch",):
+                sys.modules.pop(n, None)
+                if saved[n] is not None:
+                    sys.modules[n] = saved[n]
+            os.environ.pop("TORCH_USE_RTLD_GLOBAL", None)
+            if saved_env is not None:
+                os.environ["TORCH_USE_RTLD_GLOBAL"] = saved_env
+        assert seen, f"{platform_name}: run() never reached import torch"
+        mods = seen["mods"]
+        if platform_name != "ios":
+            assert mods == {n: None for n in names}, (platform_name, mods)
+            continue
+        assert all(mods[n] is not None for n in names), mods
+        for fn in (mods["_posixshmem"].shm_unlink, mods["_multiprocessing"].sem_unlink):
+            try:
+                fn("x")
+            except OSError as e:
+                assert "iOS" in str(e), e
+            else:
+                raise AssertionError(f"{fn} did not refuse")
+
+
+def test_the_ios_common_task_failure_carries_the_python_traceback():
+    """Run 46262192482 reported only `PyImportError: This platform lacks a functioning
+    sem_open implementation`: the Kotlin side prints the exception's message, so the
+    caller that reached multiprocessing.synchronize was invisible (#437). The app's
+    Python snippet re-raises with the formatted traceback on one line, so the
+    COMMON_TASK_FAILED line names where it came from."""
+    kt = (pathlib.Path(__file__).resolve().parents[2] / "examples/ios/src/iosMain/kotlin"
+          "/org/thisisthepy/torchnative/example/CommonTask.ios.kt").read_text()
+    snippet = kt.split('"""', 2)[1]
+    lines = [line.split("|", 1)[1] for line in snippet.splitlines() if "|" in line]
+    code = "\n".join(lines)
+    assert "traceback.format_exc()" in code, code
+    assert "common_task.run_json(" in code.split("try:", 1)[-1], code
+    assert 'replace("\\n", " | ")' in code, code
+
+
+def test_the_ios_example_reports_torch_distributed_unavailable_before_transformers():
+    """Run 46278374671: transformers 5.24.1's modeling_utils imports
+    torch.distributed.checkpoint when `torch.distributed.is_available()`, and that chain
+    reaches torch.distributed.elastic.multiprocessing's `from multiprocessing import
+    synchronize`, an ImportError on iOS (no sem_open) (#437). On iOS, before transformers
+    is imported, the common task makes `torch.distributed.is_available()` answer False,
+    which is true there; elsewhere it is left alone."""
+    import importlib.abc
+    import importlib.util
+    import types
+
+    path = (pathlib.Path(__file__).resolve().parents[2] / "examples/ios/src/commonMain/python"
+            "/src/main/tn_example/common_task.py")
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    class _Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, target=None, spec=None):
+            if name == "transformers":
+                seen["available"] = sys.modules["torch.distributed"].is_available()
+                raise _Stop
+            return None
+
+    for platform_name, want in (("ios", False), ("darwin", True)):
+        spec = importlib.util.spec_from_file_location("_tn_ios_common_task", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fake = types.ModuleType("torch")
+        fake._C = types.SimpleNamespace(_aten_implemented=lambda: [])
+        dist = types.ModuleType("torch.distributed")
+        dist.is_available = lambda: True
+        fake.distributed = dist
+        names = ("torch", "torch.distributed", "transformers")
+        saved = {n: sys.modules.pop(n, None) for n in names}
+        saved_env = os.environ.get("TORCH_USE_RTLD_GLOBAL")
+        sys.modules["torch"], sys.modules["torch.distributed"] = fake, dist
+        saved_platform = sys.platform
+        finder = _Finder()
+        sys.meta_path.insert(0, finder)
+        seen.clear()
+        try:
+            sys.platform = platform_name
+            try:
+                module.run("cpu", lambda _text: None)
+            except _Stop:
+                pass
+        finally:
+            sys.platform = saved_platform
+            sys.meta_path.remove(finder)
+            for n in names:
+                sys.modules.pop(n, None)
+                if saved[n] is not None:
+                    sys.modules[n] = saved[n]
+            os.environ.pop("TORCH_USE_RTLD_GLOBAL", None)
+            if saved_env is not None:
+                os.environ["TORCH_USE_RTLD_GLOBAL"] = saved_env
+        assert seen, f"{platform_name}: run() never reached import transformers"
+        assert seen["available"] is want, (platform_name, seen["available"])
+
+
+def test_the_windows_job_runs_the_windows_example_on_the_shim_after_the_gate():
+    """Issue #437: `examples/windows/run.py` runs on the windows runner (leader,
+    2026-11-27: "examples/windows (CI's windows runner; same shape as linux)").
+
+    The same contract as the Linux step: after the gate and the golden step,
+    even when the gate is red, on the shim the job installed (PYTHONPATH first,
+    ahead of the upstream oracle), with the script's exit code as the step's.
+    Windows has no `TORCH_USE_RTLD_GLOBAL` to set; the job's own shim check
+    imports the same way.
+
+    Able to fail: drop the step, move it before the gate, drop the shim's
+    PYTHONPATH, or swallow the exit code, and one assertion is red. What it
+    cannot see: whether the run agrees; that is the step's own verdict.
+    """
+    doc = _yaml()
+    steps = doc["jobs"]["windows"]["steps"]
+    runs = [str(s.get("run", "")) for s in steps]
+    example = [i for i, r in enumerate(runs) if "examples/windows/run.py" in r]
+    assert len(example) == 1, example
+    i = example[0]
+    gate = [k for k, r in enumerate(runs) if "tests/run.sh" in r][0]
+    golden = [k for k, r in enumerate(runs) if "tests/golden/compare.py" in r][0]
+    assert i > gate and i > golden, (i, gate, golden)
+    step = steps[i]
+    assert "always()" in str(step.get("if", "")), step.get("if")
+    assert not step.get("continue-on-error"), step
+    body = step["run"]
+    assert "PYTHONPATH=torchnative/python" in body, body
+    assert "|| true" not in body, body
+    assert "rc=$?" in body and "exit $rc" in body, body
+    assert "HF_HUB_OFFLINE" not in body, body
+    uploads = [st for st in steps if str(st.get("uses", "")).startswith("actions/upload-artifact")]
+    assert any("examples-windows.log" in str(u.get("with", {}).get("path", "")) for u in uploads), uploads
+
+
+LIBPYTHON_LINK = HERE.parent / "_support" / "libpython_link.py"
+
+
+def _libpython_link():
+    if not LIBPYTHON_LINK.is_file():
+        raise AssertionError(f"{LIBPYTHON_LINK} does not exist")
+    return _load(LIBPYTHON_LINK, "_libpython_link_under_test")
+
+
+def test_the_linux_crate_tests_link_the_interpreters_libpython():
+    """#442: the crate unit tests on Linux link the gate interpreter's libpython.
+
+    `torch_c` depends on pyo3 with `extension-module`, which leaves libpython
+    out of every link (pyo3 FAQ, issue #340). The unit-test binary is an
+    executable, so its CPython references must resolve when it is linked.
+    GNU ld refuses them, as on the aarch64 runner (run 45924641519: 1100
+    `undefined reference` lines, `_Py_DecRef` first). The x86_64 runner
+    linked only because rustc links that target with rust-lld by default since
+    1.90. macOS has the same root cause, solved at load time (#302).
+
+    Able to fail: return no flags for a shared interpreter, drop the rpath or
+    the library, accept a static interpreter or a path with whitespace, or
+    leave the Linux branch out of run.sh, and one assertion is red.
+    """
+    m = _libpython_link()
+    shared = {"Py_ENABLE_SHARED": 1, "LIBDIR": "/opt/py/lib", "LDLIBRARY": "libpython3.13.so"}
+    assert m.rustflags(shared) == (
+        "-C link-arg=-L/opt/py/lib -C link-arg=-lpython3.13 -C link-arg=-Wl,-rpath,/opt/py/lib")
+    ft = dict(shared, LDLIBRARY="libpython3.15t.so")
+    assert "-C link-arg=-lpython3.15t" in m.rustflags(ft), m.rustflags(ft)
+    for bad, needle in (
+        (dict(shared, Py_ENABLE_SHARED=0), "static"),
+        (dict(shared, LIBDIR="/opt/my py/lib"), "whitespace"),
+        (dict(shared, LDLIBRARY="libpython3.13.a"), "LDLIBRARY"),
+        (dict(shared, LIBDIR=None), "LIBDIR"),
+    ):
+        try:
+            got = m.rustflags(bad)
+        except m.Refused as err:
+            assert needle in str(err), (needle, str(err))
+        else:
+            raise AssertionError(f"accepted {bad}: {got}")
+    text = RUN_SH.read_text()
+    assert "_support/libpython_link.py" in text, "run.sh does not call the helper"
+    assert "_RUSTFLAGS" in text and '"$(uname -s)" = "Linux"' in text, "run.sh has no Linux branch"
+
+
 # ---------------------------------------------------------------------------
 # The report
 # ---------------------------------------------------------------------------
@@ -307,24 +660,22 @@ def test_the_report_counts_add_up_to_the_full_gate():
 # DOCWATCH's `smoke_ok` on a runner that skipped tests
 # ---------------------------------------------------------------------------
 
-def test_golden_failed_is_unmeasured_only_on_the_windows_runner():
-    """`count golden_cases_failed eq 0` is a SKIP naming #300 on the Windows
-    runner when cases fail there, and the plain count everywhere else, so a
-    failing golden case on macOS, Linux or a local run still fails the marker.
-
-    Nullification: return `failed` unconditionally and the first assertion
-    turns red; drop the `runner == "windows"` test and the linux one does."""
+def test_golden_failed_is_a_verdict_on_every_runner():
+    """Since #300 `count golden_cases_failed eq 0` is evaluated on the Windows
+    runner too: the SKIP that named #300 there (`golden_failed_verdict`) is
+    gone and the count source reads the harness's `failed` directly.
+    Nullification: put a runner test back in front of the count and this goes
+    red."""
     cd = _load(CHECK_DOCS, "_check_docs_under_test")
-    try:
-        cd.golden_failed_verdict(86, runner="windows")
-    except cd.LiveFactsSkip as e:
-        assert "86" in str(e) and "#300" in str(e), e
-    else:
-        raise AssertionError("86 failing golden cases on windows were evaluated, not skipped")
-    assert cd.golden_failed_verdict(0, runner="windows") == 0
-    assert cd.golden_failed_verdict(3, runner="linux") == 3
-    assert cd.golden_failed_verdict(3, runner="macos") == 3
-    assert cd.golden_failed_verdict(3, runner=None) == 3
+    assert not hasattr(cd, "golden_failed_verdict"), "the Windows SKIP is back"
+
+    class _LF:
+        env = {"TORCHNATIVE_GATE_RUNNER": "windows"}
+
+        def golden(self):
+            return {"golden_cases_failed": 86}
+
+    assert cd.COUNT_SOURCES["golden_cases_failed"](_LF()) == 86
 
 
 def test_smoke_ok_is_unmeasured_on_a_ci_runner_that_skipped_tests_and_counted_locally():
@@ -447,6 +798,43 @@ def test_the_report_job_runs_even_when_a_gate_is_red():
     assert ".github/scripts/gate_suites.py report" in text
 
 
+def test_the_linux_job_runs_the_linux_example_on_the_shim_after_the_gate():
+    """Issue #437: `examples/linux/run.py` runs on the linux runner (leader,
+    2026-11-26: "The aarch64 Linux example runs on CI's linux runner"; the
+    runner is aarch64 when dispatched with `linux_runner: ubuntu-24.04-arm`).
+
+    The step runs after the gate and the golden step, so it never changes
+    what they measured, and even when the gate is red. It runs on the shim
+    the job installed (PYTHONPATH first, ahead of the upstream oracle in
+    site-packages; run.py itself refuses a torch without
+    `_aten_implemented`), and the script's exit code, non-zero for a device
+    that failed or ids that disagree with upstream, is the step's own.
+
+    Able to fail: drop the step, move it before the gate, drop the shim's
+    PYTHONPATH, swallow the exit code (`|| true`, `continue-on-error`, or a
+    step that does not `exit $rc`), and one assertion is red. What it cannot
+    see: whether the run agrees; that is the step's own verdict.
+    """
+    doc = _yaml()
+    steps = doc["jobs"]["linux"]["steps"]
+    runs = [str(s.get("run", "")) for s in steps]
+    example = [i for i, r in enumerate(runs) if "examples/linux/run.py" in r]
+    assert len(example) == 1, example
+    i = example[0]
+    gate = [k for k, r in enumerate(runs) if "tests/run.sh" in r][0]
+    golden = [k for k, r in enumerate(runs) if "tests/golden/compare.py" in r][0]
+    assert i > gate and i > golden, (i, gate, golden)
+    step = steps[i]
+    assert "always()" in str(step.get("if", "")), step.get("if")
+    assert not step.get("continue-on-error"), step
+    body = step["run"]
+    assert "PYTHONPATH=torchnative/python" in body or 'PYTHONPATH="$GITHUB_WORKSPACE/torchnative/python"' in body, body
+    assert "TORCH_USE_RTLD_GLOBAL=1" in body, body
+    assert "|| true" not in body, body
+    assert "rc=$?" in body and "exit $rc" in body, body
+    assert "HF_HUB_OFFLINE" not in body, body
+
+
 # ---------------------------------------------------------------------------
 # The Android cross-build job (issue #350, step R3)
 # ---------------------------------------------------------------------------
@@ -528,6 +916,33 @@ def test_the_android_check_passes_a_clean_artefact_and_names_each_defect():
     for needle, args in cases.items():
         found = m.problems(*args)
         assert len(found) == 1 and needle in found[0], (needle, found)
+
+
+def test_a_dispatch_runs_the_decode_bench_on_x86_for_both_dtypes():
+    """Issue #475 (leader decision 2026-12-04: "(a) test.yml에 bench job 추가로
+    진행"): `bfloat16` decode is accepted when it is not slower than `float32` on
+    the x86 GitHub runner, so a dispatch runs `tests/bench/bench_skinny_mm.py`
+    there for both dtypes, on the shim it installed (asserted, AGENTS.md
+    §15.2), with upstream torch as the third side, and keeps the logs. It is a
+    measurement, never a gate: the report job does not wait on it, and a slow
+    number cannot turn the run red; a bench that crashes does."""
+    doc = _yaml()
+    job = doc["jobs"].get("bench-decode")
+    assert job is not None, sorted(doc["jobs"])
+    assert job.get("needs") == "vendor", job.get("needs")
+    assert str(job["runs-on"]) == "ubuntu-24.04", job["runs-on"]
+    assert "inputs.bench_decode" in str(job.get("if", "")), job.get("if")
+    inp = doc["on"]["workflow_dispatch"]["inputs"]["bench_decode"]
+    assert inp["type"] == "boolean" and inp["default"] is True, inp
+    runs = "\n".join(str(st.get("run", "")) for st in job["steps"])
+    assert "install_shim.sh" in runs, runs
+    assert "_aten_implemented" in runs, "the job must assert the shim, not upstream"
+    assert "bench_skinny_mm.py" in runs and "--dtype" in runs, runs
+    for dtype in ("bfloat16", "float32"):
+        assert dtype in runs, dtype
+    assert "|| true" not in runs
+    assert any("upload-artifact" in str(st.get("uses", "")) for st in job["steps"])
+    assert "bench-decode" not in str(doc["jobs"]["report"].get("needs")), doc["jobs"]["report"]["needs"]
 
 
 def _main():

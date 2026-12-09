@@ -255,8 +255,13 @@ def test_progress_lines_reach_the_descriptor_named_in_the_environment():
             pass_fds=(write_end,))
         os.close(write_end)
         with os.fdopen(read_end, "r") as fh:
-            lines = fh.read().splitlines()
-        assert len(lines) == 5, (lines, proc.stdout)
+            raw = fh.read().splitlines()
+        # The Linux memory watchdog shares the descriptor (GATE MEM lines:
+        # tests/gate/test_ledger_memwatch.py); CI run 45131459631 counted its
+        # "watchdog on" line as a sixth progress line. Anything else is a
+        # stray write and still fails.
+        lines = [ln for ln in raw if not ln.startswith("GATE MEM: ")]
+        assert len(lines) == 5, (raw, proc.stdout)
         assert all(ln.startswith("GATE PROGRESS: ") for ln in lines), lines
         assert sorted(ln.split()[3] for ln in lines) == ["test_%s.py" % c for c in "abcde"], lines
         assert lines[-1].startswith("GATE PROGRESS: 5/5 "), lines
@@ -327,6 +332,37 @@ def test_one_job_runs_every_suite_alone_without_asking_the_manifest():
         shutil.rmtree(root, ignore_errors=True)
     print("ok   ledger_parallel: with one job the 5 suites ran alone, in the caller's order")
 
+
+
+def test_a_progress_descriptor_not_open_at_startup_is_ignored():
+    """Run 46295185611: the gate's TORCHNATIVE_GATE_PROGRESS_FD=3 reached the ledger
+    this file starts. subprocess closes descriptor 3 in the child, so the ledger's next
+    open file, a suite's log, became descriptor 3, and a GATE PROGRESS line landed in
+    test_a.py's output. A descriptor that is not open when the ledger starts is not
+    the caller's, and is never written to."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_suite_ledger_fd", _LEDGER)
+    ledger = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ledger)
+    r, w = os.pipe()
+    os.close(r)
+    os.close(w)  # `w` is now a closed descriptor number
+    saved = os.environ.get("TORCHNATIVE_GATE_PROGRESS_FD")
+    try:
+        os.environ["TORCHNATIVE_GATE_PROGRESS_FD"] = str(w)
+        assert ledger._progress_fd() == 0, "a closed descriptor was kept"
+        r2, w2 = os.pipe()
+        try:
+            os.environ["TORCHNATIVE_GATE_PROGRESS_FD"] = str(w2)
+            assert ledger._progress_fd() == w2, "an open descriptor was dropped"
+        finally:
+            os.close(r2)
+            os.close(w2)
+    finally:
+        os.environ.pop("TORCHNATIVE_GATE_PROGRESS_FD", None)
+        if saved is not None:
+            os.environ["TORCHNATIVE_GATE_PROGRESS_FD"] = saved
+    print("ok   ledger_parallel: a progress descriptor closed at startup is ignored")
 
 if __name__ == "__main__":
     failures = 0

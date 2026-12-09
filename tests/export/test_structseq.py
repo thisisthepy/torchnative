@@ -601,6 +601,106 @@ def test_the_dispatcher_reboxes_a_modes_answer_into_the_schemas_shape():
 
 
 # ---------------------------------------------------------------------------
+# Probe 2b -- issue #474.  The *public* binding names the result whatever
+# answered it.  Upstream's `torch.max(x, 1)` / `x.sort()` wrap the IValue tuple
+# in the `torch.return_types` structseq after dispatch, so a pass-through
+# `TorchDispatchMode` changes nothing for the caller; inside the mode,
+# `func(...)` is `OpOverload.__call__` and stays a plain `tuple` (the re-box
+# asserted just above).
+# ---------------------------------------------------------------------------
+
+_PUBLIC_NAMED_PROBE = r"""
+import json
+import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+
+out = {"is_shim": hasattr(torch._C, "_aten_implemented"),
+       "plain": {}, "moded": {}, "inner": {}}
+
+
+class PassThrough(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        r = func(*args, **(kwargs or {}))
+        if isinstance(r, tuple):
+            out["inner"][str(func)] = type(r) is tuple
+        return r
+
+
+x = torch.tensor([[3.0, 1.0, 2.0], [0.0, 5.0, 4.0]])
+CALLS = {
+    "torch.max(x, 1)": lambda: torch.max(x, 1),
+    "torch.min(x, 1)": lambda: torch.min(x, 1),
+    "torch.sort(x)": lambda: torch.sort(x),
+    "torch.topk(x, 2)": lambda: torch.topk(x, 2),
+    "x.max(1)": lambda: x.max(1),
+    "x.min(dim=1)": lambda: x.min(dim=1),
+    "x.sort(1, True)": lambda: x.sort(1, True),
+    "x.topk(2)": lambda: x.topk(2),
+}
+
+
+def describe(r):
+    return {"name": type(r).__name__,
+            "is_tuple": isinstance(r, tuple),
+            "exact_tuple": type(r) is tuple,
+            "values": r.values.tolist() if hasattr(r, "values") else None,
+            "indices": r.indices.tolist() if hasattr(r, "indices") else None}
+
+
+def run(into):
+    for k, fn in CALLS.items():
+        try:
+            into[k] = describe(fn())
+        except Exception as exc:
+            into[k] = {"raised": type(exc).__name__, "message": str(exc)[:300]}
+
+
+run(out["plain"])
+with PassThrough():
+    run(out["moded"])
+print(json.dumps(out))
+"""
+
+
+def test_the_public_binding_names_a_modes_multi_value_answer():
+    """Issue #474: `torch.max(dim)`, `sort`, `topk` (function and method) keep
+    `.values`/`.indices` under a pass-through `TorchDispatchMode`, while the
+    mode's own `func(...)` still answers a plain `tuple`.
+
+    Upstream's answer is computed in its own subprocess from the same probe.
+    The type's *name* (`max`, `sort`, ...) is compared, not its module: the
+    shim's result is a namedtuple, not upstream's structseq
+    (docs/bindings/TENSORBASE.md), and this test does not claim otherwise.
+    """
+    if not _available():
+        print("SKIP no vendored shim")
+        return
+    shim = _run(_PUBLIC_NAMED_PROBE, shim=True)
+    up = _run(_PUBLIC_NAMED_PROBE, shim=False)
+    problems = []
+    for side in ("plain", "moded"):
+        for call, u in up[side].items():
+            s = shim[side][call]
+            assert "raised" not in u, f"upstream raised on {call}: {u}"
+            if s != u:
+                problems.append(f"{side} {call}: shim {s} vs upstream {u}")
+    assert not problems, "\n  ".join(problems)
+    # The probe must see a named result upstream, or it judges nothing.
+    assert all(not u["exact_tuple"] and u["values"] is not None
+               for u in up["moded"].values()), up["moded"]
+    # Inside the mode, `func(...)` is a plain tuple on both sides, and the
+    # mode really did see the multi-value ops.
+    assert up["inner"] and all(up["inner"].values()), up["inner"]
+    # The mode sees the same multi-value ops on both sides. Whether `func(...)`
+    # inside the mode is exactly `tuple` is not compared: upstream's
+    # OpOverload.__call__ returns a plain tuple, while the shim's kernel already
+    # returned its named type there before #474 (develop a74f57af). #474 is the
+    # public result; that inner difference is reported separately.
+    assert set(shim["inner"]) == set(up["inner"]), (shim["inner"], up["inner"])
+    print("PUBLIC-NAMED: %s" % sorted({v["name"] for v in shim["moded"].values()}))
+
+
+# ---------------------------------------------------------------------------
 # Probe 3 -- THE BAR.  VARMEAN §4's four-line module, not a paraphrase.
 # ---------------------------------------------------------------------------
 
