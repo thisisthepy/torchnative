@@ -3579,6 +3579,9 @@ fn meta_dispatch(
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     let inputs = meta_operands(args, kwargs);
+    if let Some(out) = meta_channels_last(py, op, args, kwargs, &inputs)? {
+        return Ok(out);
+    }
     match meta_stride_rule(op) {
         MetaStrideRule::OwnLayout | MetaStrideRule::AlwaysContiguous => {
             meta_table(py, op, args, kwargs)
@@ -3834,6 +3837,85 @@ fn meta_operands(
         }
     }
     out
+}
+
+/// `clone`, `_to_copy` and `empty_like` on meta with
+/// `memory_format=channels_last` (rank 4) or `channels_last_3d` (rank 5).
+///
+/// Issue #443: XNNPACK's `ChannelsLastTaggedReshapePass` asks for these on
+/// fake tensors while it lowers a rank-4 mean, and the meta arms refused any
+/// format but preserve/contiguous. The answer is upstream's
+/// `get_channels_last_strides_2d/3d` of the result's shape
+/// (`layout::channels_last`), measured against 2.13.0 in
+/// `tests/ops/test_metastride.py`, and a wrong rank raises upstream's own
+/// `RuntimeError`. Returns `None` for every other call, which goes on to
+/// `meta_stride_rule` unchanged. The dense side still refuses the request by
+/// name (`reject_memory_format`): a dense tensor here has no caller-chosen
+/// stride.
+fn meta_channels_last(
+    py: Python<'_>,
+    op: &str,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+    inputs: &[(Vec<usize>, Vec<usize>)],
+) -> PyResult<Option<Py<PyAny>>> {
+    if !matches!(op, "aten.clone.default" | "aten._to_copy.default" | "aten.empty_like.default") {
+        return Ok(None);
+    }
+    let Some(kwargs) = kwargs else { return Ok(None) };
+    let Some(value) = kwargs.get_item("memory_format")? else { return Ok(None) };
+    if value.is_none() {
+        return Ok(None);
+    }
+    let name = memory_format_name(&value);
+    let rank = match name.rsplit('.').next().unwrap_or(&name) {
+        "channels_last" => 4,
+        "channels_last_3d" => 5,
+        _ => return Ok(None),
+    };
+    let fmt = if rank == 4 { "channels_last" } else { "channels_last_3d" };
+    let [(shape, _)] = inputs else {
+        return Err(not_implemented(format!(
+            "torch._C shim: {op} on meta with memory_format={fmt} has {} tensor operands; \
+             it takes exactly one (docs/graph/STRIDE.md \u{a7}3)",
+            inputs.len()
+        )));
+    };
+    if shape.len() != rank {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "required rank {rank} tensor to use {fmt} format"
+        )));
+    }
+    // The arm builds the result contiguous; the request is taken out so the
+    // arm's own argument check does not see a format it does not lay out.
+    let plain = kwargs.copy()?;
+    plain.del_item("memory_format")?;
+    let out = meta_table(py, op, args, Some(&plain))?;
+    let bound = out.bind(py);
+    let Ok(tensor) = bound.cast::<PyTensorBase>() else {
+        return Err(not_implemented(format!(
+            "torch._C shim: {op} on meta returned something that is not a tensor, \
+             so its layout cannot be given (docs/graph/STRIDE.md \u{a7}3)"
+        )));
+    };
+    if !tensor.borrow().is_meta_repr() {
+        return Err(not_implemented(format!(
+            "torch._C shim: {op} of a meta tensor onto a dense device with \
+             memory_format={fmt}: a dense tensor here cannot be built with a \
+             caller-chosen stride (docs/graph/STRIDE.md \u{a7}3)"
+        )));
+    }
+    let dims = tensor.borrow().dims().to_vec();
+    let stride = crate::layout::channels_last(&dims).ok_or_else(|| {
+        not_implemented(format!(
+            "torch._C shim: {op}: no channels-last order for rank {}",
+            dims.len()
+        ))
+    })?;
+    if stride != tensor.borrow().layout_stride()? {
+        tensor.borrow_mut().relay_fresh_meta(stride)?;
+    }
+    Ok(Some(out))
 }
 
 /// Give an elementwise arm's output the layout upstream gives it.

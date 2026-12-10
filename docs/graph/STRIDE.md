@@ -102,8 +102,13 @@ runs:
 | `Unverified` | **refuses by name if any meta input is not laid out contiguously** | `test_a_stride_unaware_…` (the refusal), `test_gated_…` (the contiguous answers) |
 
 An explicit `memory_format=contiguous_format` on an elementwise or
-preserve-format op is honoured (the old arms ignored it); a channels-last one
-refuses by name.
+preserve-format op is honoured (the old arms ignored it). `channels_last`
+(rank 4) and `channels_last_3d` (rank 5) on meta `clone`, `_to_copy` and
+`empty_like` give upstream's channels-last stride, and another rank raises
+upstream's `RuntimeError` (issue #443: XNNPACK's `ChannelsLastTaggedReshapePass`
+asks for them while lowering; `test_metastride.py`, 16 cases plus the four
+spellings across every layout). Every other op, and the dense side, still
+refuses a channels-last request by name.
 
 ### 3.1 What the measurement decided, that reading would have got wrong
 
