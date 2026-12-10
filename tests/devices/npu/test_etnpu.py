@@ -223,6 +223,9 @@ if args["shim"]:
     off = grow.torchnative_offload
     out["grow_report"] = json.loads(json.dumps({k: off.get(k) for k in (
         "compiles", "cache_lens", "cache_refills", "cache")}))
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    out["sdpa_restored"] = ALL_ATTENTION_FUNCTIONS["sdpa"] is sdpa_attention_forward
 else:
     out["logits7"] = logits(7).float().tolist() if dtype != torch.float64 else logits(7).tolist()
     out["logits11"] = logits(11).float().tolist() if dtype != torch.float64 else logits(11).tolist()
@@ -474,6 +477,37 @@ def test_the_cache_starts_small_and_grows_by_recompiling_and_refilling():
                               + [[1, 7 + k] for k in range(7)]), cache["calls"]
     print(f"ok   etnpu: the cache grew 8 -> 16 at position 8, refilled 8 tokens in 3 calls; tokens "
           f"agree twice, 8 steps' logits within the derived bound (worst {worst:.2f} of it)")
+
+
+def test_attention_runs_in_delegable_ops_in_the_cache_program():
+    """Issue #443 step 4, option B (leader, 2026-12-11). transformers' sdpa
+    attention reached the program as repeat_kv's `expand_copy` (in SmolLM2-135M
+    180 copies of 18.9 MB per step), the bool mask's `where` per layer, and
+    `_safe_softmax`'s guard (`eq`, `any`, `logical_not`, `full_like`, `where`),
+    none of which XNNPACK takes. While exporting, `.to(npu)` uses one written in
+    ops it takes: the KV heads expanded by a `linear` with a one-hot weight,
+    the mask made additive once per program, a plain softmax (a causal row
+    always sees its own position, so the guard cannot fire). Logit agreement
+    is the other cache tests' job; this checks the ops and the count.
+
+    What B cannot remove: `torch.matmul` on rank 4 still decomposes into a
+    broadcast `expand_copy` of each operand and reshapes to the 3-D `bmm`
+    XNNPACK takes, refused under a symbolic length. Those expands are
+    query-sized (one token while decoding), not cache-sized: 4 per layer, plus
+    4 outside the layers (rotary and mask) in this model. Before B there were
+    16 here, repeat_kv's 2 per layer among them (measured 2026-12-11)."""
+    if not _need_runtime():
+        return
+    cache = _side(True, "float32")["cache"]
+    left = cache["left_outside_delegate"]
+    for op in ("aten.any.dim", "aten.eq.Scalar", "aten.full_like.default", "aten.logical_not.default"):
+        assert op not in left, f"{op} left outside the delegate: {left}"
+    assert left.get("aten.expand_copy.default", 0) <= 4 * 2 + 4, f"repeat_kv's expand is back: {left}"
+    assert left.get("aten.where.self", 0) <= 1, f"more than the one mask conversion: {left}"
+    att = cache["attention"]
+    assert att == {"delegable": 2, "fallback": {}}, att
+    assert _side(True, "float32")["sdpa_restored"], "the attention override outlived the export"
+    print(f"ok   etnpu: both layers' attention in delegable ops; outside the delegate: {left}")
 
 
 def test_every_rmsnorm_mean_runs_in_the_delegate():

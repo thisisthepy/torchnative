@@ -280,6 +280,7 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
     )
 
     record = {}
+    attention = {}
     bound = _bound_module(model, forward, spec, tensor_pos, consts, record)
     sample = tuple(leaves[i] for i in tensor_pos)
     seq, length = _seq_dims(leaves, tensor_pos)
@@ -302,13 +303,13 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
             # parameter, so the shapes are given per parameter, by its name
             # (a flat tuple of per-tensor specs is refused as a structure
             # mismatch; measured locally on #430 @ e4409071).
-            ep = torch.export.export(bound, sample, dynamic_shapes={"tensors": dynamic})
+            ep = _export(model, attention, bound, sample, dynamic_shapes={"tensors": dynamic})
             shapes_mode = "symbolic-seq"
         except Exception as exc:  # noqa: BLE001 - recorded, then static shapes
             export_refusal = f"{type(exc).__name__}: {str(exc)[:400]}"
             ep = None
     if ep is None:
-        ep = torch.export.export(bound, sample)
+        ep = _export(model, attention, bound, sample)
     # Read before lowering, which runs its own passes over the program.
     metas = _guards(ep, leaves, tensor_pos)
     edge = exir.to_edge_transform_and_lower(ep, partitioner=[XnnpackPartitioner()])
@@ -331,6 +332,7 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
         "shapes": shapes_mode,
         "max_seq_len": max_seq_len if shapes_mode == "symbolic-seq" else None,
         "export_refusal": export_refusal,
+        "attention": attention,
         "program_bytes": nbytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
@@ -413,7 +415,8 @@ def _lower_cache(model, forward, max_cache_len):
     sample = {"input_ids": torch.zeros((1, 2), dtype=torch.long),
               "cache_position": torch.arange(2, dtype=torch.long)}
     with torch.no_grad():
-        ep = torch.export.export(wrapped, (), sample, strict=False,
+        attention = {}
+        ep = _export(model, attention, wrapped, (), sample, strict=False,
                                  dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}})
     edge = exir.to_edge_transform_and_lower(ep, partitioner=[XnnpackPartitioner()])
     lowered = edge.exported_program()
@@ -445,6 +448,7 @@ def _lower_cache(model, forward, max_cache_len):
     meta = dict(prog.method_meta("forward"))
     info = {
         "max_cache_len": max_cache_len,
+        "attention": attention,
         "program_bytes": nbytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
@@ -800,6 +804,141 @@ def _delegable_rmsnorm_forward(mod, eps):
         return mod.weight * (h * torch.rsqrt(var + eps_t)).to(dtype)
 
     return forward
+
+
+def _export(model, attention, *args, **kwargs):
+    """`torch.export.export`, with transformers' sdpa attention swapped for the
+    delegable one while it traces; `attention` gets this trace's count."""
+    import torch
+
+    swap = _DelegableAttention(model, attention)
+    with swap:
+        return torch.export.export(*args, **kwargs)
+
+
+class _DelegableAttention:
+    """Issue #443 step 4, option B (leader, 2026-12-11; the form is an agent
+    proposal). transformers' `sdpa_attention_forward` reaches the program as
+    repeat_kv's `expand_copy`, the bool mask's `where` in every layer and
+    `_safe_softmax`'s guard (`eq`, `any`, `logical_not`, `full_like`,
+    `where`): XNNPACK has a config for none of them, so every layer's attention
+    left the delegate, and the expand copied the whole cache (18.9 MB per copy
+    in SmolLM2-135M at 8192 positions). Measured on the host, 2026-12-11.
+
+    While exporting, the shared `ALL_ATTENTION_FUNCTIONS["sdpa"]` is this
+    instance (a local override on that one object, removed on exit; a model
+    with its own interface object keeps upstream's). The same arithmetic in ops
+    XNNPACK takes: the KV heads expanded by a `linear` with a one-hot weight,
+    the bool mask made additive once per program and added, a plain softmax
+    (a causal row always sees its own position, so `_safe_softmax`'s all-masked
+    guard cannot fire), the scale a tensor `mul`. Anything else goes to
+    upstream's function and is counted by reason: no mask, dropout, a dtype but
+    float32, position bias, a sliding window, softcap, attention sinks,
+    `output_attentions`, an unexpected head count or scale. Constants are made
+    here, before the trace, so export lifts them instead of tracing their
+    construction."""
+
+    def __init__(self, model, stats):
+        import math
+
+        import torch
+
+        self.stats = stats
+        cfg = getattr(model, "config", None)
+        cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+        n_q = getattr(cfg, "num_attention_heads", None)
+        n_kv = getattr(cfg, "num_key_value_heads", None) or n_q
+        self.heads = (n_q, n_kv)
+        self.expand = None
+        if n_q and n_kv and n_q % n_kv == 0 and n_q != n_kv:
+            rep = n_q // n_kv
+            self.expand = torch.tensor([[1.0 if h // rep == g else 0.0 for g in range(n_kv)]
+                                        for h in range(n_q)], dtype=torch.float32)
+        scales = set()
+        for mod in model.modules():
+            val = getattr(mod, "scaling", None)
+            if isinstance(val, float):
+                scales.add(val)
+            dim = getattr(mod, "head_dim", None)
+            if isinstance(dim, int) and dim > 0:
+                scales.add(1.0 / math.sqrt(dim))
+        self.scales = {v: torch.tensor(v, dtype=torch.float32) for v in scales}
+        self.zero = torch.tensor(0.0, dtype=torch.float32)
+        self.ninf = torch.tensor(float("-inf"), dtype=torch.float32)
+        self.masks = {}
+        self.saved = None
+
+    def __enter__(self):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        self.stats.clear()
+        self.stats.update({"delegable": 0, "fallback": {}})
+        local = ALL_ATTENTION_FUNCTIONS._local_mapping
+        self.saved = ("sdpa" in local, local.get("sdpa"))
+        self.upstream = ALL_ATTENTION_FUNCTIONS["sdpa"]
+        ALL_ATTENTION_FUNCTIONS["sdpa"] = self
+        return self
+
+    def __exit__(self, *exc):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        had, old = self.saved
+        if had:
+            ALL_ATTENTION_FUNCTIONS["sdpa"] = old
+        else:
+            del ALL_ATTENTION_FUNCTIONS["sdpa"]
+        self.masks.clear()
+        return False
+
+    def _why_not(self, query, key, mask, dropout, scale, kwargs):
+        import torch
+
+        if mask is None:
+            return "no mask"
+        if dropout:
+            return "dropout"
+        if query.dtype != torch.float32 or key.dtype != torch.float32:
+            return "dtype"
+        for name in ("position_bias", "sliding_window", "softcap", "s_aux"):
+            if kwargs.get(name) is not None:
+                return name
+        if kwargs.get("output_attentions"):
+            return "output_attentions"
+        if query.dim() != 4 or mask.dim() != 4 or (query.shape[1], key.shape[1]) != self.heads:
+            return "heads"
+        if scale not in self.scales:
+            return "scale"
+        if mask.dtype not in (torch.bool, torch.float32):
+            return "mask dtype"
+        return None
+
+    def __call__(self, module, query, key, value, attention_mask, dropout=0.0, scaling=None,
+                 is_causal=None, **kwargs):
+        import math
+
+        import torch
+
+        scale = scaling if scaling is not None else 1.0 / math.sqrt(query.shape[-1])
+        why = self._why_not(query, key, attention_mask, dropout, scale, kwargs)
+        if why is not None:
+            self.stats["fallback"][why] = self.stats["fallback"].get(why, 0) + 1
+            return self.upstream(module, query, key, value, attention_mask, dropout=dropout,
+                                 scaling=scaling, is_causal=is_causal, **kwargs)
+        self.stats["delegable"] += 1
+        if self.expand is not None:
+            # [b, kv, L, d] -> [b, L, d, kv] @ one-hot^T -> [b, L, d, q] -> [b, q, L, d]
+            key = torch.nn.functional.linear(key.permute(0, 2, 3, 1), self.expand).permute(0, 3, 1, 2)
+            value = torch.nn.functional.linear(value.permute(0, 2, 3, 1), self.expand).permute(0, 3, 1, 2)
+        held = self.masks.get(id(attention_mask))
+        if held is None or held[0] is not attention_mask:
+            add = (torch.where(attention_mask, self.zero, self.ninf)
+                   if attention_mask.dtype == torch.bool else attention_mask)
+            held = (attention_mask, add)
+            self.masks[id(attention_mask)] = held
+        scores = torch.matmul(query, key.transpose(-1, -2)) * self.scales[scale] + held[1]
+        probs = torch.softmax(scores, dim=-1)
+        out = torch.matmul(probs, value)
+        return out.transpose(1, 2).contiguous(), None
 
 
 def _swap_rmsnorm_leaves(model):
