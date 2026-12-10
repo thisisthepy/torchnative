@@ -193,6 +193,16 @@ PATCHES = [
      '    method_to_partitioned_program = {\n        method_name: [\n            # perform deep copy here in case backends change graph inside preprocess method\n            copy.deepcopy(node.meta["submodule_program"])\n            for node in call_submodule_nodes\n        ]\n        for method_name, call_submodule_nodes in method_to_submodules_nodes.items()\n    }\n',
      '    method_to_partitioned_program = {\n        # perform deep copy here in case backends change graph inside preprocess method\n        # torchnative (#443): one partition at a time, as preprocess reads it\n        method_name: _DeepcopyOnRead(call_submodule_nodes)\n        for method_name, call_submodule_nodes in method_to_submodules_nodes.items()\n    }\n',
      1),
+    # Issue #443: the XNNPACK group partitioner walked each external user's
+    # transitive closure in Python to look for the merged partition; that walk
+    # was 57 of 354 profiled seconds of SmolLM2-135M's lowering (host,
+    # 2026-12-09). `set.isdisjoint` gives the same answer, read in C, and the
+    # emitted program is byte for byte the same (sha256 measured equal).
+    ("exir/backend/canonical_partitioners/group_partitioner.py",
+     "            if any(n in combined_nodes for n in downstream_nodes):\n",
+     "            # torchnative (#443): a C-level set test, not a Python walk of the closure\n"
+     "            if not combined_nodes.isdisjoint(downstream_nodes):\n",
+     1),
     ("exir/program/_program.py",
      f"    from {P}.devtools.etrecord import ETRecord\n"
      "\n"
