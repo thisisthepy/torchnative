@@ -36,8 +36,11 @@ The shape of this module is the agent proposal (i) to (iv) of ETDEVICE section 2
   shim answers the same. The mutated buffers are serialised with their initial
   data (`et_init_buffer`, which upstream's `InitializedMutableBufferPass` sets):
   planned memory starts uninitialised, and the masked attention turned that
-  into NaN logits (measured locally). The cache holds `max_seq_len` positions;
-  batch 1, no padding, consecutive positions, else a refusal by name. The
+  into NaN logits (measured locally). The cache starts at `INITIAL_CACHE_LEN`
+  positions (or the first doubling that holds the prefill) and, when a step
+  would pass its end, is compiled again at twice the length, up to
+  `max_seq_len`, and refilled with the sequence's earlier tokens (issue #443).
+  Batch 1, no padding, consecutive positions, else a refusal by name. The
   `past_key_values` object generate passes is returned untouched: the cache
   is the program's, not that object's.
 
@@ -46,7 +49,9 @@ What is an agent proposal, not confirmed: which inputs get the symbolic length
 token ids, masks and positions), the default `max_seq_len` (the model config's
 `max_position_embeddings`, else 512), recompiling with a doubled range for a
 longer input, and falling back to static shapes when export refuses the
-symbolic one.
+symbolic one. The growing cache is the leader's choice (2026-12-11, #443 step 4
+A2) among agent proposals; its starting length and refill chunk are agent
+choices.
 
 Runtime evidence, never inferred from a right answer (AGENTS section 16): each
 program's method counters (`delegate_calls`, `operator_calls`) are read after
@@ -69,6 +74,15 @@ DELEGATE = "XnnpackBackend"
 UNIT = "CPU (ExecuTorch XNNPACK delegate)"
 VENDORED = "torchnative._vendor.executorch"
 DEFAULT_MAX_SEQ_LEN = 512
+# Issue #443 step 4, option A2 (leader, 2026-12-11; not the owner's words): the
+# KV cache program starts this long and doubles, up to max_seq_len, when a step
+# would pass its end. Every decode step attends over the whole cache, so its
+# length is the decode cost: SmolLM2-135M's 8192 against 512 measured 2.42 ->
+# 28.24 tok/s on the host (load 8 to 32, not alone).
+INITIAL_CACHE_LEN = 512
+# A grown cache is refilled with the sequence's earlier tokens in calls of at
+# most this many: each call returns logits for every token it takes.
+REFILL_CHUNK = 256
 
 
 class ExecuTorchUnsupported(NotImplementedError):
@@ -496,6 +510,9 @@ class ExecuTorchForward:
         self._cache = None       # R5b's cache program, compiled on the first cache call
         self._cache_next = 0     # the next position the cache program's buffers expect
         self._cache_owner = None # the past_key_values object of the sequence in the buffers
+        self._cache_len = 0      # positions the cache program holds
+        self._cache_ids = []     # the token ids of the sequence in the buffers, for a refill
+        self._cache_compiles = 0
         self.report = report
 
     def __call__(self, *args, **kwargs):
@@ -588,11 +605,14 @@ class ExecuTorchForward:
         if start + length > self._max_seq_len:
             refuse(f"holds max_seq_len={self._max_seq_len} positions and this step needs "
                    f"{start + length}; pass .to(device.npu, max_seq_len=...) with a larger value")
-        if self._cache is None:
-            self._compile_cache()
+        if start == 0:
+            self._cache_ids = []
+        if self._cache is None or start + length > self._cache_len:
+            self._grow_cache(start, length)
         logits = self._cache.method.execute([ids.contiguous(), pos.contiguous()])[0]
         self._cache_next = start + length
         self._cache_owner = past
+        self._cache_ids.append(ids.detach().clone())
         info = self._cache.info
         info["calls"].append([length, start])
         info["counters"] = dict(self._cache.method.counters())
@@ -603,16 +623,54 @@ class ExecuTorchForward:
 
         return CausalLMOutputWithPast(logits=logits, past_key_values=bound.get("past_key_values"))
 
-    def _compile_cache(self):
+    def _grow_cache(self, start, length):
+        """Compile the cache program long enough for positions up to
+        `start + length`, and refill it with the sequence's tokens before `start`.
+
+        The length doubles from `INITIAL_CACHE_LEN` (or from the current one)
+        until it holds the step, and a call's tokens fit the program's symbolic
+        range, which is one shorter; at most `max_seq_len`. The old program is
+        dropped before the new one is lowered: the lowering's peak is the
+        device's limit (issue #443), and the old buffers cannot be copied over,
+        so the refill recomputes them from the token ids."""
+        import torch
+
+        n = self._cache_len or int(INITIAL_CACHE_LEN)
+        while n < start + length or length > n - 1:
+            n *= 2
+        n = min(n, self._max_seq_len)
+        history = torch.cat(self._cache_ids, dim=1) if (start and self._cache_ids) else None
+        if start and (history is None or history.shape[1] != start):
+            raise ExecuTorchUnsupported(
+                f"nn.Module.to(torchnative.device.npu): the KV cache must grow at position {start} "
+                f"but holds the token ids of {0 if history is None else history.shape[1]} positions; "
+                f"refusing rather than refilling it wrongly.")
+        self._cache = None
+        self._compile_cache(n)
+        if history is None:
+            return
+        chunk = max(1, min(int(REFILL_CHUNK), n - 1))
+        calls = 0
+        for lo in range(0, start, chunk):
+            part = history[:, lo:lo + chunk].contiguous()
+            where = torch.arange(lo, lo + part.shape[1], dtype=torch.long)
+            self._cache.method.execute([part, where])
+            calls += 1
+        self.report.setdefault("cache_refills", []).append([start, calls])
+
+    def _compile_cache(self, max_cache_len):
         holders = [k for k, v in self._model.__dict__.items() if v is self.report]
         try:
-            program = _lower_cache(self._model, self._forward, self._max_seq_len)
+            program = _lower_cache(self._model, self._forward, max_cache_len)
         finally:
             for k in holders:
                 self._model.__dict__[k] = self.report
         self._cache = program
+        self._cache_len = max_cache_len
+        self._cache_compiles += 1
         self.report["cache"] = program.info
-        self.report["compiles"] = len(self.programs) + 1
+        self.report.setdefault("cache_lens", []).append(max_cache_len)
+        self.report["compiles"] = len(self.programs) + self._cache_compiles
         if program.info["left_outside_delegate"]:
             self.report["fully_delegated"] = False
             left = ", ".join(f"{k} x{v}" for k, v in sorted(program.info["left_outside_delegate"].items()))
@@ -644,7 +702,7 @@ class ExecuTorchForward:
                 self._model.__dict__[k] = self.report
         self.programs.append(program)
         self.report["programs"].append(program.info)
-        self.report["compiles"] = len(self.programs) + (self._cache is not None)
+        self.report["compiles"] = len(self.programs) + self._cache_compiles
         if program.info["left_outside_delegate"]:
             self.report["fully_delegated"] = False
             left = ", ".join(f"{k} x{v}" for k, v in sorted(program.info["left_outside_delegate"].items()))
