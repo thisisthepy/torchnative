@@ -280,7 +280,7 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
     )
 
     record = {}
-    attention = {}
+    attention, rope = {}, {}
     bound = _bound_module(model, forward, spec, tensor_pos, consts, record)
     sample = tuple(leaves[i] for i in tensor_pos)
     seq, length = _seq_dims(leaves, tensor_pos)
@@ -303,13 +303,13 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
             # parameter, so the shapes are given per parameter, by its name
             # (a flat tuple of per-tensor specs is refused as a structure
             # mismatch; measured locally on #430 @ e4409071).
-            ep = _export(model, attention, bound, sample, dynamic_shapes={"tensors": dynamic})
+            ep = _export(model, (attention, rope), bound, sample, dynamic_shapes={"tensors": dynamic})
             shapes_mode = "symbolic-seq"
         except Exception as exc:  # noqa: BLE001 - recorded, then static shapes
             export_refusal = f"{type(exc).__name__}: {str(exc)[:400]}"
             ep = None
     if ep is None:
-        ep = _export(model, attention, bound, sample)
+        ep = _export(model, (attention, rope), bound, sample)
     # Read before lowering, which runs its own passes over the program.
     metas = _guards(ep, leaves, tensor_pos)
     edge = exir.to_edge_transform_and_lower(ep, partitioner=[XnnpackPartitioner()])
@@ -333,6 +333,7 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
         "max_seq_len": max_seq_len if shapes_mode == "symbolic-seq" else None,
         "export_refusal": export_refusal,
         "attention": attention,
+        "rope": rope,
         "program_bytes": nbytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
@@ -415,8 +416,8 @@ def _lower_cache(model, forward, max_cache_len):
     sample = {"input_ids": torch.zeros((1, 2), dtype=torch.long),
               "cache_position": torch.arange(2, dtype=torch.long)}
     with torch.no_grad():
-        attention = {}
-        ep = _export(model, attention, wrapped, (), sample, strict=False,
+        attention, rope = {}, {}
+        ep = _export(model, (attention, rope), wrapped, (), sample, strict=False,
                                  dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}})
     edge = exir.to_edge_transform_and_lower(ep, partitioner=[XnnpackPartitioner()])
     lowered = edge.exported_program()
@@ -449,6 +450,7 @@ def _lower_cache(model, forward, max_cache_len):
     info = {
         "max_cache_len": max_cache_len,
         "attention": attention,
+        "rope": rope,
         "program_bytes": nbytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
@@ -806,14 +808,130 @@ def _delegable_rmsnorm_forward(mod, eps):
     return forward
 
 
-def _export(model, attention, *args, **kwargs):
-    """`torch.export.export`, with transformers' sdpa attention swapped for the
-    delegable one while it traces; `attention` gets this trace's count."""
+def _export(model, stats, *args, **kwargs):
+    """`torch.export.export`, with transformers' sdpa attention and rotary
+    embedding swapped for delegable ones while it traces; `stats` is the
+    (attention, rope) pair of dicts that get this trace's counts."""
     import torch
 
-    swap = _DelegableAttention(model, attention)
-    with swap:
+    attention, rope = stats
+    with _DelegableAttention(model, attention), _DelegableRope(model, rope):
         return torch.export.export(*args, **kwargs)
+
+
+class _DelegableRope:
+    """Issue #443 step 4, option C (leader, 2026-12-11; the form is an agent
+    proposal). transformers' `apply_rotary_pos_emb` reaches the program as
+    `rotate_half`'s two `slice_copy` per tensor, refused under a symbolic
+    length, and the non-trailing `unsqueeze(1)` of cos and sin (120 slices and
+    60 unsqueezes in SmolLM2-135M, measured on the host 2026-12-11).
+
+    While exporting, each modeling module that defines `apply_rotary_pos_emb`
+    and holds one of the model's submodules gets this instance in its place
+    (restored on exit), only if a probe on real tensors gives the original's
+    answer exactly; a module whose rotary differs (partial, interleaved, other
+    arguments) keeps its own and is named in `refused`. The same arithmetic:
+    `rotate_half(x)` is `linear(x, R)` with `R` the signed permutation it
+    applies, and cos and sin broadcast from `[1, s, d]` to `[1, h, s, d]`
+    without the unsqueeze, which is the same only for batch 1; another batch,
+    `unsqueeze_dim` or rank goes to the original and is counted."""
+
+    def __init__(self, model, stats):
+        import sys
+
+        import torch
+
+        self.stats = stats
+        self.rot = {}
+        cfg = getattr(model, "config", None)
+        cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+        dims = set()
+        for mod in model.modules():
+            dim = getattr(mod, "head_dim", None)
+            if isinstance(dim, int) and dim > 0 and dim % 2 == 0:
+                dims.add(dim)
+        dim = getattr(cfg, "head_dim", None)
+        if isinstance(dim, int) and dim > 0 and dim % 2 == 0:
+            dims.add(dim)
+        for d in dims:
+            half = d // 2
+            r = torch.zeros((d, d), dtype=torch.float32)
+            for i in range(half):
+                r[i, i + half] = -1.0
+                r[i + half, i] = 1.0
+            # one constant for q and one for k (see _DelegableAttention)
+            self.rot[d] = (r, r.clone())
+        names = {type(m).__module__ for m in model.modules()}
+        self.targets = [sys.modules[n] for n in sorted(names)
+                        if n in sys.modules and callable(getattr(sys.modules[n], "apply_rotary_pos_emb", None))]
+        self.saved = []
+
+    def _probe(self, original):
+        """`None` if this computes the original's answer on a probe, else why not."""
+        import torch
+
+        if not self.rot:
+            return "no head_dim"
+        for d in self.rot:
+            q = torch.sin(torch.arange(2 * 3 * d, dtype=torch.float32) * 0.37 + 0.1).reshape(1, 2, 3, d)
+            k = torch.cos(torch.arange(2 * 3 * d, dtype=torch.float32) * 0.23 + 0.4).reshape(1, 2, 3, d)
+            ang = torch.arange(3 * d, dtype=torch.float32).reshape(1, 3, d) * 0.11
+            try:
+                want = original(q, k, torch.cos(ang), torch.sin(ang))
+            except Exception as exc:  # noqa: BLE001 - a different signature is a reason
+                return f"the original raised {type(exc).__name__} on the probe"
+            got = self._apply(q, k, torch.cos(ang), torch.sin(ang))
+            if not (isinstance(want, tuple) and len(want) == 2
+                    and all(torch.equal(w, g) for w, g in zip(want, got))):
+                return f"the probe's answer differs at head_dim {d}"
+        return None
+
+    def _apply(self, q, k, cos, sin):
+        import torch
+
+        r_q, r_k = self.rot[q.shape[-1]]
+        q_embed = q * cos + torch.nn.functional.linear(q, r_q) * sin
+        k_embed = k * cos + torch.nn.functional.linear(k, r_k) * sin
+        return q_embed, k_embed
+
+    def __enter__(self):
+        self.stats.clear()
+        self.stats.update({"delegable": 0, "fallback": {}, "swapped": [], "refused": {}})
+        for ns in self.targets:
+            original = ns.apply_rotary_pos_emb
+            why = self._probe(original)
+            if why is not None:
+                self.stats["refused"][ns.__name__] = why
+                continue
+            self.saved.append((ns, original))
+            ns.apply_rotary_pos_emb = self._wrap(original)
+            self.stats["swapped"].append(ns.__name__)
+        return self
+
+    def __exit__(self, *exc):
+        for ns, original in self.saved:
+            ns.apply_rotary_pos_emb = original
+        self.saved = []
+        return False
+
+    def _wrap(self, original):
+        def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1, **kwargs):
+            why = None
+            if kwargs or unsqueeze_dim != 1:
+                why = "arguments"
+            elif q.dim() != 4 or k.dim() != 4 or cos.dim() != 3 or sin.dim() != 3:
+                why = "rank"
+            elif cos.shape[0] != 1 or q.shape[0] != 1:
+                why = "batch"
+            elif q.shape[-1] not in self.rot or k.shape[-1] != q.shape[-1]:
+                why = "head_dim"
+            if why is not None:
+                self.stats["fallback"][why] = self.stats["fallback"].get(why, 0) + 1
+                return original(q, k, cos, sin, unsqueeze_dim, **kwargs)
+            self.stats["delegable"] += 1
+            return self._apply(q, k, cos, sin)
+
+        return apply_rotary_pos_emb
 
 
 class _DelegableAttention:
@@ -852,8 +970,12 @@ class _DelegableAttention:
         self.expand = None
         if n_q and n_kv and n_q % n_kv == 0 and n_q != n_kv:
             rep = n_q // n_kv
-            self.expand = torch.tensor([[1.0 if h // rep == g else 0.0 for g in range(n_kv)]
-                                        for h in range(n_q)], dtype=torch.float32)
+            one_hot = torch.tensor([[1.0 if h // rep == g else 0.0 for g in range(n_kv)]
+                                    for h in range(n_q)], dtype=torch.float32)
+            # One constant per use: a constant feeding two nodes of one delegate
+            # subgraph made exir's later fake-tensor run of that delegate fail
+            # ("lifted_tensor_6 is not a buffer"; the rotary swap, 2026-12-11).
+            self.expand = (one_hot, one_hot.clone())
         scales = set()
         for mod in model.modules():
             val = getattr(mod, "scaling", None)
@@ -927,8 +1049,8 @@ class _DelegableAttention:
         self.stats["delegable"] += 1
         if self.expand is not None:
             # [b, kv, L, d] -> [b, L, d, kv] @ one-hot^T -> [b, L, d, q] -> [b, q, L, d]
-            key = torch.nn.functional.linear(key.permute(0, 2, 3, 1), self.expand).permute(0, 3, 1, 2)
-            value = torch.nn.functional.linear(value.permute(0, 2, 3, 1), self.expand).permute(0, 3, 1, 2)
+            key = torch.nn.functional.linear(key.permute(0, 2, 3, 1), self.expand[0]).permute(0, 3, 1, 2)
+            value = torch.nn.functional.linear(value.permute(0, 2, 3, 1), self.expand[1]).permute(0, 3, 1, 2)
         held = self.masks.get(id(attention_mask))
         if held is None or held[0] is not attention_mask:
             add = (torch.where(attention_mask, self.zero, self.ninf)

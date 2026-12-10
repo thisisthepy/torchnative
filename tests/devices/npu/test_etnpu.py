@@ -510,6 +510,27 @@ def test_attention_runs_in_delegable_ops_in_the_cache_program():
     print(f"ok   etnpu: both layers' attention in delegable ops; outside the delegate: {left}")
 
 
+def test_the_rotary_embedding_runs_in_delegable_ops_in_the_cache_program():
+    """Issue #443 step 4, option C (leader, 2026-12-11). transformers'
+    `apply_rotary_pos_emb` reached the program as `rotate_half`'s two
+    `slice_copy` per tensor (refused under a symbolic length) and the
+    non-trailing `unsqueeze` of cos and sin: 120 slices and 60 unsqueezes in
+    SmolLM2-135M. While exporting, the modeling module's function is one whose
+    `rotate_half` is a `linear` with a signed permutation and whose cos and sin
+    broadcast without the unsqueeze (batch 1), after a probe shows it computes
+    what the original does. Here the cache program keeps only the logits
+    slice, and both layers took the delegable form."""
+    if not _need_runtime():
+        return
+    cache = _side(True, "float32")["cache"]
+    left = cache["left_outside_delegate"]
+    assert left.get("aten.slice_copy.Tensor", 0) <= 1, f"rotate_half's slices are back: {left}"
+    rope = cache["rope"]
+    assert rope["delegable"] == 2 and rope["fallback"] == {}, rope
+    assert rope["swapped"] == ["transformers.models.qwen3.modeling_qwen3"] and rope["refused"] == {}, rope
+    print(f"ok   etnpu: both layers' rotary embedding in delegable ops; outside the delegate: {left}")
+
+
 def test_every_rmsnorm_mean_runs_in_the_delegate():
     """Issue #443: an RMSNorm's `pow(2).mean(-1) + eps` stayed on ExecuTorch's
     portable kernels (XNNPACK takes `mean.dim` only on rank 4 over dims (2, 3),
