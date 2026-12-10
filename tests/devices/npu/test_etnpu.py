@@ -171,6 +171,7 @@ if args["shim"]:
 
     back = model.to(D.npu, max_seq_len=16)
     out["same_object"] = back is model
+    out["rmsnorm_leaves"] = model.torchnative_offload.get("rmsnorm_leaves")
     out["unit"] = model.torchnative_offload["unit"]
     out["logits7"] = logits(7).float().tolist()
     out["logits11"] = logits(11).float().tolist()
@@ -424,6 +425,26 @@ def test_the_cache_program_prefills_once_then_decodes_one_token_per_step():
     print(f"ok   etnpu: one cache program; calls (length, position) {cache['calls'][:3]}...; "
           f"{len(names)} buffers initialised; XnnpackBackend calls "
           f"{cache['counters']['delegate_calls']['XnnpackBackend']}")
+
+
+def test_every_rmsnorm_mean_runs_in_the_delegate():
+    """Issue #443: an RMSNorm's `pow(2).mean(-1) + eps` stayed on ExecuTorch's
+    portable kernels (XNNPACK takes `mean.dim` only on rank 4 over dims (2, 3),
+    and `add.Scalar` has no config), cutting every layer's delegate chain: 61
+    cuts in SmolLM2-135M. `.to(npu)` swaps each RMSNorm leaf, after a probe
+    shows it is one, for the same arithmetic as a `linear` with a `1/H` weight
+    and a tensor eps. Logit agreement is the other tests' job."""
+    if not _need_runtime():
+        return
+    rec = _side(True, "float32")
+    first, cache = rec["programs"][0], rec["cache"]
+    assert rec["rmsnorm_leaves"] == 2 * 4 + 1, rec["rmsnorm_leaves"]
+    for name, info in (("forward", first), ("cache", cache)):
+        left = info["left_outside_delegate"]
+        assert "aten.mean.dim" not in left, f"{name}: mean.dim left outside the delegate: {left}"
+        assert "aten.rsqrt.default" not in left, f"{name}: rsqrt left outside the delegate: {left}"
+    print(f"ok   etnpu: {rec['rmsnorm_leaves']} RMSNorm leaves swapped; no mean.dim outside the "
+          f"delegate ({first['delegated_subgraphs']} / {cache['delegated_subgraphs']} subgraphs)")
 
 
 def test_what_the_cache_path_does_not_do_is_refused_by_name():
