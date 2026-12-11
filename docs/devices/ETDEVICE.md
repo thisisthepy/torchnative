@@ -185,6 +185,16 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
     its own constant.
   - *Not removed:* reshapes with a symbolic length (242 `view_copy`), `torch.matmul`'s rank-4
     broadcast `expand_copy` (124, query-sized), the KV write (`index_put`, 60) and the per-layer
-    cache bookkeeping. Options D (a static decode program) and E (the cache write in the
-    delegate) wait for a re-measurement.
+    cache bookkeeping. Option E (the cache write in the delegate, a newly vendored kernel) is on
+    hold (leader, 2026-12-11).
+  - *D, a static decode program: measured, not built* (leader's choice D1 on 2026-12-11, among
+    agent proposals). Probe: the cache program exported with a static length of 1 (the prompt fed
+    one token per call) against today's symbolic one, the same greedy loop, load 1.4-1.8:
+    subgraphs 95 against 215, ops outside the delegate 356 against 600, first call (lowering and
+    prefill) 58.5 s against 92.3 s, decode 28.54 ms against 29.02 ms per token, a 5-token prompt
+    0.143 s against 0.034 s. Decode does not get faster: about 29 ms per token for 540 MB of float32
+    weights is about 18.6 GB/s, so decode is bound by reading the weights, not by the cuts. A static
+    decode method beside a symbolic prefill would also need both methods to share one KV arena,
+    which `executorch_rt` does not do (it allocates each method's planned memory at load_method).
+    What would move decode speed is fewer weight bytes per token (agent proposal, not confirmed).
 
