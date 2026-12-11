@@ -122,7 +122,8 @@ class GroupBasedPartitioner(CapabilityBasedPartitioner):
         for external_node in user_nodes:
             # Check if any external downstream nodes have downstream nodes in the combined partition
             downstream_nodes = self.dependency_viewer.downstreams_of(external_node)
-            if any(n in combined_nodes for n in downstream_nodes):
+            # torchnative (#443): a C-level set test, not a Python walk of the closure
+            if not combined_nodes.isdisjoint(downstream_nodes):
                 return False
 
         # Final safety net: validate_partition performs a direct BFS on the

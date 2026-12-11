@@ -10513,44 +10513,15 @@ def _install_fx_node_base(module) -> None:
     ):
         if _stub in vars(node_base):
             delattr(node_base, _stub)
-    _immutable = []
-
-    def _immutable_collections():
-        # Lazy: `torch.fx` is not importable at bootstrap time. Upstream's
-        # node.cpp does the same lazy import for the same reason.
-        if not _immutable:
-            from torch.fx.immutable_collections import immutable_dict, immutable_list
-
-            _immutable.append((immutable_list, immutable_dict))
-        return _immutable[0]
-
-    def _fx_map_aggregate(a, fn):
-        """`fn` over every LEAF of an argument aggregate, structure preserved."""
-        if isinstance(a, tuple):
-            mapped = tuple(_fx_map_aggregate(e, fn) for e in a)
-            # namedtuples rebuild positionally, not from an iterable
-            return type(a)(*mapped) if hasattr(a, "_fields") else mapped
-        if isinstance(a, list):
-            immutable_list, _ = _immutable_collections()
-            return immutable_list(_fx_map_aggregate(e, fn) for e in a)
-        if isinstance(a, dict):
-            _, immutable_dict = _immutable_collections()
-            return immutable_dict(
-                (k, _fx_map_aggregate(v, fn)) for k, v in a.items()
-            )
-        if isinstance(a, slice):
-            return slice(
-                _fx_map_aggregate(a.start, fn),
-                _fx_map_aggregate(a.stop, fn),
-                _fx_map_aggregate(a.step, fn),
-            )
-        return fn(a)
-
-    def _fx_map_arg(a, fn):
-        """`fn` over every NODE in an argument aggregate, everything else
-        passed through. A `set` is a leaf here, not an aggregate -- measured
-        upstream, where `_fx_map_arg({a}, ...)` gives `{a}` back untouched."""
-        return _fx_map_aggregate(a, lambda x: fn(x) if isinstance(x, node_base) else x)
+    # Native, as upstream's are (torch/csrc/fx/node.cpp): `src/fx.rs`. The
+    # Python walk that was here was 34 of 354 profiled seconds of an
+    # ExecuTorch lowering (issue #443). Its measured rules (a namedtuple is
+    # rebuilt positionally, a list becomes `immutable_list`, a dict
+    # `immutable_dict`, a `set` and a `str` are leaves) moved with it, and
+    # `tests/bindings/test_bind5.py` still compares them with upstream.
+    module._fx_set_node_base(node_base)
+    _fx_map_aggregate = module._fx_map_aggregate
+    _fx_map_arg = module._fx_map_arg
 
     def __init__(self, graph, name, op, target, return_type=None):
         self.graph = graph
@@ -10664,8 +10635,6 @@ def _install_fx_node_base(module) -> None:
     _NodeIter.__module__ = "torch._C"
     _NodeIter.__qualname__ = _NodeIter.__name__ = "_NodeIter"
     module._NodeIter = _NodeIter
-    module._fx_map_arg = _fx_map_arg
-    module._fx_map_aggregate = _fx_map_aggregate
 
 
 def _install_dispatch_suppression(module) -> None:

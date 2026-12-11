@@ -303,8 +303,27 @@ FOLLOWERS = {
     "clone_contiguous_format": lambda x: aten.clone.default(x, memory_format=torch.contiguous_format),
     "clone_preserve_format": lambda x: aten.clone.default(x, memory_format=torch.preserve_format),
     "to_copy_contiguous_format": lambda x: aten._to_copy.default(x, memory_format=torch.contiguous_format),
+    # Issue #443: XNNPACK's ChannelsLastTaggedReshapePass asks for these on
+    # fake (meta) tensors while lowering a rank-4 mean. Upstream raises for a
+    # rank other than 4 (channels_last) or 5 (channels_last_3d).
+    "clone_channels_last": lambda x: aten.clone.default(x, memory_format=torch.channels_last),
+    "clone_channels_last_3d": lambda x: aten.clone.default(x, memory_format=torch.channels_last_3d),
+    "to_copy_channels_last": lambda x: aten._to_copy.default(x, memory_format=torch.channels_last),
+    "empty_like_channels_last": lambda x: aten.empty_like.default(x, memory_format=torch.channels_last),
     "tril": lambda x: aten.tril.default(x) if x.dim() >= 2 else x,
 }
+# Issue #443: channels-last requests on contiguous and extent-1 rank-4/5 inputs.
+for cname, make in {
+    "nchw": lambda: m(2, 3, 4, 5),
+    "n1hw": lambda: m(1, 3, 1, 5),
+    "ncdhw": lambda: m(2, 3, 4, 5, 6),
+    "ncdhw_c1": lambda: m(2, 1, 1, 5, 6),
+}.items():
+    for fmt in ("channels_last", "channels_last_3d"):
+        case(f"clfmt:clone:{fmt}:{cname}",
+             lambda make=make, fmt=fmt: (None, aten.clone.default(make(), memory_format=getattr(torch, fmt))))
+        case(f"clfmt:empty_like:{fmt}:{cname}",
+             lambda make=make, fmt=fmt: (None, aten.empty_like.default(make(), memory_format=getattr(torch, fmt))))
 for lname, make in LAYOUTS.items():
     case("layout:" + lname, lambda make=make: (None, make()))
     for oname, f in FOLLOWERS.items():
@@ -603,13 +622,30 @@ def test_layout_following_meta_kernels_answer_upstreams_output_stride():
     if not _available():
         print("SKIP no vendored shim")
         return
-    names = [n for n in _names(exclude=("free:", "cat:", "sdpa:", "gated:")) if ":" in n] + \
+    names = [n for n in _names(exclude=("free:", "cat:", "sdpa:", "gated:", "clfmt:")) if ":" in n] + \
         _names("add_broadcast") + \
         _names("mul_broadcast") + _names("where_broadcast")
     assert len(names) >= 300, len(names)
     bad = _diff(names)
     assert not bad, f"{len(bad)} of {len(names)} layout-following cases differ\n" + _report(bad)
     print(f"FOLLOWERS: {len(names)} of {len(names)} (op x layout) cases agree with upstream")
+
+
+def test_channels_last_memory_format_on_meta_answers_upstreams_stride_or_refusal():
+    """Issue #443: `clone` / `empty_like(memory_format=channels_last[_3d])` on meta
+    gives upstream's channels-last stride for rank 4 / 5 and upstream's own
+    error otherwise. XNNPACK's ChannelsLastTaggedReshapePass asks for it while
+    lowering a rank-4 mean, and the shim refused it by name before."""
+    if not _available():
+        print("SKIP no vendored shim")
+        return
+    names = _names("clfmt:")
+    assert len(names) == 16, len(names)
+    bad = _diff(names)
+    assert not bad, f"{len(bad)} of {len(names)} channels-last cases differ\n" + _report(bad)
+    shim, _ = _layouts()
+    assert shim["cases"]["clfmt:clone:channels_last:nchw"]["stride"] == [60, 1, 15, 3]
+    print(f"CLFMT: {len(names)} of {len(names)} channels-last meta cases agree with upstream")
 
 
 def test_always_contiguous_meta_kernels_are_contiguous_on_every_input_layout():

@@ -171,6 +171,7 @@ if args["shim"]:
 
     back = model.to(D.npu, max_seq_len=16)
     out["same_object"] = back is model
+    out["rmsnorm_leaves"] = model.torchnative_offload.get("rmsnorm_leaves")
     out["unit"] = model.torchnative_offload["unit"]
     out["logits7"] = logits(7).float().tolist()
     out["logits11"] = logits(11).float().tolist()
@@ -426,6 +427,26 @@ def test_the_cache_program_prefills_once_then_decodes_one_token_per_step():
           f"{cache['counters']['delegate_calls']['XnnpackBackend']}")
 
 
+def test_every_rmsnorm_mean_runs_in_the_delegate():
+    """Issue #443: an RMSNorm's `pow(2).mean(-1) + eps` stayed on ExecuTorch's
+    portable kernels (XNNPACK takes `mean.dim` only on rank 4 over dims (2, 3),
+    and `add.Scalar` has no config), cutting every layer's delegate chain: 61
+    cuts in SmolLM2-135M. `.to(npu)` swaps each RMSNorm leaf, after a probe
+    shows it is one, for the same arithmetic as a `linear` with a `1/H` weight
+    and a tensor eps. Logit agreement is the other tests' job."""
+    if not _need_runtime():
+        return
+    rec = _side(True, "float32")
+    first, cache = rec["programs"][0], rec["cache"]
+    assert rec["rmsnorm_leaves"] == 2 * 4 + 1, rec["rmsnorm_leaves"]
+    for name, info in (("forward", first), ("cache", cache)):
+        left = info["left_outside_delegate"]
+        assert "aten.mean.dim" not in left, f"{name}: mean.dim left outside the delegate: {left}"
+        assert "aten.rsqrt.default" not in left, f"{name}: rsqrt left outside the delegate: {left}"
+    print(f"ok   etnpu: {rec['rmsnorm_leaves']} RMSNorm leaves swapped; no mean.dim outside the "
+          f"delegate ({first['delegated_subgraphs']} / {cache['delegated_subgraphs']} subgraphs)")
+
+
 def test_what_the_cache_path_does_not_do_is_refused_by_name():
     if not _need_runtime():
         return
@@ -590,6 +611,62 @@ def test_the_partitions_are_deepcopied_one_at_a_time_for_preprocess():
     worst = max(r["earlier_alive"] for r in got)
     assert worst <= 1, f"{worst} earlier partition copies alive while preprocessing the last"
     print(f"ok   etnpu: {n} partitions deepcopied one at a time (at most {worst} earlier copy alive)")
+
+
+def test_the_partition_merge_check_does_not_walk_each_closure_in_python():
+    """Issue #443: XNNPACK's group partitioner asked, for every external user of
+    two candidate partitions, `any(n in combined for n in downstreams_of(user))`,
+    a Python walk over each transitive closure: 57 of 354 profiled seconds of
+    SmolLM2-135M's lowering (host, 2026-12-09). The check is `isdisjoint`, which
+    reads two exact sets in C with their stored hashes. Sentinels in each
+    closure count Python-level hashing, which only the walk does; the merge
+    answers themselves must not change."""
+    if not _need_vendored_tree():
+        return
+    import torch
+    import torch.fx as fx
+
+    from torchnative._vendor.executorch.exir.backend.canonical_partitioners import (
+        group_partitioner as gp,
+    )
+
+    assert hasattr(torch._C, "_aten_implemented"), "the shim, not upstream"
+    hashed = [0]
+
+    class _Counted:
+        def __hash__(self):
+            hashed[0] += 1
+            return id(self)
+
+    g = fx.Graph()
+    x = g.placeholder("x")
+    a = g.call_function(torch.neg, (x,))
+    b = g.call_function(torch.relu, (a,))
+    c = g.call_function(torch.abs, (b,))
+    out = g.output(c)
+    pad = [_Counted() for _ in range(8)]
+    downstream = {n: set(ds) | set(pad) for n, ds in
+                  {x: {a, b, c, out}, a: {b, c, out}, b: {c, out}, c: {out}, out: set()}.items()}
+
+    class _Viewer:
+        def downstreams_of(self, node):
+            return downstream[node]
+
+    class _Partition:
+        def __init__(self, *nodes):
+            self.nodes = dict.fromkeys(nodes)
+
+    part = object.__new__(gp.GroupBasedPartitioner)
+    part.dependency_viewer = _Viewer()
+    by_id = {0: _Partition(a), 1: _Partition(c), 2: _Partition(b)}
+    # a and c around b: merging them would make b both after and before the merge.
+    assert part._can_merge_partitions(0, 1, by_id) is False
+    assert part._can_merge_partitions(0, 2, by_id) is True
+    hashed[0] = 0
+    part._can_merge_partitions(0, 1, by_id)
+    part._can_merge_partitions(0, 2, by_id)
+    assert hashed[0] == 0, f"each closure was walked in Python ({hashed[0]} element hashes)"
+    print("ok   etnpu: partition merge check reads each closure as a set (cycle still refused)")
 
 if __name__ == "__main__":
     failures = 0

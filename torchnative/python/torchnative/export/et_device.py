@@ -674,6 +674,100 @@ class ExecuTorchForward:
         return out
 
 
+def _rmsnorm_eps(mod):
+    for attr in ("variance_epsilon", "eps"):
+        val = getattr(mod, attr, None)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return float(val)
+    return None
+
+
+def _rmsnorm_refusal(mod, eps):
+    """`None` if the leaf computes `weight * f(x * rsqrt(mean(x^2, -1) + eps))`
+    (accumulated in float32), else why not. The same probe and tolerance as
+    `intelnpu._rmsnorm_refusal` (64 ulp of the weight's dtype times the scale,
+    and the probe must tell RMSNorm from a mean-subtracting LayerNorm)."""
+    import torch
+
+    w = mod.weight
+    if not w.dtype.is_floating_point:
+        return f"`weight` has dtype {w.dtype}"
+    if getattr(mod, "bias", None) is not None:
+        return "it has a `bias`"
+    hidden = int(w.shape[0])
+    probe = (torch.sin(torch.arange(6 * hidden, dtype=torch.float32) * 0.41 + 0.3)
+             * 1.5 + 0.5).reshape(2, 3, hidden).to(w.dtype)
+    try:
+        with torch.no_grad():
+            got = mod(probe)
+            pf = probe.to(torch.float32)
+            ref = (pf * torch.rsqrt(pf.pow(2).mean(-1, keepdim=True) + eps)).to(w.dtype) * w
+            c = pf - pf.mean(-1, keepdim=True)
+            ln = (c * torch.rsqrt(c.pow(2).mean(-1, keepdim=True) + eps)).to(w.dtype) * w
+    except Exception as exc:  # noqa: BLE001
+        return f"a probe call raised {type(exc).__name__}: {exc}"
+    if tuple(getattr(got, "shape", ())) != tuple(ref.shape):
+        return f"it returned shape {tuple(getattr(got, 'shape', ()))}, not {tuple(ref.shape)}"
+    tol = 64 * float(torch.finfo(w.dtype).eps) * max(float(ref.abs().max()), 1e-30)
+    if not float((ref - ln).abs().max()) > 10 * tol:
+        return "the probe cannot tell it from a mean-subtracting LayerNorm"
+    err = float((got.to(ref.dtype) - ref).abs().max())
+    if not err <= tol:
+        return f"it differs from x * rsqrt(mean(x^2) + eps) * weight by {err:.3e} (tolerance {tol:.3e})"
+    return None
+
+
+def _delegable_rmsnorm_forward(mod, eps):
+    """The leaf's arithmetic in ops XNNPACK's partitioner takes under a symbolic
+    sequence length.
+
+    Issue #443, measured on SmolLM2-135M (host, 2026-12-11): the leaf's
+    `pow(2).mean(-1, keepdim=True) + eps` left two cuts in every norm: XNNPACK
+    takes `mean.dim` only on rank 4 over dims (2, 3) (`MeanDimConfig`), and
+    `add.Scalar` has no XNNPACK config at all. A rank-4 view does not help,
+    because a reshape with a symbolic size is refused too (`ViewCopyConfig`).
+    So the mean of `x * x` over the last axis is a `linear` with a `[1, H]`
+    weight of `1/H`, and eps is a one-element tensor (`add.Tensor`). Both
+    constants are float32, as the leaf's own accumulation is."""
+    import torch
+
+    width = int(mod.weight.shape[0])
+    inv_width = torch.full((1, width), 1.0 / width, dtype=torch.float32)
+    eps_t = torch.tensor([eps], dtype=torch.float32)
+
+    def forward(hidden_states):
+        dtype = hidden_states.dtype
+        h = hidden_states.to(torch.float32)
+        var = torch.nn.functional.linear(h * h, inv_width)
+        return mod.weight * (h * torch.rsqrt(var + eps_t)).to(dtype)
+
+    return forward
+
+
+def _swap_rmsnorm_leaves(model):
+    """Give every RMSNorm leaf the delegable forward; return the names swapped.
+
+    A leaf qualifies by shape (no children, class name ending in `RMSNorm`, a
+    1-D `weight`, a float `variance_epsilon`/`eps`) and then by a probe that
+    it computes RMSNorm (`_rmsnorm_refusal`). The forward is set on the
+    instance, so parameters, `state_dict()` and the module tree are untouched;
+    a leaf the probe rejects keeps its own forward."""
+    swapped = []
+    for name, mod in model.named_modules():
+        # The root's forward becomes `ExecuTorchForward` itself.
+        if mod is model or list(mod.named_children()) or not type(mod).__name__.endswith("RMSNorm"):
+            continue
+        w = getattr(mod, "weight", None)
+        eps = _rmsnorm_eps(mod)
+        if w is None or not hasattr(w, "dim") or w.dim() != 1 or eps is None:
+            continue
+        if "forward" in mod.__dict__ or _rmsnorm_refusal(mod, eps) is not None:
+            continue
+        mod.forward = _delegable_rmsnorm_forward(mod, eps)
+        swapped.append(name)
+    return swapped
+
+
 def _compile_model(model, *, max_seq_len=None):
     """Swap `model.forward` for an `ExecuTorchForward`; return `(model, report)`.
 
@@ -700,5 +794,6 @@ def _compile_model(model, *, max_seq_len=None):
         "programs": [],
     }
     model.eval()
+    report["rmsnorm_leaves"] = len(_swap_rmsnorm_leaves(model))
     model.forward = ExecuTorchForward(model, report, max_seq_len)
     return model, report
