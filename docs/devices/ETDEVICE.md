@@ -163,4 +163,28 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
 - **Limits, refused by name.** Batch 1; no padding; consecutive positions; `max_seq_len` positions
   (the `.to(device.npu, max_seq_len=...)` value); no sliding-window layers (upstream's recipe
   swaps them for full layers, which is wrong past the window).
+- **Cache length and delegable attention (issue #443 step 4).** Options A2, B and C were the
+  leader's choice on 2026-12-11 among agent proposals; their forms are agent proposals, not the
+  owner's words. Measured on the host, SmolLM2-135M float32, 32/32 ids each time.
+  - *A2, a growing cache.* Every decode step attends over the whole cache, and the cache was
+    `max_position_embeddings` long (8192). It now starts at `INITIAL_CACHE_LEN` (512) or the first
+    doubling that holds the prefill. A step past its end drops the program, compiles one twice as
+    long (at most `max_seq_len`) and refills it with the sequence's earlier token ids in
+    `REFILL_CHUNK`-token calls. generate #2: 2.42 -> 25.68 tok/s.
+  - *B, attention.* While exporting, `ALL_ATTENTION_FUNCTIONS["sdpa"]` is a local override
+    (removed on exit) without repeat_kv's cache-sized `expand_copy`, the per-layer mask `where` and
+    `_safe_softmax`'s guard: KV heads expanded by a `linear` with a one-hot weight, the mask made
+    additive once, a plain softmax. Other cases go to upstream's function, counted in the report's
+    `attention`. generate #2: 25.68 -> 31.53 tok/s.
+  - *C, rotary embedding.* While exporting, each modeling module's `apply_rotary_pos_emb` is one
+    whose `rotate_half` is a `linear` with a signed permutation and whose cos and sin broadcast
+    without the unsqueeze (batch 1), only after a probe gives the original's answer exactly;
+    counted in `rope`. Cache program 244 -> 215 subgraphs; generate #2 31.53 -> 32.68 tok/s.
+  - *Found:* one constant feeding two nodes of one delegate subgraph makes exir's later
+    fake-tensor run of that delegate fail (`lifted_tensor_6` is not a buffer), so each use gets
+    its own constant.
+  - *Not removed:* reshapes with a symbolic length (242 `view_copy`), `torch.matmul`'s rank-4
+    broadcast `expand_copy` (124, query-sized), the KV write (`index_put`, 60) and the per-layer
+    cache bookkeeping. Options D (a static decode program) and E (the cache write in the
+    delegate) wait for a re-measurement.
 
