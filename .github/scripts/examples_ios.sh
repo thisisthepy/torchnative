@@ -7,7 +7,7 @@
 # that job installed. Its exit code is the step's: 0 only for a COMMON_TASK line whose ids agree with
 # upstream's reference.json.
 #
-# The toolchain plugin (1.0.0-alpha) and python-multiplatform (3.15.0-alpha03) are not on Maven Central
+# The toolchain plugin (1.0.0-alpha) and python-multiplatform (3.15.0) are not on Maven Central
 # yet, so pypackpack, toolchain and python-multiplatform are checked out at develop under .ci/ and
 # published to mavenLocal first (leader, 2026-11-27), and their SHAs are printed. The .ci/ is under the
 # runner's temp, not the repository root, which takes no new top-level entry (AGENTS.md section 2).
@@ -33,6 +33,8 @@ for name in pypackpack toolchain python-multiplatform; do
     git clone --quiet --depth 1 --branch develop "https://github.com/thisisthepy/$name" "$ci/$name"
     echo "$name develop $(git -C "$ci/$name" rev-parse HEAD)"
 done
+# The examples must ask for the version python-multiplatform's develop publishes (run 48639743677).
+python .github/scripts/examples_pin.py "$ci/python-multiplatform" examples/android examples/ios
 (cd "$ci/pypackpack" && ./gradlew :packpack:publishToMavenLocal --console=plain)
 (cd "$ci/toolchain" && ./gradlew :toolchain:publishToMavenLocal --console=plain)
 (cd "$ci/python-multiplatform" && ./gradlew \
