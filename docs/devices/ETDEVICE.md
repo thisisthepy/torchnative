@@ -197,4 +197,9 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
     decode method beside a symbolic prefill would also need both methods to share one KV arena,
     which `executorch_rt` does not do (it allocates each method's planned memory at load_method).
     What would move decode speed is fewer weight bytes per token (agent proposal, not confirmed).
+  - *Device rerun harness.* `scripts/devices/etnpu_stages.py` measures the stages of the Flip4
+    table of 2026-11-30 (issue #443, comment 7264281338): seconds, RSS before, at its peak and
+    after, and MemAvailable per stage, both generates against the reference ids, and the report's
+    cache fields. The script behind that table was a scratch file and is gone; this one runs on the
+    host too (no /proc there, so only the high-water mark), checked on 2026-12-11: EXIT=0, 32/32 ids.
 
