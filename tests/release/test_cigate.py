@@ -315,6 +315,98 @@ def test_the_ios_example_step_has_a_pinned_uv_before_it_publishes_to_maven_local
     assert not re.search(r"pip install\b.*\buv\b", script), "the script installs its own unpinned uv"
 
 
+EXAMPLES_PIN = REPO / ".github" / "scripts" / "examples_pin.py"
+EXAMPLES = (REPO / "examples" / "android", REPO / "examples" / "ios")
+
+
+def _pin_fixture(tmp, python_version, suffix, pin, gate):
+    pm = pathlib.Path(tmp) / "python-multiplatform"
+    pm.mkdir()
+    (pm / "gradle.properties").write_text(
+        f"pythonVersion={python_version}\nlibraryVersionSuffix={suffix}\n")
+    ex = pathlib.Path(tmp) / "example"
+    (ex / "gradle").mkdir(parents=True)
+    (ex / "gradle" / "libs.versions.toml").write_text(
+        f'[versions]\npython-multiplatform = "{pin}"\ntoolchain = "1.0.0-alpha"\n')
+    (ex / "gradle.properties").write_text(
+        "kotlin.code.style=official\n" + (f"typedpython.gate={gate}\n" if gate is not None else ""))
+    return pm, ex
+
+
+def _run_pin(pm, *examples):
+    return subprocess.run([sys.executable, str(EXAMPLES_PIN), str(pm), *map(str, examples)],
+                          capture_output=True, text=True)
+
+
+def test_the_examples_pin_check_refuses_a_version_python_multiplatform_does_not_publish():
+    """Run 48639743677 (#484's CI, 2026-12-11): python-multiplatform develop moved from
+    3.15.0-alpha03 to the stable 3.15.0 (its ce30c131, #377), the step published 3.15.0 to
+    mavenLocal, and examples/ios still asked for 3.15.0-alpha03; Gradle said only "plugin was not
+    found", 20 minutes into the step. `examples_pin.py` compares each example's pin with the
+    version the checkout publishes (`pythonVersion`, plus `-libraryVersionSuffix` when that is not
+    empty), and the toolchain plugin's `typedpython.gate` with the same version (the toolchain's
+    default gate is a separate constant that moves on its own), and refuses by name.
+
+    Able to fail: ignore the suffix rule, skip the gate, or exit 0 on a mismatch, and one case
+    below is red. What it cannot see: whether that version builds; the step is that check.
+    """
+    gate = "org.thisisthepy:python-multiplatform-ksp:"
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0-alpha03", gate + "3.15.0-alpha03")
+        r = _run_pin(pm, ex)
+        assert r.returncode != 0, r.stdout
+        assert "3.15.0-alpha03" in r.stderr and "'3.15.0'" in r.stderr, r.stderr
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, ex = _pin_fixture(tmp, "3.15.0", "alpha03", "3.15.0-alpha03", gate + "3.15.0-alpha03")
+        r = _run_pin(pm, ex)
+        assert r.returncode == 0, r.stderr
+        assert "3.15.0-alpha03" in r.stdout, r.stdout
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate + "3.15.0-alpha03")
+        r = _run_pin(pm, ex)
+        assert r.returncode != 0 and "typedpython.gate" in r.stderr, (r.returncode, r.stderr)
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", None)
+        r = _run_pin(pm, ex)
+        assert r.returncode != 0 and "typedpython.gate" in r.stderr, (r.returncode, r.stderr)
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate + "3.15.0")
+        r = _run_pin(pm, ex)
+        assert r.returncode == 0, r.stderr
+
+
+def test_the_ios_example_checks_the_pins_before_it_publishes_and_the_examples_agree():
+    """The pin check runs right after the three checkouts and before the first Gradle publish,
+    on both examples, so a version mismatch stops the step in seconds by name. Both examples pin
+    the same python-multiplatform version, and each sets `typedpython.gate` to that version's
+    python-multiplatform-ksp (run 48639743677).
+
+    Able to fail: drop the call, move it after a publish, check one example only, or let the two
+    pins or a gate drift apart, and one assertion is red. What it cannot see: which version
+    python-multiplatform develop publishes today; the step's check is that.
+    """
+    import re
+    script = EXAMPLES_IOS.read_text()
+    lines = script.splitlines()
+    call = [i for i, line in enumerate(lines) if "examples_pin.py" in line and not line.lstrip().startswith("#")]
+    assert len(call) == 1, call
+    assert '"$ci/python-multiplatform"' in lines[call[0]], lines[call[0]]
+    for ex in ("examples/android", "examples/ios"):
+        assert ex in lines[call[0]], (ex, lines[call[0]])
+    clone = max(i for i, line in enumerate(lines) if "git clone" in line)
+    gradle = min(i for i, line in enumerate(lines) if "./gradlew" in line)
+    assert clone < call[0] < gradle, (clone, call[0], gradle)
+    pins = set()
+    for ex in EXAMPLES:
+        toml = (ex / "gradle" / "libs.versions.toml").read_text()
+        pin = re.search(r'^python-multiplatform = "([^"]+)"$', toml, re.M).group(1)
+        pins.add(pin)
+        props = (ex / "gradle.properties").read_text()
+        gate = re.findall(r"^typedpython\.gate=(.*)$", props, re.M)
+        assert gate == [f"org.thisisthepy:python-multiplatform-ksp:{pin}"], (ex.name, gate, pin)
+    assert len(pins) == 1, pins
+
+
 def test_the_ios_example_skips_the_global_deps_dlopen_before_importing_torch():
     """In the app, python-multiplatform's install-python.sh moves every `.so` into
     `Frameworks/` and leaves a `.fwork` placeholder, so upstream's `_load_global_deps()`
