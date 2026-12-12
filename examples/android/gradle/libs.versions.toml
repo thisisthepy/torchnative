@@ -11,9 +11,10 @@ kotlin = "2.4.20-Beta2"
 # python-multiplatform's library and bindings plugin share one version: the one its develop
 # publishes (pythonVersion, plus -libraryVersionSuffix when not empty), which is 3.15.0 since
 # python-multiplatform #377. gradle.properties' typedpython.gate names the same version;
-# .github/scripts/examples_pin.py checks both in CI.
+# .github/scripts/examples_pin.py checks both in CI, and `toolchain` against toolchain develop's
+# toolchainVersion (1.0.0 since toolchain #159).
 python-multiplatform = "3.15.0"
-toolchain = "1.0.0-alpha"
+toolchain = "1.0.0"
 
 [libraries]
 python-multiplatform = { module = "org.thisisthepy:python-multiplatform", version.ref = "python-multiplatform" }
