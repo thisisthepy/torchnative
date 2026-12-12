@@ -246,6 +246,78 @@ def _graph_report(ep):
     return delegated, left
 
 
+def _delegable_shapes(counts):
+    """A pass for the edge program: shapes written so the delegate takes them (issue #443).
+
+    With a symbolic sequence length, two kinds of node kept most of each layer
+    outside the delegate and cut it into seven delegates (SmolLM2-135M: 213
+    delegates, 240 `view_copy` and 120 `expand_copy` on portable kernels):
+
+    - a `view_copy` whose shape names the symbolic length. XNNPACK's reshape
+      takes one inferred dimension, so where exactly one dimension of the
+      result is symbolic the shape is rewritten with that one as -1 and the
+      others as the integers the result already has. A reshape keeps the number
+      of elements, so the inferred dimension is the symbolic one.
+    - an `expand_copy` to the shape its input already has (`torch.matmul`'s
+      broadcast of two operands of equal batch shape), which is removed.
+
+    `counts` receives how many of each were rewritten."""
+    import torch
+
+    from torchnative._vendor.executorch.exir.dialects._ops import ops as exir_ops
+    from torchnative._vendor.executorch.exir.pass_base import PassResult
+
+    view = exir_ops.edge.aten.view_copy.default
+    expand = exir_ops.edge.aten.expand_copy.default
+
+    def static(d):
+        # An inferred dimension of a symbolic view is a SymInt holding a number.
+        return d if isinstance(d, int) else d.node.maybe_as_int()
+
+    def same(a, b):
+        x, y = static(a), static(b)
+        if x is not None or y is not None:
+            return x == y
+        return a is b or a.node.expr == b.node.expr
+
+    def run(graph_module):
+        modified = False
+        for node in list(graph_module.graph.nodes):
+            if node.op != "call_function" or node.target not in (view, expand):
+                continue
+            val = node.meta.get("val")
+            if not isinstance(val, torch.Tensor):
+                continue
+            shape = tuple(val.shape)
+            if node.target is view:
+                if all(isinstance(d, int) for d in node.args[1]):
+                    continue
+                dims = [static(d) for d in shape]
+                if dims.count(None) != 1 or any(d is not None and d <= 0 for d in dims):
+                    continue
+                node.args = (node.args[0], [-1 if d is None else d for d in dims])
+                counts["view_copy"] = counts.get("view_copy", 0) + 1
+                modified = True
+            else:
+                source = node.args[0]
+                given = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+                if not isinstance(given, torch.Tensor) or given.dtype != val.dtype:
+                    continue
+                before = tuple(given.shape)
+                if len(before) != len(shape) or not all(same(a, b) for a, b in zip(before, shape)):
+                    continue
+                node.replace_all_uses_with(source)
+                graph_module.graph.erase_node(node)
+                counts["expand_copy"] = counts.get("expand_copy", 0) + 1
+                modified = True
+        if modified:
+            graph_module.graph.eliminate_dead_code()
+            graph_module.recompile()
+        return PassResult(graph_module, modified)
+
+    return run
+
+
 def _emit_and_load(hand):
     """Serialise the lowered program into the runtime and load it there.
 
@@ -317,7 +389,9 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
         ep = _export(model, (attention, rope), bound, sample)
     # Read before lowering, which runs its own passes over the program.
     metas = _guards(ep, leaves, tensor_pos)
-    edge = exir.to_edge_transform_and_lower(ep, partitioner=[XnnpackPartitioner()])
+    reshaped = {}
+    edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
+                                            partitioner=[XnnpackPartitioner()])
     delegated, left = _graph_report(edge.exported_program())
     if delegated == 0:
         raise ExecuTorchUnsupported(
@@ -339,6 +413,7 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
         "export_refusal": export_refusal,
         "attention": attention,
         "rope": rope,
+        "reshaped": reshaped,
         "program_bytes": nbytes,
         # Read after load_method: what the delegate packed and gave back (#443).
         "released_bytes": prog.released_bytes,
@@ -426,7 +501,9 @@ def _lower_cache(model, forward, max_cache_len):
         attention, rope = {}, {}
         ep = _export(model, (attention, rope), wrapped, (), sample, strict=False,
                                  dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}})
-    edge = exir.to_edge_transform_and_lower(ep, partitioner=[XnnpackPartitioner()])
+    reshaped = {}
+    edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
+                                            partitioner=[XnnpackPartitioner()])
     lowered = edge.exported_program()
     delegated, left = _graph_report(lowered)
     if delegated == 0:
@@ -458,6 +535,7 @@ def _lower_cache(model, forward, max_cache_len):
         "max_cache_len": max_cache_len,
         "attention": attention,
         "rope": rope,
+        "reshaped": reshaped,
         "program_bytes": nbytes,
         # Read after load_method: what the delegate packed and gave back (#443).
         "released_bytes": prog.released_bytes,
