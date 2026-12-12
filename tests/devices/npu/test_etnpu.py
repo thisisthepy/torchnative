@@ -672,7 +672,7 @@ def test_the_lowering_stages_are_released_before_the_method_is_loaded():
         mod(*args)   # fills the output record `_bound_module` keeps
         return _EP("exported")
 
-    def fake_lower(ep, partitioner=None, transform_passes=None):
+    def fake_lower(ep, partitioner=None, transform_passes=None, compile_config=None):
         return _Edge("edge")
 
     def no_load(buf):

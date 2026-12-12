@@ -246,6 +246,21 @@ def _graph_report(ep):
     return delegated, left
 
 
+def _edge_config():
+    """XNNPACK's own edge configuration (issue #443).
+
+    exir's default checks the edge program's operator dtypes by running every
+    node again, after each pass of each delegate's preprocess: 168 of 838
+    samples of the Flip4's lowering. The backend's recipe
+    (`get_xnnpack_edge_compile_config`) turns that check off; an operator the
+    runtime cannot run is still refused, by name, when the method is loaded."""
+    from torchnative._vendor.executorch.backends.xnnpack.utils.configs import (
+        get_xnnpack_edge_compile_config,
+    )
+
+    return get_xnnpack_edge_compile_config()
+
+
 def _delegable_shapes(counts):
     """A pass for the edge program: shapes written so the delegate takes them (issue #443).
 
@@ -259,7 +274,10 @@ def _delegable_shapes(counts):
       others as the integers the result already has. A reshape keeps the number
       of elements, so the inferred dimension is the symbolic one.
     - an `expand_copy` to the shape its input already has (`torch.matmul`'s
-      broadcast of two operands of equal batch shape), which is removed.
+      broadcast of two operands of equal batch shape), which is removed. This
+      is what XNNPACK's own `RemoveNoopExpandCopyPass` does, compared here
+      dimension by dimension without evaluating a symbol (that pass compares
+      the shapes with `==`, which asks the shape environment).
 
     `counts` receives how many of each were rewritten."""
     import torch
@@ -391,7 +409,8 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
     metas = _guards(ep, leaves, tensor_pos)
     reshaped = {}
     edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
-                                            partitioner=[XnnpackPartitioner()])
+                                            partitioner=[XnnpackPartitioner()],
+                                            compile_config=_edge_config())
     delegated, left = _graph_report(edge.exported_program())
     if delegated == 0:
         raise ExecuTorchUnsupported(
@@ -503,7 +522,8 @@ def _lower_cache(model, forward, max_cache_len):
                                  dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}})
     reshaped = {}
     edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
-                                            partitioner=[XnnpackPartitioner()])
+                                            partitioner=[XnnpackPartitioner()],
+                                            compile_config=_edge_config())
     lowered = edge.exported_program()
     delegated, left = _graph_report(lowered)
     if delegated == 0:
