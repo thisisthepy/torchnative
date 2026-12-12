@@ -237,6 +237,10 @@ gate_phase() {
     gate_phase_t0=$gate_phase_now
 }
 
+# The candle forks are not in the tree (issue #498); cargo needs them on disk.
+sh "$repo_root/scripts/vendor/vendor_candle.sh"
+gate_phase "candle forks"
+
 # Unquoted on purpose: empty, or the two words `--features <list>`.
 cargo build --release $shim_features
 gate_phase "cargo build"

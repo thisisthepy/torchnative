@@ -678,6 +678,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The candle forks are not in the tree (issue #498): they are crates.io
+      # 0.11.0 plus the patches in torchnative/rust/vendor, and every cargo
+      # call needs them on disk because [patch.crates-io] names their paths.
+      - name: materialise the candle forks
+        shell: bash
+        run: sh scripts/vendor/vendor_candle.sh
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}

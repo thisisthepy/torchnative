@@ -1,0 +1,4 @@
+# The patches are applied to crates.io sources that carry LF. A Windows
+# checkout with core.autocrlf would rewrite them to CRLF and `git apply`
+# then refuses every hunk (run 48984032774, gate (windows, MSVC)).
+*.patch -text
