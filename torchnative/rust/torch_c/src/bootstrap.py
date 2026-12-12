@@ -11791,8 +11791,13 @@ def _install_library(module, schemas) -> None:
             #
             # Knowing an op's schema is not knowing how to run it: a defined
             # op with no live kernel still refuses by name at the door.
+            #
+            # The text is collapsed to single spaces first: upstream's parser
+            # skips whitespace, and a schema written over several lines
+            # (ExecuTorch's `backends/vulkan/custom_ops_lib.py`) used to fail
+            # the parse below and come back as the empty placeholder.
             try:
-                parsed = _Schema.parse(f"{self.ns}::{schema}")
+                parsed = _Schema.parse(f"{self.ns}::{' '.join(schema.split())}")
             except Exception:  # noqa: BLE001 -- a schema this cannot parse is
                 # not worth failing a registration over; the caller gets the
                 # same empty schema it got before.
