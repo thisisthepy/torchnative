@@ -163,4 +163,126 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
 - **Limits, refused by name.** Batch 1; no padding; consecutive positions; `max_seq_len` positions
   (the `.to(device.npu, max_seq_len=...)` value); no sliding-window layers (upstream's recipe
   swaps them for full layers, which is wrong past the window).
+- **Cache length and delegable attention (issue #443 step 4).** Options A2, B and C were the
+  leader's choice on 2026-12-11 among agent proposals; their forms are agent proposals, not the
+  owner's words. Measured on the host, SmolLM2-135M float32, 32/32 ids each time.
+  - *A2, a growing cache.* Every decode step attends over the whole cache, and the cache was
+    `max_position_embeddings` long (8192). It now starts at `INITIAL_CACHE_LEN` (512) or the first
+    doubling that holds the prefill. A step past its end drops the program, compiles one twice as
+    long (at most `max_seq_len`) and refills it with the sequence's earlier token ids in
+    `REFILL_CHUNK`-token calls. generate #2: 2.42 -> 25.68 tok/s.
+  - *B, attention.* While exporting, `ALL_ATTENTION_FUNCTIONS["sdpa"]` is a local override
+    (removed on exit) without repeat_kv's cache-sized `expand_copy`, the per-layer mask `where` and
+    `_safe_softmax`'s guard: KV heads expanded by a `linear` with a one-hot weight, the mask made
+    additive once, a plain softmax. Other cases go to upstream's function, counted in the report's
+    `attention`. generate #2: 25.68 -> 31.53 tok/s.
+  - *C, rotary embedding.* While exporting, each modeling module's `apply_rotary_pos_emb` is one
+    whose `rotate_half` is a `linear` with a signed permutation and whose cos and sin broadcast
+    without the unsqueeze (batch 1), only after a probe gives the original's answer exactly;
+    counted in `rope`. Cache program 244 -> 215 subgraphs; generate #2 31.53 -> 32.68 tok/s.
+  - *Found:* one constant feeding two nodes of one delegate subgraph makes exir's later
+    fake-tensor run of that delegate fail (`lifted_tensor_6` is not a buffer), so each use gets
+    its own constant.
+  - *Not removed:* the KV write (`index_put`, 60) and the per-layer cache bookkeeping. The
+    reshapes with a symbolic length (242 `view_copy`) and `torch.matmul`'s rank-4 broadcast
+    `expand_copy` (124) were on this list until step 6 below. Option E (the cache write in the delegate, a newly vendored kernel) is on
+    hold (leader, 2026-12-11).
+  - *D, a static decode program: measured, not built* (leader's choice D1 on 2026-12-11, among
+    agent proposals). Probe: the cache program exported with a static length of 1 (the prompt fed
+    one token per call) against today's symbolic one, the same greedy loop, load 1.4-1.8:
+    subgraphs 95 against 215, ops outside the delegate 356 against 600, first call (lowering and
+    prefill) 58.5 s against 92.3 s, decode 28.54 ms against 29.02 ms per token, a 5-token prompt
+    0.143 s against 0.034 s. Decode does not get faster: about 29 ms per token for 540 MB of float32
+    weights is about 18.6 GB/s, so decode is bound by reading the weights, not by the cuts. A static
+    decode method beside a symbolic prefill would also need both methods to share one KV arena,
+    which `executorch_rt` does not do (it allocates each method's planned memory at load_method).
+    What would move decode speed is fewer weight bytes per token (agent proposal, not confirmed).
+- **First-call memory (issue #443 step 5).** Agent's analysis and fixes, measured on the Flip4
+  (SM-F721N, CPython 3.15.0t, SmolLM2-135M float32, 32 new tokens, adb launcher, 2026-12-12); both
+  generates gave the reference's 32 ids in every row.
+  - *Cause.* The free-threaded build's allocator (mimalloc) does not give freed memory back to the
+    system on the phone: 600 MB of `bytes`, deleted and collected, stayed resident whatever their
+    size class. So everything the lowering made as Python `bytes` stayed under the native
+    allocations that followed. At the 3648 MB peak, 1894 MB was the Python heap and 1734 MB native.
+  - *The program is serialised into the runtime.* `torch._C._et_serialize_pte_load` writes it once,
+    into the buffer the loaded program owns (`et_serialize.loading_into_runtime`). It was a 622 MiB
+    `bytes` that `torch._C._et_load` then copied. The buffer is a `calloc`, so its pages are resident
+    only as they are written.
+  - *Packed weights are released.* The shim's loader gives the pages of each delegate segment and
+    named-data range back to the system (`madvise`) once the delegates have loaded and freed it as
+    often as they will, counted from the program (`tn_et.cpp`, `plan_releases`). XNNPACK packs its
+    weights into its own memory during `load_method`, so until then they were resident twice. The
+    report's `released_bytes` is what went back: 537,067,520 of 652,299,776 bytes. A method of such
+    a program loads once; a second load is refused by name (`EtInvalidState`).
+  - *Delegated weights are read in place.* XNNPACK's preprocess hands the named-data store an
+    `et_serialize.TensorBytes` (the tensor's storage behind the buffer protocol) where it copied
+    the weight into `bytes` twice. The serializer releases each one as its segment is copied. The
+    shim's `untyped_storage()` is a copy on every call, so it is asked once and not kept.
+  - *Result.*
+
+    | state | VmHWM | resident after the first call | lowest MemAvailable | Python heap, most |
+    |---|---|---|---|---|
+    | develop 484f050e | 3653 MB | 3413 MB | 769 MB | 1894 MB |
+    | program into the runtime, packed weights released | 2956 MB | 2797 MB | 1692 MB | 1425 MB |
+    | and weights in place, buffer from `calloc` | 2520 MB | 2263 MB | 1868 MB | 879 MB |
+
+  - *Not done.* The Python heap still holds what the lowering freed (about 880 MB resident, of
+    which the imports and the model's loader are about 400 MB). `MIMALLOC_PURGE_DELAY=0` set before
+    the interpreter starts, plus one large allocation after the frees, returned all of it in a
+    probe (1632 to 81 MB); alone, in a full run, it changed nothing (3725 MB). It is an
+    environment variable of the app or launcher, not something torchnative can set.
+- **First-call time and partial delegation (issue #443 step 6).** Agent's analysis and fixes,
+  from a stack sampler on the Flip4 (0.25 s, main thread) and cProfile on the host, 2026-12-12.
+  Same task as step 5; both generates gave the reference's 32 ids in every row.
+  - *Graph text nobody reads.* Two XNNPACK passes built `print_readable()` of each delegate's graph
+    as the argument of a `logger.debug`, four times per delegate. Under the shim on Android that
+    text's code path also retries an import that fails (`torch.distributed`) for every node: 22%
+    of the samples, and 1 s on the host. The calls are now behind `isEnabledFor(DEBUG)`.
+  - *One sort per partition.* exir called `legalize_graph` after each partition: a copy of every
+    node of the whole graph and a recompile, 215 times (20% of the samples).
+    `legalize_graph_in_place` computes the same order with the same queue and moves the nodes; the
+    module is recompiled once.
+  - *Shapes the delegate takes* (`et_device._delegable_shapes`, a pass before the partitioner). A
+    `view_copy` whose result has exactly one symbolic dimension gets that one as -1 and the others
+    as integers (XNNPACK's reshape takes one inferred dimension; the partitioner refuses a
+    symbolic one). An `expand_copy` to the shape its input already has is removed, compared
+    without evaluating a symbol. Delegates 213 to 34 (one per layer boundary, cut by the KV
+    write), ops on portable kernels 594 to 233. The report's `reshaped` counts both.
+  - *The hint call is cached.* A fake-tensor call with symbolic inputs ran its kernel on the hints
+    every time; it now goes through the fake-tensor cache like a call without symbols (143,601
+    hits, 477 misses in this lowering).
+  - *XNNPACK's edge configuration.* exir's default runs every node again to check operator dtypes
+    after each pass of each delegate (20% of the samples). The lowering now passes the backend's
+    own `get_xnnpack_edge_compile_config()`, which turns that off.
+  - *Provenance shared.* torch.fx gives each node a pass creates a `NodeSource` with a deep copy
+    of its origin's chain, and exir's passes rebuild every node, so the chains grow by a link per
+    pass and are copied again by the next (15% of the samples). While lowering, the copy is the
+    object itself (`et_device._shared_provenance`); a `NodeSource` is not changed after it is
+    made.
+  - *Byte for byte.* All but the shapes pass leave the emitted program's sha256 unchanged (host:
+    `2874c7b7...` before and after the first two, `5497582c...` before and after the last three).
+  - *Result.*
+
+    | state | first call | generate #2 | VmHWM | delegates | ops outside |
+    |---|---|---|---|---|---|
+    | step 5 | 523 s | 17.5 tokens/s | 2520 MB | 213 | 594 |
+    | graph text and sort | 262 s | 19.2 tokens/s | 2340 MB | 213 | 594 |
+    | and the shapes pass | 259 s | 24.5 tokens/s | 2311 MB | 34 | 233 |
+    | and the cached hint call | 237 s | 24.5 tokens/s | 2311 MB | 34 | 233 |
+    | and XNNPACK's edge configuration | 197.5 s | 24.4 tokens/s | 2300 MB | 34 | 233 |
+    | and the provenance shared | 185.8 s | 23.9 tokens/s | 2300 MB | 34 | 233 |
+
+    Single runs, the phone idle (load under 1.0).
+  - *Where the 186 s go now* (sampler, before the provenance change): XNNPACK's preprocess runs
+    17 passes over each delegate and each rebuilds every node (41%); `run_decompositions` (23%);
+    inside both, `linear` on fake tensors is decomposed in Python by the shim's
+    CompositeImplicitAutograd body every time (21%).
+  - *Left outside the delegate:* the KV write (`index_put`, 60), the cache-length bookkeeping
+    (`select_copy`, `copy`, `add.Scalar`, 90), the positions (`arange`, `add.Tensor`, 65), and
+    the mask and embedding at the head.
+  - *Device rerun harness.* `scripts/devices/etnpu_stages.py` measures the stages of the Flip4
+    table of 2026-11-30 (issue #443, comment 7264281338): seconds, RSS before, at its peak and
+    after, and MemAvailable per stage, both generates against the reference ids, and the report's
+    cache fields. The script behind that table was a scratch file and is gone; this one runs on the
+    host too (no /proc there, so only the high-water mark), checked on 2026-12-11: EXIT=0, 32/32 ids.
 

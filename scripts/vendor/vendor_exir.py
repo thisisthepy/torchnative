@@ -193,6 +193,54 @@ PATCHES = [
      '    method_to_partitioned_program = {\n        method_name: [\n            # perform deep copy here in case backends change graph inside preprocess method\n            copy.deepcopy(node.meta["submodule_program"])\n            for node in call_submodule_nodes\n        ]\n        for method_name, call_submodule_nodes in method_to_submodules_nodes.items()\n    }\n',
      '    method_to_partitioned_program = {\n        # perform deep copy here in case backends change graph inside preprocess method\n        # torchnative (#443): one partition at a time, as preprocess reads it\n        method_name: _DeepcopyOnRead(call_submodule_nodes)\n        for method_name, call_submodule_nodes in method_to_submodules_nodes.items()\n    }\n',
      1),
+    # Issue #443: XNNPACK's preprocess copied each delegated weight into a
+    # Python bytes twice (once to hash it, once for the named-data store): 540
+    # MB of bytes for SmolLM2-135M float32, which the free-threaded build's
+    # allocator kept resident on the Flip4 after they were freed. The store
+    # now holds `TensorBytes`, the tensor's storage read in place.
+    ("backends/xnnpack/operators/node_visitor.py",
+     '        size = const_val.untyped_storage().nbytes()\n        array_type = ctypes.c_char * size\n        array = ctypes.cast(\n            const_val.untyped_storage().data_ptr(),\n            ctypes.POINTER(array_type),\n        ).contents\n\n        check_or_raise(\n            size > 0,\n            f"Serializing constant data node {tensor} but tensor value has no bytes",\n        )\n        sha256_hash = hashlib.sha256(bytes(array))\n        named_key = sha256_hash.hexdigest()\n\n        size = const_val.untyped_storage().nbytes()\n',
+     '        # torchnative (#443): the weight is read where the tensor holds it,\n        # not copied into bytes (twice: once to hash, once to keep), and its\n        # storage is asked for once (the shim\'s is a snapshot on every call).\n        from torchnative.export.et_serialize import TensorBytes\n\n        array = TensorBytes(const_val)\n        size = len(array)\n\n        check_or_raise(\n            size > 0,\n            f"Serializing constant data node {tensor} but tensor value has no bytes",\n        )\n        sha256_hash = hashlib.sha256(array)\n        named_key = sha256_hash.hexdigest()\n\n',
+     1),
+    ("backends/xnnpack/operators/node_visitor.py",
+     '        self._named_data_store.add_named_data(\n            named_key,\n            bytes(array),\n            alignment=CONSTANT_TENSOR_ALIGNMENT,\n',
+     '        self._named_data_store.add_named_data(\n            named_key,\n            array,  # torchnative (#443)\n            alignment=CONSTANT_TENSOR_ALIGNMENT,\n',
+     1),
+    # Issue #443, the first call's time on the Flip4 (profiled 2026-12-12). Two XNNPACK
+    # passes built the readable text of every delegate's graph as the argument of
+    # a logger.debug nobody reads, four times per delegate. Under the shim on
+    # Android that text's code path also retries an import that fails
+    # (torch.distributed) for every node: 22% of the samples.
+    ('backends/xnnpack/_passes/convert_to_sdpa.py',
+     '        logger.debug(graph_module.print_readable(print_output=False))\n',
+     '        if logger.isEnabledFor(logging.DEBUG):  # torchnative (#443)\n            logger.debug(graph_module.print_readable(print_output=False))\n',
+     2),
+    ('backends/xnnpack/_passes/convert_to_linear.py',
+     '        logger.debug(graph_module.print_readable(print_output=False))\n',
+     '        if logger.isEnabledFor(logging.DEBUG):  # torchnative (#443)\n            logger.debug(graph_module.print_readable(print_output=False))\n',
+     2),
+    # Issue #443: exir sorted the whole graph after every partition with a copy
+    # of every node and a recompile (20% of the Flip4's samples).
+    # `legalize_graph_in_place` (in `_torchnative.py`) gives the same order by
+    # moving the nodes, and the module is recompiled once after the last one.
+    ('exir/lowered_backend_module.py',
+     '    if not skip_legalize_graph:\n        legalize_graph(gm)\n',
+     '    if not skip_legalize_graph:\n        # torchnative (#443): the same order, with the nodes moved and not copied\n        from torchnative._vendor.executorch._torchnative import legalize_graph_in_place\n\n        legalize_graph_in_place(gm)\n',
+     1),
+    ('exir/backend/backend_api.py',
+     '    created_submodule_nodes = {key: [] for key in backend_id_to_submodule_name.keys()}\n',
+     '    # torchnative (#443): legalize_graph recompiled after every partition; once is enough\n    tagged_graph_module.recompile()\n\n    created_submodule_nodes = {key: [] for key in backend_id_to_submodule_name.keys()}\n',
+     1),
+    # Issue #443: the XNNPACK group partitioner walked each external user's
+    # transitive closure in Python to look for the merged partition; that walk
+    # was 57 of 354 profiled seconds of SmolLM2-135M's lowering (host,
+    # 2026-12-09). `set.isdisjoint` gives the same answer, read in C, and the
+    # emitted program is byte for byte the same (sha256 measured equal).
+    ("exir/backend/canonical_partitioners/group_partitioner.py",
+     "            if any(n in combined_nodes for n in downstream_nodes):\n",
+     "            # torchnative (#443): a C-level set test, not a Python walk of the closure\n"
+     "            if not combined_nodes.isdisjoint(downstream_nodes):\n",
+     1),
     ("exir/program/_program.py",
      f"    from {P}.devtools.etrecord import ETRecord\n"
      "\n"
@@ -295,6 +343,62 @@ def serialize_xnnpack_binary(xnnpack_graph, constant_data_bytes):
 def etrecord_refused():
     raise NotImplementedError(
         "ETRecord: executorch.devtools is not part of torchnative's vendored exir (issue #423, R5-V)")
+
+
+def legalize_graph_in_place(gm):
+    """`torch.fx.passes.tools_common.legalize_graph`'s order, without its copy (issue #443).
+
+    Upstream's function builds a new graph with a copy of every node and gives
+    it to the module, which recompiles. exir calls it once per partition, on
+    the whole graph: 215 times over about 5000 nodes for SmolLM2-135M. This
+    computes the same order with the same queue and moves the nodes to it. Each
+    node's users are then put in that order too, as the copy's would be, since
+    the next call's order depends on it. The program emitted is byte for byte
+    the same."""
+    import collections
+    import operator
+
+    prioritized = [
+        operator.add, operator.mul, operator.sub, operator.floordiv, operator.truediv, operator.mod,
+        operator.le, operator.lt, operator.ge, operator.gt, operator.eq, operator.ne,
+        torch.ops.aten.sym_constrain_range.default,
+        torch.ops.aten.sym_constrain_range_for_size.default,
+        torch.ops.aten._assert_async.msg,
+        torch.ops.aten.scalar_tensor.default,
+        torch.ops.aten._assert_scalar.default,
+    ]
+    graph = gm.graph
+    nodes = list(graph.nodes)
+    indeg = dict.fromkeys(nodes, 0)
+    for node in nodes:
+        for user in node.users:
+            indeg[user] += 1
+    queue = collections.deque(node for node in nodes if indeg[node] == 0)
+    order = []
+    while queue:
+        cur = queue.popleft()
+        order.append(cur)
+        for user in cur.users:
+            indeg[user] -= 1
+            if indeg[user] == 0:
+                if user.op == "call_function" and user.target in prioritized:
+                    queue.appendleft(user)
+                else:
+                    queue.append(user)
+    if len(order) < len(nodes):
+        raise RuntimeError(
+            f"Input graph has cycles, unable to add {[node for node in indeg if indeg[node] != 0]}")
+    position = {}
+    root = graph._root
+    for index, node in enumerate(order):
+        root.prepend(node)
+        position[node] = index
+    for node in order:
+        if len(node.users) > 1:
+            users = sorted(node.users, key=position.__getitem__)
+            node.users.clear()
+            node.users.update(dict.fromkeys(users))
+    return gm
 '''
 
 SERIALIZE_INIT = f'''"""exir's `_serialize` package, as torchnative vendors it (issue #423, R5-V).

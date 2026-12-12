@@ -42,6 +42,7 @@ mod et_pte;
 mod et_serialize;
 mod flash;
 mod functional;
+mod fx;
 mod info;
 mod layout;
 mod libcxx_sort;
@@ -765,6 +766,9 @@ fn _C(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_frombuffer, m)?)?;
     m.add_function(wrap_pyfunction!(_asarray, m)?)?;
     m.add_function(wrap_pyfunction!(_shim_target, m)?)?;
+    m.add_function(wrap_pyfunction!(fx::_fx_map_aggregate, m)?)?;
+    m.add_function(wrap_pyfunction!(fx::_fx_map_arg, m)?)?;
+    m.add_function(wrap_pyfunction!(fx::_fx_set_node_base, m)?)?;
     m.add_function(wrap_pyfunction!(_shim_sdpa_reference, m)?)?;
     run_bootstrap(m)?;
     Ok(())

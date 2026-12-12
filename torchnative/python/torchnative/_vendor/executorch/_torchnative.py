@@ -78,3 +78,59 @@ def serialize_xnnpack_binary(xnnpack_graph, constant_data_bytes):
 def etrecord_refused():
     raise NotImplementedError(
         "ETRecord: executorch.devtools is not part of torchnative's vendored exir (issue #423, R5-V)")
+
+
+def legalize_graph_in_place(gm):
+    """`torch.fx.passes.tools_common.legalize_graph`'s order, without its copy (issue #443).
+
+    Upstream's function builds a new graph with a copy of every node and gives
+    it to the module, which recompiles. exir calls it once per partition, on
+    the whole graph: 215 times over about 5000 nodes for SmolLM2-135M. This
+    computes the same order with the same queue and moves the nodes to it. Each
+    node's users are then put in that order too, as the copy's would be, since
+    the next call's order depends on it. The program emitted is byte for byte
+    the same."""
+    import collections
+    import operator
+
+    prioritized = [
+        operator.add, operator.mul, operator.sub, operator.floordiv, operator.truediv, operator.mod,
+        operator.le, operator.lt, operator.ge, operator.gt, operator.eq, operator.ne,
+        torch.ops.aten.sym_constrain_range.default,
+        torch.ops.aten.sym_constrain_range_for_size.default,
+        torch.ops.aten._assert_async.msg,
+        torch.ops.aten.scalar_tensor.default,
+        torch.ops.aten._assert_scalar.default,
+    ]
+    graph = gm.graph
+    nodes = list(graph.nodes)
+    indeg = dict.fromkeys(nodes, 0)
+    for node in nodes:
+        for user in node.users:
+            indeg[user] += 1
+    queue = collections.deque(node for node in nodes if indeg[node] == 0)
+    order = []
+    while queue:
+        cur = queue.popleft()
+        order.append(cur)
+        for user in cur.users:
+            indeg[user] -= 1
+            if indeg[user] == 0:
+                if user.op == "call_function" and user.target in prioritized:
+                    queue.appendleft(user)
+                else:
+                    queue.append(user)
+    if len(order) < len(nodes):
+        raise RuntimeError(
+            f"Input graph has cycles, unable to add {[node for node in indeg if indeg[node] != 0]}")
+    position = {}
+    root = graph._root
+    for index, node in enumerate(order):
+        root.prepend(node)
+        position[node] = index
+    for node in order:
+        if len(node.users) > 1:
+            users = sorted(node.users, key=position.__getitem__)
+            node.users.clear()
+            node.users.update(dict.fromkeys(users))
+    return gm

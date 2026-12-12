@@ -508,8 +508,9 @@ jobs:
       # Issue #437: examples/ios, built by the toolchain plugin and run in the simulator the way
       # toolchain's ios-e2e runs its usage-example (leader, 2026-11-27). Shard 3 only, after the gate,
       # so it never changes what the gate measured. The script checks out pypackpack, toolchain and
-      # python-multiplatform at develop and publishes them to mavenLocal (printing their SHAs) until
-      # they are on Maven Central, builds torchnative's cp315t simulator wheel, the app, and reads
+      # python-multiplatform at develop and publishes them to mavenLocal (printing their SHAs), the
+      # only place they come from (owner, 2026-12-11: no Maven Central publishing), builds
+      # torchnative's cp315t simulator wheel, the app, and reads
       # the common task's line from the app's Documents. Its exit code is the step's.
       # Run 45990525704: python-multiplatform-ksp's typedpythonGateBundle runs `uv build` while
       # the script publishes to mavenLocal, and this runner has no uv. Pinned as pypackpack's CI
@@ -518,6 +519,13 @@ jobs:
         if: ${{ always() && matrix.shard == 3 }}
         with:
           version: "0.13.6"
+
+      # python-multiplatform's build applies the fork's Compose Gradle plugins 1.13.0-rc01-ext.2, which
+      # Maven Central does not carry (python-multiplatform#349). Its own action builds them into
+      # mavenLocal from compose-multiplatform-extended, cached per commit.
+      - name: The fork's Compose Gradle plugins in mavenLocal
+        if: ${{ always() && matrix.shard == 3 }}
+        uses: thisisthepy/python-multiplatform/.github/actions/compose-plugins-local@develop
 
       - name: examples/ios (issue 437, shard 3)
         if: ${{ always() && matrix.shard == 3 }}

@@ -149,7 +149,13 @@ mod ffi {
         pub fn tn_et_backend_available(name: *const c_char) -> i32;
         pub fn tn_et_threadpool_threads() -> i32;
 
-        pub fn tn_et_program_load(data: *const u8, len: usize, out: *mut *mut tn_et_program) -> i32;
+        pub fn tn_et_program_load(
+            data: *const u8,
+            len: usize,
+            release_loaded_data: i32,
+            out: *mut *mut tn_et_program,
+        ) -> i32;
+        pub fn tn_et_program_released_bytes(program: *const tn_et_program) -> usize;
         pub fn tn_et_program_free(program: *mut tn_et_program);
         pub fn tn_et_program_num_methods(program: *const tn_et_program) -> usize;
         pub fn tn_et_program_method_name(program: *const tn_et_program, index: usize) -> *const c_char;
@@ -429,6 +435,13 @@ struct AlignedBytes {
     ptr: NonNull<u8>,
     len: usize,
     layout: Layout,
+    /// `zeroed`'s allocation, which `ptr` points into; freed with `free`.
+    calloc_base: Option<NonNull<u8>>,
+}
+
+extern "C" {
+    fn calloc(count: usize, size: usize) -> *mut std::ffi::c_void;
+    fn free(ptr: *mut std::ffi::c_void);
 }
 
 /// The runtime requires `alignof(max_align_t)` (16 on arm64); 64 also covers
@@ -443,14 +456,73 @@ impl AlignedBytes {
         // SAFETY: ptr is valid for layout.size() >= bytes.len() bytes and does
         // not overlap bytes (fresh allocation).
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), bytes.len()) };
-        Some(Self { ptr, len: bytes.len(), layout })
+        Some(Self { ptr, len: bytes.len(), layout, calloc_base: None })
+    }
+}
+
+impl AlignedBytes {
+    /// `len` zero bytes (issue #443): the destination a serializer writes a
+    /// program into, so the program never exists as a second copy.
+    ///
+    /// From `calloc`, not `alloc_zeroed`: for an alignment above the
+    /// platform's minimum, Rust's allocator answers `alloc_zeroed` with an
+    /// aligned allocation it then fills with zeros, which makes every page
+    /// resident at once (652 MB for SmolLM2-135M; on the Flip4 that was a 700
+    /// MB spike while the weights it was about to receive were still held). A
+    /// large `calloc` is fresh zero pages, resident only as they are written.
+    /// It is over-allocated by the alignment and `ptr` is the first aligned
+    /// address in it.
+    fn zeroed(len: usize) -> Option<Self> {
+        let layout = Layout::from_size_align(len.max(1), PROGRAM_ALIGNMENT).ok()?;
+        let total = layout.size().checked_add(PROGRAM_ALIGNMENT)?;
+        // SAFETY: calloc with a non-zero size; the result is checked.
+        let base = NonNull::new(unsafe { calloc(1, total) } as *mut u8)?;
+        let offset = base.as_ptr().align_offset(PROGRAM_ALIGNMENT);
+        debug_assert!(offset < PROGRAM_ALIGNMENT);
+        // SAFETY: offset < PROGRAM_ALIGNMENT, so ptr and the len bytes after
+        // it are inside the total bytes calloc returned.
+        let ptr = unsafe { NonNull::new_unchecked(base.as_ptr().add(offset)) };
+        Some(Self { ptr, len, layout, calloc_base: Some(base) })
+    }
+}
+
+/// A program's bytes before it is loaded (issue #443): allocated once, with
+/// the alignment the runtime needs, written by the caller, then moved into
+/// `Program::load_owned` without a copy.
+pub struct ProgramBytes(AlignedBytes);
+
+// SAFETY: a uniquely owned heap allocation of plain bytes.
+unsafe impl Send for ProgramBytes {}
+
+impl ProgramBytes {
+    /// `len` zero bytes, or `None` when the allocation fails.
+    pub fn zeroed(len: usize) -> Option<ProgramBytes> {
+        AlignedBytes::zeroed(len).map(ProgramBytes)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.len == 0
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr is valid for len bytes, initialised (zeroed), and
+        // uniquely borrowed through &mut self.
+        unsafe { std::slice::from_raw_parts_mut(self.0.ptr.as_ptr(), self.0.len) }
     }
 }
 
 impl Drop for AlignedBytes {
     fn drop(&mut self) {
-        // SAFETY: allocated with exactly this layout in copy_of.
-        unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) }
+        match self.calloc_base {
+            // SAFETY: calloc's own pointer, freed exactly once.
+            Some(base) => unsafe { free(base.as_ptr() as *mut std::ffi::c_void) },
+            // SAFETY: allocated with exactly this layout in copy_of.
+            None => unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) },
+        }
     }
 }
 
@@ -549,15 +621,41 @@ impl Program {
     /// `Program::Verification::InternalConsistency`. A truncated or garbage
     /// buffer is `InvalidProgram`.
     pub fn load(bytes: &[u8]) -> Result<Program, Error> {
-        init();
         let owned = AlignedBytes::copy_of(bytes).ok_or_else(|| {
             local(0x21, "Program::load".into(), format!("cannot allocate {} bytes for the program", bytes.len()))
         })?;
+        Self::load_aligned(owned, false)
+    }
+
+    /// Loads bytes the caller already wrote into a `ProgramBytes`, taking
+    /// them over without a copy (issue #443). Verification as in `load`.
+    ///
+    /// With `release_loaded_data`, the pages of each delegate segment and
+    /// named-data range go back to the system once the program's delegates
+    /// have loaded and freed them as often as they ever will (the first
+    /// `load_method` of each method; `tn_et.h`). A method loaded a second
+    /// time is then `InvalidState`, by name. `released_bytes` counts them.
+    pub fn load_owned(bytes: ProgramBytes, release_loaded_data: bool) -> Result<Program, Error> {
+        Self::load_aligned(bytes.0, release_loaded_data)
+    }
+
+    /// Bytes of the program given back to the system so far (0 unless it
+    /// was loaded with `release_loaded_data`).
+    pub fn released_bytes(&self) -> usize {
+        let _g = self.inner.guard();
+        // SAFETY: raw is a live program; calls serialized by the guard.
+        unsafe { ffi::tn_et_program_released_bytes(self.inner.raw.as_ptr()) }
+    }
+
+    fn load_aligned(owned: AlignedBytes, release_loaded_data: bool) -> Result<Program, Error> {
+        init();
         let mut raw: *mut ffi::tn_et_program = std::ptr::null_mut();
         // SAFETY: owned.ptr is valid for owned.len bytes and outlives the
         // program (it is moved into the same ProgramInner below).
-        let status = unsafe { ffi::tn_et_program_load(owned.ptr.as_ptr(), owned.len, &mut raw) };
-        check(status, || format!("Program::load of {} bytes", bytes.len()))?;
+        let status = unsafe {
+            ffi::tn_et_program_load(owned.ptr.as_ptr(), owned.len, i32::from(release_loaded_data), &mut raw)
+        };
+        check(status, || format!("Program::load of {} bytes", owned.len))?;
         let raw = NonNull::new(raw).ok_or_else(|| {
             local(0x01, "Program::load".into(), "the shim reported success and returned no program".into())
         })?;

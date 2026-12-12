@@ -9,8 +9,9 @@ checked against upstream torch's, recorded on a host in
 Status: `partial`. The app and the common task are written, and the task agrees with upstream on a
 host (below). torchnative's cp315t Android wheel builds and computes on the phone (below). The APK
 is not built yet: `pip { jit }` is not wired in the toolchain plugin, the four recipes in
-`recipes/` come from the toolchain team, and python-multiplatform 3.15.0-alpha03 is not published
-yet (#437).
+`recipes/` come from the toolchain team, and python-multiplatform 3.15.0 and the toolchain plugin
+1.0.0 come from mavenLocal only, since nothing is published to Maven Central (owner, 2026-12-11;
+#437).
 
 ## Hardware
 
@@ -89,5 +90,7 @@ The last logcat line is `COMMON_TASK {...}` with `device`, `text`, `tokens_per_s
 | 2026-11-25 | this branch | Mac mini M1 host, torchnative shim (not the phone) | `cpu`: 32 of 32 ids equal upstream's, 36.25 tokens/s. Checks the task's code, not the phone |
 | 2026-11-25 | eaaa16c6 | Galaxy Z Flip4, CPython 3.15.0t (python-multiplatform's prefix, a launcher, no app) | the cp315t wheel imports, GIL stays disabled after import, `(x @ x.T).sum()` = 83.0 (correct). Not the common task: transformers' compiled dependencies are not built yet |
 | 2026-11-25 | c4ccd9af | Galaxy Z Flip4, CPython 3.15.0t, the same launcher with the dependencies from `installPythonDependenciesAndroidArm64` and NDK 27.1's `libc++_shared.so` (no app) | `cpu`: 32 of 32 ids equal upstream's, 13.45 tokens/s. `npu`: 32 of 32, 0.05 tokens/s, because the timed `generate` includes the in-memory lowering on the first call; a PARTIAL delegation, 333 subgraphs in XnnpackBackend (on the CPU) and the rest on ExecuTorch's portable kernels. transformers 5.24.1, GIL disabled after import. Not the APK yet |
+| 2026-12-12 | 4a7a98b6 (PR #492) | Galaxy Z Flip4, the example APK installed on 2026-11-30 with its `torch`, `torchnative`, `functorch` and `torchgen` directories replaced by this commit's cp315t build (the APK itself was not rebuilt) | `cpu`: `agrees_with_upstream: true`, 32 tokens, 9.93 tokens/s. `npu`: `agrees_with_upstream: true`, 32 tokens, about 3 min 44 s for the first call (the lowering on the phone), app peak 2,724,520 kB, not killed by lmkd (it was killed at 3.8 GB on 2026-11-27, #443); 34 delegates in XnnpackBackend (on the CPU), 233 ops on portable kernels. One run each |
+| 2026-12-12 | 6c933c08 (PR #494) | Galaxy Z Flip4, the APK built from source at this commit with `./gradlew assembleDebug` (no task excluded; JDK 21; the toolchain plugin 1.0.0-alpha, packpack 1.0.0 and python-multiplatform 3.15.0 from mavenLocal), installed after uninstalling the earlier one | `cpu`: `agrees_with_upstream: true`, 32 tokens, 9.9 tokens/s, `VmHWM` 1,344,296 kB. `npu`: `agrees_with_upstream: true`, 32 tokens, 207 s from launch to the result line (the model was already downloaded by the `cpu` run), last sampled `VmHWM` 2,682,672 kB, no lmkd kill |
 
 `reference.json` was written by `reference.py` with upstream torch 2.13.0 and transformers 5.15.1.

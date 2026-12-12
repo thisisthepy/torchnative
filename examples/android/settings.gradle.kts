@@ -1,8 +1,8 @@
 // examples/android is its own Gradle build (torchnative #437), run with its own wrapper:
 // ./gradlew assembleDebug. It is a consumer of the toolchain plugin and python-multiplatform,
-// shaped like toolchain's usage-example. Both resolve from Maven Central once published and fall
-// back to mavenLocal while unreleased (`./gradlew :toolchain:publishToMavenLocal` in the toolchain
-// repository).
+// shaped like toolchain's usage-example. Both come from mavenLocal only (owner, 2026-12-11: no
+// Maven Central publishing): `./gradlew publishToMavenLocal` in the toolchain, pypackpack and
+// python-multiplatform repositories first.
 pluginManagement {
     repositories {
         google {
