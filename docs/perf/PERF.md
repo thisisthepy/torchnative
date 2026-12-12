@@ -358,7 +358,22 @@ GPU 가 이기기 시작하는 것은 **n≈1024** 이고, 이겨도 **최대 2 
 
 ## Competitors (D11, #283)
 
-상태: 하니스는 구현했고(`tests/bench/bench_competitors.py`), 아직 측정하지 않았다(planned, #283). 결과 파일 `tests/bench/results_competitors.json` 은 없다. 이 문서에는 숫자가 없다.
+상태: 측정했다(2026-12-13 02:35~02:41 KST, #283). 결과 파일은 `tests/bench/results_competitors.json` 이다.
+
+조건: Apple M1(8코어), macOS 26.5.1, SmolLM2-135M f32, 4 스레드, 반복 3회의 중앙값. 다른 세션의 빌드를 멈춘 시간대에 돌렸고, 네 결과 모두 `alone: true`(실행 앞뒤로 벤치 밖 프로세스의 CPU 합이 코어 하나의 50% 이하)다. 토큰은 네 backend 모두 upstream torch float32 greedy 32개와 일치한다.
+
+| backend | 프롬프트 128 TTFT (ms) | decode (tok/s) | decode 형태 |
+|---|---|---|---|
+| torchnative-cpu | 95.0 | 43.95 | KV 캐시(동적) |
+| torchnative-mps | 69.7 | 67.15 | KV 캐시(동적) |
+| onnxruntime-cpu | 114.3 | 7.78 | 캐시 없음: N=133 정적 그래프 전체를 토큰마다 다시 계산 |
+| litert-cpu | 211.9 | 4.57 | 캐시 없음: 같은 형태 |
+
+**decode 열은 같은 일을 비교한 것이 아니다.** 경쟁 쪽 그래프는 KV 캐시가 없는 정적 전체 forward 이고 결과 파일도 `comparable_to_kv_cached_decode: false` 로 적는다. 같은 일(128 토큰 프롬프트 한 번의 forward)을 비교하는 열은 TTFT 다. KV 캐시를 가진 경쟁 그래프의 decode 는 재지 않았다.
+
+이름으로 거절된 것(대체 실행 없음): `onnxruntime-coreml`(패딩 실행의 logits 가 upstream 과 상대 4.08e-04 차이, 허용 1e-4 초과), `onnxruntime-qnn`(이 호스트의 onnxruntime 에 QNN provider 없음), `litert-gpu`(GPU 델리게이트 라이브러리 없음).
+
+`alone` 판정은 이 측정에서 바뀌었다. 전에는 1분 load average 였는데, 4 스레드 backend 는 자기 부하만으로 그 값을 넘겨서, `ps` 에 벤치만 보이는 예약된 시간대에도 "단독 아님"이 됐다(세 번). 지금은 벤치 프로세스 트리 밖의 CPU 합을 재고, 앞 backend 의 변환이 쓴 파일 때문에 macOS `fseventsd` 가 도는 동안(실측 78~104%)은 다음 backend 가 최대 90초 기다린다. load 값은 여전히 함께 기록한다.
 
 - 대상: torchnative, ONNX Runtime(CPU, CoreML, QNN 각각 따로), LiteRT(CPU, GPU 델리게이트). llama.cpp 는 `tests/bench/bench_llama_cpp.py` 가 이미 맡는다.
 - 의존성은 bench 전용이다. 게이트, 휠, `torchnative/` 는 import 하지 않으며 `tests/release/test_benchonly.py` 가 그것을 확인한다.

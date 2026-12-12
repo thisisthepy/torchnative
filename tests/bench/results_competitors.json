@@ -1,0 +1,1070 @@
+{
+  "metadata": {
+    "root": "/Volumes/macMini/thisisthepy/torchnative/.worktrees/tn-283",
+    "timestamp": "2026-12-12T17:35:57Z",
+    "prompt_lens": [
+      128,
+      512
+    ],
+    "decode_tokens": 128,
+    "repeats": 3,
+    "threads": 4,
+    "verify_prompt": "The capital of France is",
+    "verify_tokens": 32,
+    "reference": "upstream torch float32, transformers generate, greedy, eager attention",
+    "host": {
+      "platform": "macOS-26.5.1-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "cpu": "Apple M1",
+      "cpu_count": 8,
+      "uptime_start": "2:35  up 12 days,  9:59, 1 user, load averages: 1.74 3.29 3.10",
+      "loadavg_start": [
+        1.7392578125,
+        3.2900390625,
+        3.10107421875
+      ],
+      "uptime_end": "2:41  up 12 days, 10:04, 1 user, load averages: 3.00 3.26 3.17",
+      "loadavg_end": [
+        3.001953125,
+        3.2607421875,
+        3.16796875
+      ]
+    },
+    "bench_python": "/Volumes/macMini/thisisthepy/torchnative/.caches/bench-venv/bin/python",
+    "tn_python": "/Volumes/macMini/thisisthepy/torchnative/.caches/spike-venv/bin/python",
+    "bench_torch_version": "2.13.0",
+    "not_alone": [],
+    "reference_tokens": [
+      260,
+      3575,
+      282,
+      260,
+      1798,
+      30,
+      198,
+      198,
+      504,
+      3575,
+      282,
+      4649,
+      314,
+      260,
+      3575,
+      282,
+      260,
+      1798,
+      30,
+      198,
+      198,
+      504,
+      3575,
+      282,
+      4649,
+      314,
+      260,
+      3575,
+      282,
+      260,
+      1798,
+      30
+    ]
+  },
+  "models": {
+    "smollm2-135m": {
+      "torchnative-cpu": {
+        "model": "smollm2-135m",
+        "format": "f32",
+        "device": "cpu",
+        "mode": "dense",
+        "torch_version": "2.13.0",
+        "is_shim": true,
+        "kv_cache": "dynamic cache (transformers default)",
+        "prefill": {
+          "128": {
+            "samples_ttft_ms": [
+              96.51537518948317,
+              94.65295914560556,
+              95.02516593784094
+            ],
+            "samples_prefill_tok_s": [
+              1326.2135669959823,
+              1352.308487293,
+              1347.011591473873
+            ],
+            "stats_ttft_ms": {
+              "median": 95.02516593784094,
+              "mean": 95.3978334243099,
+              "std": 0.9855501873200007,
+              "min": 94.65295914560556,
+              "max": 96.51537518948317
+            },
+            "stats_prefill_tok_s": {
+              "median": 1347.011591473873,
+              "mean": 1341.8445485876184,
+              "std": 13.793475467344084,
+              "min": 1326.2135669959823,
+              "max": 1352.308487293
+            },
+            "median_ttft_ms": 95.02516593784094,
+            "std_ttft_ms": 0.9855501873200007,
+            "median_prefill_tok_s": 1347.011591473873,
+            "std_prefill_tok_s": 13.793475467344084,
+            "mean_ttft_ms": 95.3978334243099,
+            "mean_prefill_tok_s": 1341.8445485876184
+          },
+          "512": {
+            "samples_ttft_ms": [
+              397.2037499770522,
+              385.5645840521902,
+              383.54695797897875
+            ],
+            "samples_prefill_tok_s": [
+              1289.0109925437007,
+              1327.922794720937,
+              1334.9082539928825
+            ],
+            "stats_ttft_ms": {
+              "median": 385.5645840521902,
+              "mean": 388.7717640027404,
+              "std": 7.371668355675613,
+              "min": 383.54695797897875,
+              "max": 397.2037499770522
+            },
+            "stats_prefill_tok_s": {
+              "median": 1327.922794720937,
+              "mean": 1317.2806804191734,
+              "std": 24.730155675662207,
+              "min": 1289.0109925437007,
+              "max": 1334.9082539928825
+            },
+            "median_ttft_ms": 385.5645840521902,
+            "std_ttft_ms": 7.371668355675613,
+            "median_prefill_tok_s": 1327.922794720937,
+            "std_prefill_tok_s": 24.730155675662207,
+            "mean_ttft_ms": 388.7717640027404,
+            "mean_prefill_tok_s": 1317.2806804191734
+          }
+        },
+        "decode": {
+          "steps": 127,
+          "samples_decode_128_ms": [
+            2889.4954998977482,
+            2879.8262090422213,
+            2902.1138749085367
+          ],
+          "samples_decode_tok_s": [
+            43.95230932337296,
+            44.09988338922644,
+            43.76120492653051
+          ],
+          "stats_decode_128_ms": {
+            "median": 2889.4954998977482,
+            "mean": 2890.478527949502,
+            "std": 11.176303975600833,
+            "min": 2879.8262090422213,
+            "max": 2902.1138749085367
+          },
+          "stats_decode_tok_s": {
+            "median": 43.95230932337296,
+            "mean": 43.937799213043306,
+            "std": 0.16980483723926676,
+            "min": 43.76120492653051,
+            "max": 44.09988338922644
+          },
+          "median_decode_128_ms": 2889.4954998977482,
+          "std_decode_128_ms": 11.176303975600833,
+          "median_decode_tok_s": 43.95230932337296,
+          "std_decode_tok_s": 0.16980483723926676,
+          "mean_decode_128_ms": 2890.478527949502,
+          "mean_decode_tok_s": 43.9377992130433,
+          "samples_ttft_prompt5_ms": [
+            28.036958072334528,
+            27.450792025774717,
+            27.32066693715751
+          ],
+          "stats_ttft_prompt5_ms": {
+            "median": 27.450792025774717,
+            "mean": 27.602805678422254,
+            "std": 0.38157484262819097,
+            "min": 27.32066693715751,
+            "max": 28.036958072334528
+          },
+          "median_ttft_prompt5_ms": 27.450792025774717,
+          "std_ttft_prompt5_ms": 0.38157484262819097,
+          "mean_ttft_prompt5_ms": 27.602805678422254,
+          "samples_gen_128_ms": [
+            3038.5810418520123,
+            3038.081542123109,
+            3033.400250133127
+          ],
+          "samples_gen_tok_s": [
+            42.12492549548197,
+            42.13185137570385,
+            42.19687131442099
+          ],
+          "stats_gen_128_ms": {
+            "median": 3038.081542123109,
+            "mean": 3036.687611369416,
+            "std": 2.8578720961907917,
+            "min": 3033.400250133127,
+            "max": 3038.5810418520123
+          },
+          "stats_gen_tok_s": {
+            "median": 42.13185137570385,
+            "mean": 42.151216061868936,
+            "std": 0.03968996747801294,
+            "min": 42.12492549548197,
+            "max": 42.19687131442099
+          },
+          "median_gen_tok_s": 42.13185137570385,
+          "std_gen_tok_s": 0.03968996747801294,
+          "mean_gen_tok_s": 42.151216061868936
+        },
+        "verify": {
+          "tokens_20": [
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198
+          ],
+          "text_20": " the capital of the country.\n\nThe capital of France is the capital of the country.\n",
+          "tokens_128": [
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282
+          ],
+          "text_128": " the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of"
+        },
+        "load_before": [
+          2.16015625,
+          3.3515625,
+          3.12353515625
+        ],
+        "load_after": [
+          2.4267578125,
+          3.32958984375,
+          3.11962890625
+        ],
+        "foreign_cpu_before": 14.8,
+        "foreign_cpu_after": 18.3,
+        "agreement": {
+          "grade": "agrees",
+          "first_divergence_index": null,
+          "compared_tokens": 32,
+          "oracle": "upstream torch float32 greedy"
+        },
+        "alone": true
+      },
+      "torchnative-mps": {
+        "model": "smollm2-135m",
+        "format": "f32",
+        "device": "mps",
+        "mode": "dense",
+        "torch_version": "2.13.0",
+        "is_shim": true,
+        "kv_cache": "dynamic cache (transformers default)",
+        "prefill": {
+          "128": {
+            "samples_ttft_ms": [
+              73.00674985162914,
+              69.66074998490512,
+              69.43904189392924
+            ],
+            "samples_prefill_tok_s": [
+              1753.2625443555983,
+              1837.4766281978946,
+              1843.3434060845025
+            ],
+            "stats_ttft_ms": {
+              "median": 69.66074998490512,
+              "mean": 70.70218057682116,
+              "std": 1.9988917620003193,
+              "min": 69.43904189392924,
+              "max": 73.00674985162914
+            },
+            "stats_prefill_tok_s": {
+              "median": 1837.4766281978946,
+              "mean": 1811.3608595459984,
+              "std": 50.40005398474302,
+              "min": 1753.2625443555983,
+              "max": 1843.3434060845025
+            },
+            "median_ttft_ms": 69.66074998490512,
+            "std_ttft_ms": 1.9988917620003193,
+            "median_prefill_tok_s": 1837.4766281978946,
+            "std_prefill_tok_s": 50.40005398474302,
+            "mean_ttft_ms": 70.70218057682116,
+            "mean_prefill_tok_s": 1811.3608595459984
+          },
+          "512": {
+            "samples_ttft_ms": [
+              265.8895419444889,
+              262.37587514333427,
+              261.9499589782208
+            ],
+            "samples_prefill_tok_s": [
+              1925.6116515740694,
+              1951.398922329645,
+              1954.5717891964587
+            ],
+            "stats_ttft_ms": {
+              "median": 262.37587514333427,
+              "mean": 263.405125355348,
+              "std": 2.162081285758027,
+              "min": 261.9499589782208,
+              "max": 265.8895419444889
+            },
+            "stats_prefill_tok_s": {
+              "median": 1951.398922329645,
+              "mean": 1943.8607877000577,
+              "std": 15.883639319981755,
+              "min": 1925.6116515740694,
+              "max": 1954.5717891964587
+            },
+            "median_ttft_ms": 262.37587514333427,
+            "std_ttft_ms": 2.162081285758027,
+            "median_prefill_tok_s": 1951.398922329645,
+            "std_prefill_tok_s": 15.883639319981755,
+            "mean_ttft_ms": 263.405125355348,
+            "mean_prefill_tok_s": 1943.8607877000577
+          }
+        },
+        "decode": {
+          "steps": 127,
+          "samples_decode_128_ms": [
+            1891.2731248419732,
+            1881.0922501143068,
+            1910.2597499731928
+          ],
+          "samples_decode_tok_s": [
+            67.15053385565957,
+            67.51396694781062,
+            66.4831052435577
+          ],
+          "stats_decode_128_ms": {
+            "median": 1891.2731248419732,
+            "mean": 1894.2083749764909,
+            "std": 14.803632392715938,
+            "min": 1881.0922501143068,
+            "max": 1910.2597499731928
+          },
+          "stats_decode_tok_s": {
+            "median": 67.15053385565957,
+            "mean": 67.04920201567596,
+            "std": 0.5228480368803667,
+            "min": 66.4831052435577,
+            "max": 67.51396694781062
+          },
+          "median_decode_128_ms": 1891.2731248419732,
+          "std_decode_128_ms": 14.803632392715938,
+          "median_decode_tok_s": 67.15053385565957,
+          "std_decode_tok_s": 0.5228480368803667,
+          "mean_decode_128_ms": 1894.2083749764909,
+          "mean_decode_tok_s": 67.04920201567596,
+          "samples_ttft_prompt5_ms": [
+            23.205041885375977,
+            23.284999886527658,
+            23.293833015486598
+          ],
+          "stats_ttft_prompt5_ms": {
+            "median": 23.284999886527658,
+            "mean": 23.261291595796745,
+            "std": 0.04891347956971028,
+            "min": 23.205041885375977,
+            "max": 23.293833015486598
+          },
+          "median_ttft_prompt5_ms": 23.284999886527658,
+          "std_ttft_prompt5_ms": 0.04891347956971028,
+          "mean_ttft_prompt5_ms": 23.261291595796745,
+          "samples_gen_128_ms": [
+            2037.654375191778,
+            2038.395624840632,
+            2040.6039578374475
+          ],
+          "samples_gen_tok_s": [
+            62.81732641138074,
+            62.79448328879112,
+            62.72652736381508
+          ],
+          "stats_gen_128_ms": {
+            "median": 2038.395624840632,
+            "mean": 2038.8846526232858,
+            "std": 1.5343958338917099,
+            "min": 2037.654375191778,
+            "max": 2040.6039578374475
+          },
+          "stats_gen_tok_s": {
+            "median": 62.79448328879112,
+            "mean": 62.77944568799565,
+            "std": 0.04723043338749687,
+            "min": 62.72652736381508,
+            "max": 62.81732641138074
+          },
+          "median_gen_tok_s": 62.79448328879112,
+          "std_gen_tok_s": 0.04723043338749687,
+          "mean_gen_tok_s": 62.779445687995654
+        },
+        "verify": {
+          "tokens_20": [
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198
+          ],
+          "text_20": " the capital of the country.\n\nThe capital of France is the capital of the country.\n",
+          "tokens_128": [
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282
+          ],
+          "text_128": " the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of"
+        },
+        "load_before": [
+          2.4267578125,
+          3.32958984375,
+          3.11962890625
+        ],
+        "load_after": [
+          2.15625,
+          3.2099609375,
+          3.08056640625
+        ],
+        "foreign_cpu_before": 18.3,
+        "foreign_cpu_after": 16.3,
+        "agreement": {
+          "grade": "agrees",
+          "first_divergence_index": null,
+          "compared_tokens": 32,
+          "oracle": "upstream torch float32 greedy"
+        },
+        "alone": true
+      },
+      "onnxruntime-cpu": {
+        "backend": "onnxruntime-cpu",
+        "torch_version": "2.13.0",
+        "is_shim": false,
+        "kv_cache": "none (fixed-length full recompute)",
+        "prefill": {
+          "128": {
+            "samples_ttft_ms": [
+              114.31924998760223,
+              114.29004091769457,
+              114.2622500192374
+            ],
+            "stats_ttft_ms": {
+              "median": 114.29004091769457,
+              "mean": 114.2905136415114,
+              "std": 0.02850292439826643,
+              "min": 114.2622500192374,
+              "max": 114.31924998760223
+            },
+            "median_ttft_ms": 114.29004091769457,
+            "samples_prefill_tok_s": [
+              1119.671446531371,
+              1119.9576006117504,
+              1120.2299970327006
+            ],
+            "stats_prefill_tok_s": {
+              "median": 1119.9576006117504,
+              "mean": 1119.953014725274,
+              "std": 0.27930348798388743,
+              "min": 1119.671446531371,
+              "max": 1120.2299970327006
+            },
+            "median_prefill_tok_s": 1119.9576006117504
+          },
+          "512": {
+            "samples_ttft_ms": [
+              496.2271659169346,
+              498.3566671144217,
+              492.8408330306411
+            ],
+            "stats_ttft_ms": {
+              "median": 496.2271659169346,
+              "mean": 495.8082220206658,
+              "std": 2.781679690603276,
+              "min": 492.8408330306411,
+              "max": 498.3566671144217
+            },
+            "median_ttft_ms": 496.2271659169346,
+            "samples_prefill_tok_s": [
+              1031.785511085271,
+              1027.376643648766,
+              1038.874958577484
+            ],
+            "stats_prefill_tok_s": {
+              "median": 1031.785511085271,
+              "mean": 1032.679037770507,
+              "std": 5.801000258827443,
+              "min": 1027.376643648766,
+              "max": 1038.874958577484
+            },
+            "median_prefill_tok_s": 1031.785511085271
+          }
+        },
+        "decode": {
+          "steps": 128,
+          "graph_length_N": 133,
+          "comparable_to_kv_cached_decode": false,
+          "samples_decode_ms": [
+            16116.058209212497,
+            16444.370415993035,
+            16653.815624769777
+          ],
+          "stats_decode_ms": {
+            "median": 16444.370415993035,
+            "mean": 16404.748083325103,
+            "std": 271.05941494670043,
+            "min": 16116.058209212497,
+            "max": 16653.815624769777
+          },
+          "samples_decode_tok_s": [
+            7.942388786287132,
+            7.783818824435693,
+            7.685926329676745
+          ],
+          "stats_decode_tok_s": {
+            "median": 7.783818824435693,
+            "mean": 7.8040446467998565,
+            "std": 0.1294220260635285,
+            "min": 7.685926329676745,
+            "max": 7.942388786287132
+          },
+          "median_decode_tok_s": 7.783818824435693
+        },
+        "verify": {
+          "tokens_32": [
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30
+          ],
+          "text_32": " the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country."
+        },
+        "files": {
+          "128": "/Volumes/macMini/thisisthepy/torchnative/.worktrees/tn-283/.scratch/bench-competitors/smollm2-135m/onnx-smollm2-135m-N128-torch2.13.0-onnx1.23.2.onnx",
+          "512": "/Volumes/macMini/thisisthepy/torchnative/.worktrees/tn-283/.scratch/bench-competitors/smollm2-135m/onnx-smollm2-135m-N512-torch2.13.0-onnx1.23.2.onnx",
+          "133": "/Volumes/macMini/thisisthepy/torchnative/.worktrees/tn-283/.scratch/bench-competitors/smollm2-135m/onnx-smollm2-135m-N133-torch2.13.0-onnx1.23.2.onnx"
+        },
+        "onnxruntime": "1.31.1",
+        "onnx": "1.23.2",
+        "partition": "unknown",
+        "export": "torch.onnx.export(dynamo=True), static shapes",
+        "providers_used": [
+          "CPUExecutionProvider"
+        ],
+        "padding_check": {
+          "N": 133,
+          "position": 4,
+          "max_rel_diff": 2.3224733922688756e-06,
+          "limit": 0.0001
+        },
+        "load_before": [
+          2.15625,
+          3.2099609375,
+          3.08056640625
+        ],
+        "load_after": [
+          3.87646484375,
+          3.51708984375,
+          3.20166015625
+        ],
+        "foreign_cpu_before": 16.3,
+        "foreign_cpu_after": 24.4,
+        "agreement": {
+          "grade": "agrees",
+          "first_divergence_index": null,
+          "compared_tokens": 32,
+          "oracle": "upstream torch float32 greedy"
+        },
+        "alone": true
+      },
+      "onnxruntime-coreml": {
+        "refused": "onnxruntime-coreml: logits[4] of the padded run at N=133 differ from upstream unpadded by relative 4.08e-04 (> 1e-4)"
+      },
+      "onnxruntime-qnn": {
+        "refused": "onnxruntime-qnn: QNNExecutionProvider not in onnxruntime.get_available_providers() ['CoreMLExecutionProvider', 'AzureExecutionProvider', 'CPUExecutionProvider']"
+      },
+      "litert-cpu": {
+        "backend": "litert-cpu",
+        "torch_version": "2.13.0",
+        "is_shim": false,
+        "kv_cache": "none (fixed-length full recompute)",
+        "prefill": {
+          "128": {
+            "samples_ttft_ms": [
+              211.88495797105134,
+              213.19949999451637,
+              210.23095794953406
+            ],
+            "stats_ttft_ms": {
+              "median": 211.88495797105134,
+              "mean": 211.77180530503392,
+              "std": 1.48750230674681,
+              "min": 210.23095794953406,
+              "max": 213.19949999451637
+            },
+            "median_ttft_ms": 211.88495797105134,
+            "samples_prefill_tok_s": [
+              604.1014011834097,
+              600.376642549782,
+              608.8541918299511
+            ],
+            "stats_prefill_tok_s": {
+              "median": 604.1014011834097,
+              "mean": 604.4440785210476,
+              "std": 4.249150652509499,
+              "min": 600.376642549782,
+              "max": 608.8541918299511
+            },
+            "median_prefill_tok_s": 604.1014011834097
+          },
+          "512": {
+            "samples_ttft_ms": [
+              859.1165000107139,
+              852.2108329925686,
+              851.7554579302669
+            ],
+            "stats_ttft_ms": {
+              "median": 852.2108329925686,
+              "mean": 854.3609303111831,
+              "std": 4.124733201937209,
+              "min": 851.7554579302669,
+              "max": 859.1165000107139
+            },
+            "median_ttft_ms": 852.2108329925686,
+            "samples_prefill_tok_s": [
+              595.9610832682354,
+              600.7902976333847,
+              601.1114988850678
+            ],
+            "stats_prefill_tok_s": {
+              "median": 600.7902976333847,
+              "mean": 599.2876265955626,
+              "std": 2.885344076962034,
+              "min": 595.9610832682354,
+              "max": 601.1114988850678
+            },
+            "median_prefill_tok_s": 600.7902976333847
+          }
+        },
+        "decode": {
+          "steps": 128,
+          "graph_length_N": 133,
+          "comparable_to_kv_cached_decode": false,
+          "samples_decode_ms": [
+            28029.83570820652,
+            27991.06699996628,
+            27999.89587487653
+          ],
+          "stats_decode_ms": {
+            "median": 27999.89587487653,
+            "mean": 28006.93286101644,
+            "std": 20.319757998170868,
+            "min": 27991.06699996628,
+            "max": 28029.83570820652
+          },
+          "samples_decode_tok_s": [
+            4.566562620362574,
+            4.572887485859478,
+            4.5714455715119495
+          ],
+          "stats_decode_tok_s": {
+            "median": 4.5714455715119495,
+            "mean": 4.570298559244667,
+            "std": 0.00331477129594985,
+            "min": 4.566562620362574,
+            "max": 4.572887485859478
+          },
+          "median_decode_tok_s": 4.5714455715119495
+        },
+        "verify": {
+          "tokens_32": [
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30,
+            198,
+            198,
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            260,
+            3575,
+            282,
+            260,
+            1798,
+            30
+          ],
+          "text_32": " the capital of the country.\n\nThe capital of France is the capital of the country.\n\nThe capital of France is the capital of the country."
+        },
+        "files": {
+          "128": "/Volumes/macMini/thisisthepy/torchnative/.worktrees/tn-283/.scratch/bench-competitors/smollm2-135m/litert-smollm2-135m-N128-torch2.13.0-litert_torch0.10.0.tflite",
+          "512": "/Volumes/macMini/thisisthepy/torchnative/.worktrees/tn-283/.scratch/bench-competitors/smollm2-135m/litert-smollm2-135m-N512-torch2.13.0-litert_torch0.10.0.tflite",
+          "133": "/Volumes/macMini/thisisthepy/torchnative/.worktrees/tn-283/.scratch/bench-competitors/smollm2-135m/litert-smollm2-135m-N133-torch2.13.0-litert_torch0.10.0.tflite"
+        },
+        "litert_torch": "0.10.0",
+        "ai_edge_litert": "2.3.0",
+        "conversion": "litert_torch.convert(wrapper, (input_ids,)) then LiteRTModel.export(.tflite)",
+        "runtime": "ai_edge_litert.interpreter.Interpreter on the exported .tflite",
+        "cpu_path": "XNNPACK CPU delegate is the Interpreter default (log line 'Created TensorFlow Lite XNNPACK delegate for CPU'); not asserted by this harness",
+        "input_dtype": "<class 'numpy.int32'>",
+        "padding_check": {
+          "N": 133,
+          "position": 4,
+          "max_rel_diff": 1.429214421477809e-06,
+          "limit": 0.0001
+        },
+        "load_before": [
+          2.3974609375,
+          3.263671875,
+          3.158203125
+        ],
+        "load_after": [
+          3.17626953125,
+          3.29931640625,
+          3.18115234375
+        ],
+        "foreign_cpu_before": 16.9,
+        "foreign_cpu_after": 22.8,
+        "agreement": {
+          "grade": "agrees",
+          "first_divergence_index": null,
+          "compared_tokens": 32,
+          "oracle": "upstream torch float32 greedy"
+        },
+        "alone": true
+      },
+      "litert-gpu": {
+        "refused": "litert-gpu: no GPU delegate: set TORCHNATIVE_LITERT_GPU_DELEGATE to its library path"
+      }
+    }
+  }
+}
