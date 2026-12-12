@@ -1,0 +1,4 @@
+# The manifest pins sha256 of bytes; a checkout must not rewrite its line endings.
+# Here and not beside the file: everything under python/ goes into the wheel, and
+# the repository root takes no new entries (AGENTS.md §2).
+python/torchnative/_vendor/executorch/MANIFEST.tsv -text
