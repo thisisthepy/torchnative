@@ -13,8 +13,8 @@
  *
  *   caller's program bytes  >=  tn_et_program  >=  every tn_et_method made from it
  *
- * `tn_et_program_load` does not copy: the runtime's BufferDataLoader reads the
- * caller's bytes for as long as the Program lives. A method holds a pointer
+ * `tn_et_program_load` does not copy: the shim's loader reads the caller's
+ * bytes for as long as the Program lives. A method holds a pointer
  * to its program. Pointers this header hands out (names, sizes, output data)
  * are valid until the handle they came from is freed, and output data only
  * until the next set_input or execute on that method.
@@ -119,9 +119,24 @@ int32_t tn_et_backend_available(const char* name);
  * would. -1 when the pool cannot be created (cpuinfo failed to initialize). */
 int32_t tn_et_threadpool_threads(void);
 
-/* Program. data must stay alive and unchanged until tn_et_program_free, and
- * must be aligned to alignof(max_align_t) (the runtime refuses otherwise). */
-int32_t tn_et_program_load(const uint8_t* data, size_t len, tn_et_program** out);
+/* Program. data must stay alive until tn_et_program_free, unchanged by the
+ * caller, and must be aligned to alignof(max_align_t) (the runtime refuses
+ * otherwise).
+ *
+ * release_loaded_data (issue #443): when non-zero, data must be memory the
+ * caller owns outright and never reads again. The shim then gives back to the
+ * system (madvise) the whole pages of each delegate segment and named-data
+ * range once the delegates of the program have loaded and freed it as often
+ * as they ever will, which is during the first tn_et_method_load of each
+ * method. Loading a method a second time then fails with InvalidState and a
+ * log line that says so; it never reads the released (zero) pages.
+ * tn_et_program_released_bytes is how many bytes went back so far. */
+int32_t tn_et_program_load(
+    const uint8_t* data,
+    size_t len,
+    int32_t release_loaded_data,
+    tn_et_program** out);
+size_t tn_et_program_released_bytes(const tn_et_program* program);
 void tn_et_program_free(tn_et_program* program);
 size_t tn_et_program_num_methods(const tn_et_program* program);
 const char* tn_et_program_method_name(const tn_et_program* program, size_t index);

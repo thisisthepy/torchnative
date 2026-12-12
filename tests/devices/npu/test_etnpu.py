@@ -46,10 +46,13 @@ against upstream's eager DynamicCache.
   cache recomputed by full forwards, or not restarted, fails here.
 * `test_what_the_cache_path_does_not_do_is_refused_by_name`: batch 2, a padded mask,
   a generate past `max_seq_len`, and an option the backend does not take.
-* `test_the_lowering_stages_are_released_before_the_program_is_loaded` (issue #443):
+* `test_the_lowering_stages_are_released_before_the_method_is_loaded` (issue #443):
   `_lower` runs on stand-in stages that each hold a reference cycle; a stage still
-  referenced when `torch._C._et_load` runs (a kept local, a dropped `del`, a missing
+  referenced when `load_method` runs (a kept local, a dropped `del`, a missing
   `gc.collect()`) fails, naming it.
+* `test_the_program_is_serialised_into_the_runtime_and_never_copied` (issue #443):
+  a real Linear is lowered with `_et_serialize_pte` and `_et_load` counted; either
+  one running (the program as Python bytes, or copied a second time) fails.
 * `test_the_partitions_are_deepcopied_one_at_a_time_for_preprocess` (issue #443):
   exir's `lower_all_submodules_to_backend` with a probe backend; upstream's eager list
   of deep copies keeps every earlier copy alive and fails, and handing `preprocess`
@@ -569,11 +572,13 @@ def _need_vendored_tree():
     return True
 
 
-def test_the_lowering_stages_are_released_before_the_program_is_loaded():
-    """Issue #443: on the Flip4 `_et_load` went 1926 -> 2554 MB with the exported,
+def test_the_lowering_stages_are_released_before_the_method_is_loaded():
+    """Issue #443: on the Flip4 the load went 1926 -> 2554 MB with the exported,
     edge and executorch programs still referenced by `_lower`'s frame. Each stage
     here is a stand-in holding a reference cycle, so only `del` plus a collection
-    frees it; at `_et_load` time none may be alive."""
+    frees it. The program is serialised into the runtime inside `to_executorch`
+    (`et_serialize.loading_into_runtime`), so the next large allocation is
+    `load_method` (the delegate packs its weights there); none may be alive then."""
     if not _need_vendored_tree():
         return
     import weakref
@@ -581,7 +586,7 @@ def test_the_lowering_stages_are_released_before_the_program_is_loaded():
     import torch
 
     from torchnative._vendor.executorch import exir
-    from torchnative.export import et_device
+    from torchnative.export import et_device, et_serialize
 
     assert hasattr(torch._C, "_aten_implemented"), "the shim, not upstream"
     refs, seen = {}, {}
@@ -611,21 +616,34 @@ def test_the_lowering_stages_are_released_before_the_program_is_loaded():
         range_constraints = {}
 
     class _ET(_Stage):
-        buffer = b"\x00" * 64
+        @property
+        def buffer(self):
+            raise AssertionError("the program was asked for as Python bytes (issue #443)")
+
+    class _Prog:
+        nbytes = 64
+        released_bytes = 0
+
+        def load_method(self, name):
+            # No collection here: freeing the cycles is `_lower`'s job, and a
+            # collection in the probe would hide a missing one there.
+            seen.update({name: r() is not None for name, r in refs.items()})
+            return object()
+
+        def method_meta(self, name):
+            return {"backends": ["XnnpackBackend"]}
 
     class _Edge(_Stage):
         def exported_program(self):
             return type("_Lowered", (), {"graph": _Graph()})()
 
         def to_executorch(self):
+            # What exir's serializer step does under the context: hand over
+            # the loaded program.
+            sink = et_serialize._sink.active
+            assert sink is not None, "to_executorch ran outside loading_into_runtime"
+            assert sink.take(_Prog()) == b""
             return _ET("executorch")
-
-    class _Prog:
-        def load_method(self, name):
-            return object()
-
-        def method_meta(self, name):
-            return {"backends": ["XnnpackBackend"]}
 
     def fake_export(mod, args, **kwargs):
         mod(*args)   # fills the output record `_bound_module` keeps
@@ -634,17 +652,13 @@ def test_the_lowering_stages_are_released_before_the_program_is_loaded():
     def fake_lower(ep, partitioner=None):
         return _Edge("edge")
 
-    def fake_load(buf):
-        # No collection here: freeing the cycles is `_lower`'s job, and a
-        # collection in the probe would hide a missing one there.
-        seen.update({name: r() is not None for name, r in refs.items()})
-        seen["bytes"] = len(buf)
-        return _Prog()
+    def no_load(buf):
+        raise AssertionError("torch._C._et_load was called: a second copy of the program (issue #443)")
 
     old_export, old_lower = torch.export.export, exir.to_edge_transform_and_lower
     old_load = getattr(torch._C, "_et_load", None)
     torch.export.export, exir.to_edge_transform_and_lower = fake_export, fake_lower
-    torch._C._et_load = fake_load
+    torch._C._et_load = no_load
     try:
         model = torch.nn.Linear(3, 2)
         x = torch.ones(2, 3)
@@ -657,11 +671,116 @@ def test_the_lowering_stages_are_released_before_the_program_is_loaded():
             del torch._C._et_load
         else:
             torch._C._et_load = old_load
-    assert set(seen) == {"exported", "edge", "executorch", "bytes"}, seen
+    assert set(seen) == {"exported", "edge", "executorch"}, seen
     alive = sorted(k for k in ("exported", "edge", "executorch") if seen[k])
-    assert not alive, f"still referenced when _et_load ran: {alive}"
-    assert seen["bytes"] == 64 and prog.info["program_bytes"] == 64, (seen, prog.info)
-    print("ok   etnpu: the exported, edge and executorch programs are released before _et_load")
+    assert not alive, f"still referenced when load_method ran: {alive}"
+    assert prog.info["program_bytes"] == 64, prog.info
+    assert et_serialize._sink.active is None, "the context was left active"
+    print("ok   etnpu: the exported, edge and executorch programs are released before load_method")
+
+
+_DIRECT_SIDE = r'''
+import json
+import torch
+assert hasattr(torch._C, "_aten_implemented"), "the shim, not upstream"
+from torchnative.export import et_device, et_serialize
+
+calls = {"bytes": 0, "load": 0, "direct": 0, "nbytes": [], "release": None}
+programs = []
+real_bytes, real_load, real_direct = (torch._C._et_serialize_pte, torch._C._et_load,
+                                      torch._C._et_serialize_pte_load)
+
+def count_bytes(*a, **k):
+    calls["bytes"] += 1
+    return real_bytes(*a, **k)
+
+def count_load(buf):
+    calls["load"] += 1
+    return real_load(buf)
+
+def count_direct(*a, **k):
+    calls["direct"] += 1
+    calls["release"] = k.get("release_loaded_data")
+    calls["nbytes"].append(len(real_bytes(*a, **{n: v for n, v in k.items() if n != "release_loaded_data"})))
+    programs.append(real_direct(*a, **k))
+    return programs[-1]
+
+torch._C._et_serialize_pte, torch._C._et_load = count_bytes, count_load
+torch._C._et_serialize_pte_load = count_direct
+torch.manual_seed(0)
+model = torch.nn.Linear(512, 512).eval()   # a 1 MiB weight: whole pages to give back
+x = torch.randn(2, 512)
+with torch.no_grad():
+    want = model(x)
+    compiled, report = et_device._compile_model(model)
+    got = compiled(x)
+    again = compiled(x)
+(program,) = compiled.forward.programs
+out = {"calls": calls, "info": {k: program.info[k] for k in ("program_bytes", "released_bytes", "counters")},
+       "max_abs_diff": float((got - want).abs().max()), "again_equal": bool(torch.equal(again, got)),
+       "sink_idle": et_serialize._sink.active is None}
+try:
+    programs[0].load_method("forward")
+    out["second_load"] = None
+except torch._C.EtError as exc:
+    out["second_load"] = f"{type(exc).__name__}: {exc}"
+with et_serialize.loading_into_runtime() as sink:
+    assert sink.take(object()) == b""
+    try:
+        sink.take(object())
+        out["second_program"] = None
+    except RuntimeError as exc:
+        out["second_program"] = str(exc)
+print("ETNPU_JSON " + json.dumps(out))
+'''
+
+
+def test_the_program_is_serialised_into_the_runtime_and_never_copied():
+    """Issue #443: the lowered program is written once, into the buffer the loaded
+    program owns (`torch._C._et_serialize_pte_load`). As a Python `bytes` it stayed
+    resident after it was freed (the free-threaded build's allocator; 600 MB on the
+    Flip4), under the copy `torch._C._et_load` made. A real Linear is lowered here:
+    neither `_et_serialize_pte` nor `_et_load` may run, the program's byte count is
+    the one `_et_serialize_pte` gives for the same program, and it computes eager's
+    result in the delegate. It is loaded with `release_loaded_data`: the weight's
+    pages go back to the system once XNNPACK packed them (427 MB for SmolLM2-135M on
+    the Flip4, held twice until then), counted by `EtProgram.released_bytes`; a
+    second `load_method` is refused by name."""
+    if not _need_runtime():
+        return
+    env = dict(os.environ)
+    scratch = _REPO_ROOT / ".scratch"
+    scratch.mkdir(exist_ok=True)
+    env["TMPDIR"] = str(scratch)
+    env.pop("TORCHNATIVE_DEVICE_HOST", None)
+    env["PYTHONPATH"] = os.pathsep.join([_VENDOR_DIR, str(_SUPPORT_DIR)])
+    env["TORCH_USE_RTLD_GLOBAL"] = "1"
+    proc = subprocess.run([sys.executable, "-c", _DIRECT_SIDE], capture_output=True, text=True,
+                          env=env, timeout=900)
+    line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith(_MARK)), None)
+    assert proc.returncode == 0 and line is not None, (
+        f"the side exited {proc.returncode}; stderr tail:\n" + "\n".join(proc.stderr.splitlines()[-30:]))
+    rec = json.loads(line[len(_MARK):])
+    calls, info = rec["calls"], rec["info"]
+    assert (calls["bytes"], calls["load"], calls["direct"]) == (0, 0, 1), calls
+    assert rec["max_abs_diff"] <= 1e-4, rec["max_abs_diff"]
+    assert info["program_bytes"] == calls["nbytes"][0], (info["program_bytes"], calls)
+    assert rec["sink_idle"], "the context was left active"
+
+    # The delegate's unpacked weight went back to the system once it was packed
+    # (the loader counts what madvise took), and the packed copy still computes.
+    weight_bytes = 512 * 512 * 4
+    assert calls["release"] is True, calls
+    assert weight_bytes - 2 * 65536 <= info["released_bytes"] <= info["program_bytes"], info
+    assert rec["again_equal"], "the second execution differs once the weights were released"
+    assert info["counters"]["delegate_calls"] == {"XnnpackBackend": 2}, info["counters"]
+    # A released range reads as zeros, so loading the method again is refused by name.
+    assert rec["second_load"] and "released" in rec["second_load"] and "443" in rec["second_load"], (
+        f"a method was loaded a second time from released program data: {rec['second_load']}")
+    # A second program inside one context is refused by name, not loaded over the first.
+    assert rec["second_program"] and "second program" in rec["second_program"], rec["second_program"]
+    print(f"ok   etnpu: the program is serialised into the runtime's buffer, with no bytes and no "
+          f"_et_load; {info['released_bytes']} of {info['program_bytes']} bytes released after packing")
 
 
 def test_the_partitions_are_deepcopied_one_at_a_time_for_preprocess():

@@ -30,37 +30,40 @@ fn alignment(name: &str, v: Option<i64>) -> PyResult<Option<usize>> {
 /// `NamedDataStoreOutput.buffers` and `named_entries` its `pte_data` as
 /// `(key, buffer_index, alignment)` in dict order. The bytes are
 /// `bytes(serialize_pte_binary(...))` of executorch 1.4.1.
-#[pyfunction]
-#[pyo3(name = "_et_serialize_pte", signature = (program, mutable_data = None, named_buffers = None, named_entries = None, *, extract_delegate_segments = false, segment_alignment = 128, constant_tensor_alignment = None, delegate_alignment = None))]
-#[allow(clippy::too_many_arguments)]
-fn et_serialize_pte(
-    py: Python<'_>,
-    program: &Bound<'_, PyAny>,
-    mutable_data: Option<Vec<Bound<'_, PyAny>>>,
-    named_buffers: Option<Vec<Bound<'_, PyAny>>>,
-    named_entries: Option<Vec<(String, usize, Option<usize>)>>,
-    extract_delegate_segments: bool,
-    segment_alignment: i64,
-    constant_tensor_alignment: Option<i64>,
-    delegate_alignment: Option<i64>,
-) -> PyResult<Py<PyBytes>> {
-    if segment_alignment <= 0 {
-        return Err(PyValueError::new_err(format!("Bad segment_alignment {segment_alignment}")));
+/// The arguments `_et_serialize_pte` and `_et_serialize_pte_load` share.
+pub(crate) struct PteArgs<'py> {
+    pub program: Bound<'py, PyAny>,
+    pub mutable_data: Option<Vec<Bound<'py, PyAny>>>,
+    pub named_buffers: Option<Vec<Bound<'py, PyAny>>>,
+    pub named_entries: Option<Vec<(String, usize, Option<usize>)>>,
+    pub extract_delegate_segments: bool,
+    pub segment_alignment: i64,
+    pub constant_tensor_alignment: Option<i64>,
+    pub delegate_alignment: Option<i64>,
+}
+
+/// Lays the program out and hands the image to `write`, which copies it into
+/// its destination. Issue #443: the named buffers (XNNPACK's weights) are
+/// borrowed from the Python `bytes` objects, not copied, so the weights are
+/// copied once, by `write`.
+pub(crate) fn with_pte_image<T>(
+    args: PteArgs<'_>,
+    write: impl FnOnce(&et_pte::PteImage<'_>) -> PyResult<T>,
+) -> PyResult<T> {
+    if args.segment_alignment <= 0 {
+        return Err(PyValueError::new_err(format!("Bad segment_alignment {}", args.segment_alignment)));
     }
     let opt = PteOptions {
-        extract_delegate_segments,
-        segment_alignment: segment_alignment as usize,
-        constant_tensor_alignment: alignment("constant_tensor_alignment", constant_tensor_alignment)?,
-        delegate_alignment: alignment("delegate_alignment", delegate_alignment)?,
+        extract_delegate_segments: args.extract_delegate_segments,
+        segment_alignment: args.segment_alignment as usize,
+        constant_tensor_alignment: alignment("constant_tensor_alignment", args.constant_tensor_alignment)?,
+        delegate_alignment: alignment("delegate_alignment", args.delegate_alignment)?,
     };
-    let mutable = match mutable_data {
+    let mutable = match &args.mutable_data {
         None => None,
         Some(v) => Some(v.iter().map(et_pte::coerce_bytes).collect::<PyResult<Vec<_>>>()?),
     };
-    // Issue #443: the named buffers (XNNPACK's weights) are borrowed from the
-    // Python `bytes` objects, not copied, and the program is written straight
-    // into the returned `bytes`, so the weights are copied once here.
-    let named_objs = match (named_buffers, named_entries) {
+    let named_objs = match (&args.named_buffers, &args.named_entries) {
         (None, None) => None,
         (Some(b), Some(e)) => Some((b, e)),
         _ => return Err(PyValueError::new_err("named_buffers and named_entries go together")),
@@ -69,7 +72,7 @@ fn et_serialize_pte(
     let mut entries: Vec<NamedEntry> = Vec::new();
     let has_named = named_objs.is_some();
     if let Some((b, e)) = &named_objs {
-        for o in b {
+        for o in b.iter() {
             borrowed.push(match o.cast::<PyBytes>() {
                 Ok(pb) => Cow::Borrowed(pb.as_bytes()),
                 Err(_) => Cow::Owned(et_pte::coerce_bytes(o)?),
@@ -85,12 +88,41 @@ fn et_serialize_pte(
             .collect();
     }
     let named = if has_named { Some((borrowed.as_slice(), entries)) } else { None };
-    let image = et_pte::serialize_pte(program, mutable, named, &opt)?;
-    let out = PyBytes::new_with(py, image.len(), |dst| {
-        image.write_to(dst);
-        Ok(())
-    })?;
-    Ok(out.unbind())
+    let image = et_pte::serialize_pte(&args.program, mutable, named, &opt)?;
+    write(&image)
+}
+
+#[pyfunction]
+#[pyo3(name = "_et_serialize_pte", signature = (program, mutable_data = None, named_buffers = None, named_entries = None, *, extract_delegate_segments = false, segment_alignment = 128, constant_tensor_alignment = None, delegate_alignment = None))]
+#[allow(clippy::too_many_arguments)]
+fn et_serialize_pte(
+    py: Python<'_>,
+    program: &Bound<'_, PyAny>,
+    mutable_data: Option<Vec<Bound<'_, PyAny>>>,
+    named_buffers: Option<Vec<Bound<'_, PyAny>>>,
+    named_entries: Option<Vec<(String, usize, Option<usize>)>>,
+    extract_delegate_segments: bool,
+    segment_alignment: i64,
+    constant_tensor_alignment: Option<i64>,
+    delegate_alignment: Option<i64>,
+) -> PyResult<Py<PyBytes>> {
+    let args = PteArgs {
+        program: program.clone(),
+        mutable_data,
+        named_buffers,
+        named_entries,
+        extract_delegate_segments,
+        segment_alignment,
+        constant_tensor_alignment,
+        delegate_alignment,
+    };
+    with_pte_image(args, |image| {
+        let out = PyBytes::new_with(py, image.len(), |dst| {
+            image.write_to(dst);
+            Ok(())
+        })?;
+        Ok(out.unbind())
+    })
 }
 
 /// `torch._C._et_dataclass_json(obj) -> str`: the text of

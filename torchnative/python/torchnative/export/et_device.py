@@ -110,7 +110,7 @@ def runtime_refusal():
     if not got.get("xnnpack_available"):
         return (f"the runtime has no {DELEGATE} registered "
                 f"(registered: {got.get('backends')})")
-    for name in ("_et_serialize_pte", "_et_serialize_xnnpack"):
+    for name in ("_et_serialize_pte", "_et_serialize_pte_load", "_et_serialize_xnnpack"):
         if not hasattr(torch._C, name):
             return f"torch._C has no {name}, so no program can be serialised in memory"
     try:
@@ -247,28 +247,33 @@ def _graph_report(ep):
 
 
 def _emit_and_load(hand):
-    """Serialise the lowered program and load it, releasing each stage first.
+    """Serialise the lowered program into the runtime and load it there.
 
-    Issue #443 (Flip4, SmolLM2-135M float32): `_et_load` went from 1926 to
-    2554 MB RSS while the exported, edge and executorch programs were still
-    referenced by the lowering frame; `torch._C._et_load` copies the bytes it is
-    given (et.rs), so none of them is needed once the bytes exist. `hand` is a
-    one-item list holding the caller's only reference to the
-    `EdgeProgramManager`, so it can be dropped here. FX graphs hold reference
-    cycles, so a collection is what actually frees them. Returns the loaded
-    program and the byte count."""
+    Issue #443 (Flip4, SmolLM2-135M float32). `hand` is a one-item list holding
+    the caller's only reference to the `EdgeProgramManager`, so it is dropped
+    here, once it is emitted. The program is written straight into the buffer
+    the loaded program owns (`et_serialize.loading_into_runtime`): as a Python
+    `bytes` it was 622 MB that stayed resident after it was freed, under a
+    second 622 MB copy made by `torch._C._et_load`. It is loaded with
+    `release=True`: `load_method` is called once per program here, and the
+    delegate's unpacked weights (427 MB) go back to the system as each
+    subgraph is packed. FX graphs hold reference
+    cycles, so a collection is what actually frees the emitted stages. Returns
+    the loaded program and its byte count."""
     import gc
 
-    import torch
+    from . import et_serialize
 
-    et = hand.pop().to_executorch()
-    buf = et.buffer
+    with et_serialize.loading_into_runtime(release=True) as sink:
+        et = hand.pop().to_executorch()
     del et
+    prog = sink.program
+    if prog is None:
+        raise ExecuTorchUnsupported(
+            "nn.Module.to(torchnative.device.npu): to_executorch serialised no program "
+            "(issue #443), so there is nothing to load.")
     gc.collect()
-    prog = torch._C._et_load(buf)
-    nbytes = len(buf)
-    del buf
-    return prog, nbytes
+    return prog, prog.nbytes
 
 
 def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
@@ -335,6 +340,8 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
         "attention": attention,
         "rope": rope,
         "program_bytes": nbytes,
+        # Read after load_method: what the delegate packed and gave back (#443).
+        "released_bytes": prog.released_bytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
         "method_backends": list(meta.get("backends") or []),
@@ -452,6 +459,8 @@ def _lower_cache(model, forward, max_cache_len):
         "attention": attention,
         "rope": rope,
         "program_bytes": nbytes,
+        # Read after load_method: what the delegate packed and gave back (#443).
+        "released_bytes": prog.released_bytes,
         "delegated_subgraphs": delegated,
         "left_outside_delegate": left,
         "method_backends": list(meta.get("backends") or []),

@@ -33,8 +33,10 @@ runs no flatc and no exir serializer code.
 """
 
 import sys
+import threading
 
 __all__ = [
+    "loading_into_runtime",
     "SerializerNotLinked",
     "serialize_pte_binary",
     "serialize_xnnpack_binary",
@@ -59,6 +61,7 @@ HOLDERS = (
 )
 
 _state = {"installed": None}
+_sink = threading.local()
 
 
 def _c(name):
@@ -124,6 +127,20 @@ def serialize_pte_bytes(
     if named is not None:
         buffers = list(named.buffers)
         entries = [(key, entry.buffer_index, entry.alignment) for key, entry in named.pte_data.items()]
+    sink = getattr(_sink, "active", None)
+    if sink is not None:
+        # Issue #443: the program goes straight into the runtime's own buffer.
+        return sink.take(_c("_et_serialize_pte_load")(
+            pte_file.program,
+            mutable,
+            buffers,
+            entries,
+            extract_delegate_segments=bool(extract_delegate_segments),
+            segment_alignment=segment_alignment,
+            constant_tensor_alignment=constant_tensor_alignment,
+            delegate_alignment=delegate_alignment,
+            release_loaded_data=sink.release,
+        ))
     data = _c("_et_serialize_pte")(
         pte_file.program,
         mutable,
@@ -135,6 +152,46 @@ def serialize_pte_bytes(
         delegate_alignment=delegate_alignment,
     )
     return data
+
+
+class loading_into_runtime:
+    """Within this context, the one program this thread serialises is loaded
+    instead of returned (issue #443).
+
+    `torch._C._et_serialize_pte_load` writes the program into the aligned
+    buffer the loaded `EtProgram` owns, so it is never a Python `bytes` (which
+    the free-threaded build's allocator keeps resident after it is freed;
+    measured on the Flip4, 600 MB) and never copied by `_et_load`. The
+    serializer then returns empty bytes, and `program` holds the result. A
+    second program serialised inside the same context is refused by name: the
+    caller asked for one, and taking the wrong one would load a different
+    program without a word.
+
+    `release=True` loads it so that the delegates' weights go back to the
+    system once `load_method` has packed them (`EtProgram.released_bytes`);
+    each method of such a program can be loaded once."""
+
+    def __init__(self, release=False):
+        self.program = None
+        self.release = bool(release)
+
+    def take(self, program):
+        if self.program is not None:
+            raise RuntimeError(
+                "et_serialize.loading_into_runtime: a second program was serialised inside "
+                "one context (issue #443); the context loads exactly one")
+        self.program = program
+        return b""
+
+    def __enter__(self):
+        if getattr(_sink, "active", None) is not None:
+            raise RuntimeError("et_serialize.loading_into_runtime: already active on this thread")
+        _sink.active = self
+        return self
+
+    def __exit__(self, *exc):
+        _sink.active = None
+        return False
 
 
 def serialize_xnnpack_binary(xnnpack_graph, constant_data_bytes):

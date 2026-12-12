@@ -149,7 +149,13 @@ mod ffi {
         pub fn tn_et_backend_available(name: *const c_char) -> i32;
         pub fn tn_et_threadpool_threads() -> i32;
 
-        pub fn tn_et_program_load(data: *const u8, len: usize, out: *mut *mut tn_et_program) -> i32;
+        pub fn tn_et_program_load(
+            data: *const u8,
+            len: usize,
+            release_loaded_data: i32,
+            out: *mut *mut tn_et_program,
+        ) -> i32;
+        pub fn tn_et_program_released_bytes(program: *const tn_et_program) -> usize;
         pub fn tn_et_program_free(program: *mut tn_et_program);
         pub fn tn_et_program_num_methods(program: *const tn_et_program) -> usize;
         pub fn tn_et_program_method_name(program: *const tn_et_program, index: usize) -> *const c_char;
@@ -447,6 +453,46 @@ impl AlignedBytes {
     }
 }
 
+impl AlignedBytes {
+    /// `len` zero bytes (issue #443): the destination a serializer writes a
+    /// program into, so the program never exists as a second copy.
+    fn zeroed(len: usize) -> Option<Self> {
+        let layout = Layout::from_size_align(len.max(1), PROGRAM_ALIGNMENT).ok()?;
+        // SAFETY: layout has non-zero size.
+        let ptr = NonNull::new(unsafe { alloc::alloc_zeroed(layout) })?;
+        Some(Self { ptr, len, layout })
+    }
+}
+
+/// A program's bytes before it is loaded (issue #443): allocated once, with
+/// the alignment the runtime needs, written by the caller, then moved into
+/// `Program::load_owned` without a copy.
+pub struct ProgramBytes(AlignedBytes);
+
+// SAFETY: a uniquely owned heap allocation of plain bytes.
+unsafe impl Send for ProgramBytes {}
+
+impl ProgramBytes {
+    /// `len` zero bytes, or `None` when the allocation fails.
+    pub fn zeroed(len: usize) -> Option<ProgramBytes> {
+        AlignedBytes::zeroed(len).map(ProgramBytes)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.len == 0
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr is valid for len bytes, initialised (zeroed), and
+        // uniquely borrowed through &mut self.
+        unsafe { std::slice::from_raw_parts_mut(self.0.ptr.as_ptr(), self.0.len) }
+    }
+}
+
 impl Drop for AlignedBytes {
     fn drop(&mut self) {
         // SAFETY: allocated with exactly this layout in copy_of.
@@ -549,15 +595,41 @@ impl Program {
     /// `Program::Verification::InternalConsistency`. A truncated or garbage
     /// buffer is `InvalidProgram`.
     pub fn load(bytes: &[u8]) -> Result<Program, Error> {
-        init();
         let owned = AlignedBytes::copy_of(bytes).ok_or_else(|| {
             local(0x21, "Program::load".into(), format!("cannot allocate {} bytes for the program", bytes.len()))
         })?;
+        Self::load_aligned(owned, false)
+    }
+
+    /// Loads bytes the caller already wrote into a `ProgramBytes`, taking
+    /// them over without a copy (issue #443). Verification as in `load`.
+    ///
+    /// With `release_loaded_data`, the pages of each delegate segment and
+    /// named-data range go back to the system once the program's delegates
+    /// have loaded and freed them as often as they ever will (the first
+    /// `load_method` of each method; `tn_et.h`). A method loaded a second
+    /// time is then `InvalidState`, by name. `released_bytes` counts them.
+    pub fn load_owned(bytes: ProgramBytes, release_loaded_data: bool) -> Result<Program, Error> {
+        Self::load_aligned(bytes.0, release_loaded_data)
+    }
+
+    /// Bytes of the program given back to the system so far (0 unless it
+    /// was loaded with `release_loaded_data`).
+    pub fn released_bytes(&self) -> usize {
+        let _g = self.inner.guard();
+        // SAFETY: raw is a live program; calls serialized by the guard.
+        unsafe { ffi::tn_et_program_released_bytes(self.inner.raw.as_ptr()) }
+    }
+
+    fn load_aligned(owned: AlignedBytes, release_loaded_data: bool) -> Result<Program, Error> {
+        init();
         let mut raw: *mut ffi::tn_et_program = std::ptr::null_mut();
         // SAFETY: owned.ptr is valid for owned.len bytes and outlives the
         // program (it is moved into the same ProgramInner below).
-        let status = unsafe { ffi::tn_et_program_load(owned.ptr.as_ptr(), owned.len, &mut raw) };
-        check(status, || format!("Program::load of {} bytes", bytes.len()))?;
+        let status = unsafe {
+            ffi::tn_et_program_load(owned.ptr.as_ptr(), owned.len, i32::from(release_loaded_data), &mut raw)
+        };
+        check(status, || format!("Program::load of {} bytes", owned.len))?;
         let raw = NonNull::new(raw).ok_or_else(|| {
             local(0x01, "Program::load".into(), "the shim reported success and returned no program".into())
         })?;

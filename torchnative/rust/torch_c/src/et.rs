@@ -350,6 +350,54 @@ mod enabled {
         loaded.map(|inner| PyEtProgram { inner }).map_err(|e| runtime_err(py, e))
     }
 
+    /// `torch._C._et_serialize_pte_load(...)`, `_et_serialize_pte`'s
+    /// arguments (issue #443): serialises the program straight into the
+    /// aligned buffer the loaded program owns and loads it there, so the
+    /// program is never a Python `bytes` and never copied. The bytes are
+    /// `_et_serialize_pte`'s; the load is `_et_load`'s, with the same
+    /// verification and the same errors. `release_loaded_data=True` gives
+    /// the delegates' weights back to the system once they are packed
+    /// (`executorch_rt::Program::load_owned`); `EtProgram.released_bytes`
+    /// counts them, and a second `load_method` of a method is then refused.
+    #[pyfunction]
+    #[pyo3(name = "_et_serialize_pte_load", signature = (program, mutable_data = None, named_buffers = None, named_entries = None, *, extract_delegate_segments = false, segment_alignment = 128, constant_tensor_alignment = None, delegate_alignment = None, release_loaded_data = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn et_serialize_pte_load(
+        py: Python<'_>,
+        program: &Bound<'_, PyAny>,
+        mutable_data: Option<Vec<Bound<'_, PyAny>>>,
+        named_buffers: Option<Vec<Bound<'_, PyAny>>>,
+        named_entries: Option<Vec<(String, usize, Option<usize>)>>,
+        extract_delegate_segments: bool,
+        segment_alignment: i64,
+        constant_tensor_alignment: Option<i64>,
+        delegate_alignment: Option<i64>,
+        release_loaded_data: bool,
+    ) -> PyResult<PyEtProgram> {
+        let args = crate::et_serialize::PteArgs {
+            program: program.clone(),
+            mutable_data,
+            named_buffers,
+            named_entries,
+            extract_delegate_segments,
+            segment_alignment,
+            constant_tensor_alignment,
+            delegate_alignment,
+        };
+        let bytes = crate::et_serialize::with_pte_image(args, |image| {
+            let mut bytes = rt::ProgramBytes::zeroed(image.len()).ok_or_else(|| {
+                pyo3::exceptions::PyMemoryError::new_err(format!(
+                    "cannot allocate {} bytes for the program",
+                    image.len()
+                ))
+            })?;
+            image.write_to(bytes.as_mut_slice());
+            Ok(bytes)
+        })?;
+        let loaded = py.detach(move || rt::Program::load_owned(bytes, release_loaded_data));
+        loaded.map(|inner| PyEtProgram { inner }).map_err(|e| runtime_err(py, e))
+    }
+
     fn slot_dict<'py>(py: Python<'py>, s: &rt::SlotMeta) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         let tag = match s.tag {
@@ -414,6 +462,14 @@ mod enabled {
         #[getter]
         fn nbytes(&self) -> usize {
             self.inner.nbytes()
+        }
+
+        /// Bytes of the program given back to the system after its delegates
+        /// packed them (issue #443); 0 unless loaded with
+        /// `release_loaded_data=True`.
+        #[getter]
+        fn released_bytes(&self) -> usize {
+            self.inner.released_bytes()
         }
 
         fn __repr__(&self) -> String {
@@ -683,6 +739,7 @@ mod enabled {
         m.add_function(wrap_pyfunction!(et_registered_kernels, m)?)?;
         m.add_function(wrap_pyfunction!(et_registered_backends, m)?)?;
         m.add_function(wrap_pyfunction!(et_load, m)?)?;
+        m.add_function(wrap_pyfunction!(et_serialize_pte_load, m)?)?;
         m.add_function(wrap_pyfunction!(et_flatc_json_to_binary, m)?)?;
         m.add_function(wrap_pyfunction!(et_serialize_xnnpack, m)?)?;
         Ok(())
