@@ -74,6 +74,16 @@
 #include <executorch/schema/extended_header.h>
 #include <executorch/schema/program_generated.h>
 
+#include <executorch/backends/xnnpack/runtime/XNNHeader.h>
+#include <executorch/backends/xnnpack/serialization/schema_generated.h>
+
+#include <mutex>
+#include <unordered_map>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 namespace et = ::executorch::runtime;
 namespace etr = ::executorch::ET_RUNTIME_NAMESPACE;
 using ::executorch::aten::ScalarType;
@@ -441,8 +451,157 @@ int32_t io_meta(
 
 // ------------------------------------------------------------------ handles
 
+// The loader of a program's bytes (issue #443). It reads the caller's buffer
+// in place, as BufferDataLoader does. When releasing is on, a range that has
+// been loaded as many times as the program's delegates will ever load it, and
+// whose buffers have all been freed, has its whole pages given back to the
+// system (madvise): the XNNPACK delegate packs its weights into its own memory
+// during Method::init and frees the unpacked buffer, so until then SmolLM2-135M
+// kept its 427 MB of weights twice (measured on the Flip4). A range that was
+// given back reads as zeros, so loading it again is refused by name instead of
+// answered with zeros. Only ranges with a known use count (`expect`) are ever
+// released; everything else behaves as BufferDataLoader.
+class TnLoader final : public et::DataLoader {
+ public:
+  TnLoader(const void* data, size_t size)
+      : data_(static_cast<const uint8_t*>(data)), size_(size) {}
+
+  // One more load of [offset, offset + size) is expected before it may go.
+  void expect(size_t offset, size_t size) {
+    std::lock_guard<std::mutex> g(mu_);
+    Range& r = ranges_[offset];
+    if (r.expected == 0) {
+      r.size = size;
+    } else if (r.size != size) {
+      r.never = true;
+    }
+    r.expected += 1;
+  }
+
+  // A range some loader of unknown habits may read: never released.
+  void keep(size_t offset) {
+    std::lock_guard<std::mutex> g(mu_);
+    ranges_[offset].never = true;
+  }
+
+  size_t released_bytes() const {
+    std::lock_guard<std::mutex> g(mu_);
+    return released_bytes_;
+  }
+
+  ET_NODISCARD Result<et::FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      ET_UNUSED const DataLoader::SegmentInfo& segment_info) const override {
+    if (offset > size_ || size > size_ - offset) {
+      note("program data: offset %zu + size %zu is past the program's %zu bytes",
+           offset, size, size_);
+      return Error::InvalidArgument;
+    }
+    std::lock_guard<std::mutex> g(mu_);
+    for (const auto& gone : released_) {
+      if (offset < gone.second && gone.first < offset + size) {
+        note("program data at [%zu, %zu) was released after its delegates packed it "
+             "(issue #443); a method of this program cannot be loaded a second time. "
+             "Load the program again.",
+             gone.first, gone.second);
+        return Error::InvalidState;
+      }
+    }
+    auto it = ranges_.find(offset);
+    if (it == ranges_.end() || it->second.never || it->second.size != size) {
+      return et::FreeableBuffer(data_ + offset, size, /*free_fn=*/nullptr);
+    }
+    it->second.loaded += 1;
+    it->second.live += 1;
+    return et::FreeableBuffer(
+        data_ + offset, size, &TnLoader::on_free, const_cast<TnLoader*>(this));
+  }
+
+  ET_NODISCARD Result<size_t> size() const override {
+    return size_;
+  }
+
+  ET_NODISCARD Error load_into(
+      size_t offset,
+      size_t size,
+      const SegmentInfo& segment_info,
+      void* buffer) const override {
+    if (buffer == nullptr) {
+      return Error::InvalidArgument;
+    }
+    Result<et::FreeableBuffer> got = load(offset, size, segment_info);
+    if (!got.ok()) {
+      return got.error();
+    }
+    std::memcpy(buffer, got->data(), size);
+    got->Free();
+    return Error::Ok;
+  }
+
+ private:
+  struct Range {
+    size_t size = 0;
+    uint32_t expected = 0;
+    uint32_t loaded = 0;
+    uint32_t live = 0;
+    bool never = false;
+  };
+
+  static void on_free(void* context, void* data, size_t size) {
+    static_cast<TnLoader*>(context)->freed(static_cast<const uint8_t*>(data), size);
+  }
+
+  void freed(const uint8_t* data, size_t size) {
+    std::lock_guard<std::mutex> g(mu_);
+    size_t offset = static_cast<size_t>(data - data_);
+    auto it = ranges_.find(offset);
+    if (it == ranges_.end() || it->second.live == 0) {
+      return;
+    }
+    Range& r = it->second;
+    r.live -= 1;
+    if (r.live != 0 || r.never || r.loaded < r.expected || r.size != size) {
+      return;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    long page_l = sysconf(_SC_PAGESIZE);
+    if (page_l <= 0) {
+      return;
+    }
+    uintptr_t page = static_cast<uintptr_t>(page_l);
+    uintptr_t lo = reinterpret_cast<uintptr_t>(data_ + offset);
+    uintptr_t hi = lo + size;
+    uintptr_t first = (lo + page - 1) / page * page;
+    uintptr_t last = hi / page * page;
+    if (first >= last) {
+      return;
+    }
+#if defined(__APPLE__)
+    int advice = MADV_FREE;
+#else
+    int advice = MADV_DONTNEED;
+#endif
+    if (madvise(reinterpret_cast<void*>(first), last - first, advice) != 0) {
+      return;
+    }
+    // The pages are gone (zeros on the next read), so the whole range is.
+    released_.emplace_back(offset, offset + size);
+    released_bytes_ += last - first;
+    ranges_.erase(it);
+#endif
+  }
+
+  const uint8_t* data_;
+  size_t size_;
+  mutable std::mutex mu_;
+  mutable std::unordered_map<size_t, Range> ranges_;
+  mutable std::vector<std::pair<size_t, size_t>> released_;
+  mutable size_t released_bytes_ = 0;
+};
+
 struct tn_et_program {
-  BufferDataLoader loader;
+  TnLoader loader;
   etr::Program* program = nullptr;
   // The caller's bytes (see tn_et.h for the lifetime). Program::load reads
   // the program flatbuffer at offset 0 of this buffer and verifies it; the
@@ -496,6 +655,155 @@ const char* delegate_id(
     return nullptr;
   }
   return delegate->id()->c_str();
+}
+
+// Issue #443: tells the loader how often each range of a loaded (so verified)
+// program will be loaded, so it can give a range back once that many loads
+// have come and gone. What is counted is what the runtime and the XNNPACK
+// backend do during Method::init (method.cpp, XNNCompiler.cpp of ExecuTorch
+// 1.4.1): each delegate loads its processed segment once, and each tensor
+// value of its graph loads its named constant once, plus once more for a
+// per-channel scale buffer. Anything this cannot account for is kept: a
+// program with a delegate of another backend keeps every named range (that
+// backend may read them, an unknown number of times), and a payload that does
+// not parse keeps its ranges. A wrong count cannot answer with wrong data:
+// the loader refuses a load of a released range by name.
+void plan_releases(tn_et_program* program, size_t len) {
+  namespace fbx = fb_xnnpack;
+  using ::executorch::backends::xnnpack::delegate::XNNHeader;
+  const executorch_flatbuffer::Program* fb =
+      executorch_flatbuffer::GetProgram(program->data);
+  if (fb == nullptr || fb->segments() == nullptr || fb->execution_plan() == nullptr) {
+    return;
+  }
+  Result<et::ExtendedHeader> eh = et::ExtendedHeader::Parse(program->data, len);
+  if (!eh.ok()) {
+    return;
+  }
+  size_t base = static_cast<size_t>(eh->segment_base_offset);
+  auto segment = [&](uint32_t index, size_t* offset, size_t* size) {
+    if (index >= fb->segments()->size() || fb->segments()->Get(index) == nullptr) {
+      return false;
+    }
+    *offset = base + static_cast<size_t>(fb->segments()->Get(index)->offset());
+    *size = static_cast<size_t>(fb->segments()->Get(index)->size());
+    return *offset <= len && *size <= len - *offset;
+  };
+  std::unordered_map<std::string, uint32_t> named;  // key -> segment index
+  if (fb->named_data() != nullptr) {
+    for (const executorch_flatbuffer::NamedData* nd : *fb->named_data()) {
+      if (nd != nullptr && nd->key() != nullptr) {
+        named[nd->key()->str()] = nd->segment_index();
+      }
+    }
+  }
+  bool only_xnnpack = true;
+  std::vector<std::pair<size_t, size_t>> uses;  // (offset, size), one per load
+  for (const executorch_flatbuffer::ExecutionPlan* plan : *fb->execution_plan()) {
+    if (plan == nullptr || plan->delegates() == nullptr) {
+      continue;
+    }
+    for (const executorch_flatbuffer::BackendDelegate* d : *plan->delegates()) {
+      if (d == nullptr || d->id() == nullptr || d->processed() == nullptr ||
+          std::strcmp(d->id()->c_str(), "XnnpackBackend") != 0) {
+        only_xnnpack = false;
+        continue;
+      }
+      const uint8_t* payload = nullptr;
+      size_t payload_size = 0;
+      if (d->processed()->location() == executorch_flatbuffer::DataLocation::SEGMENT) {
+        size_t offset = 0;
+        if (!segment(d->processed()->index(), &offset, &payload_size)) {
+          only_xnnpack = false;
+          continue;
+        }
+        payload = program->data + offset;
+        uses.emplace_back(offset, payload_size);
+      } else {
+        auto* inl = fb->backend_delegate_data();
+        if (inl == nullptr || d->processed()->index() >= inl->size() ||
+            inl->Get(d->processed()->index()) == nullptr ||
+            inl->Get(d->processed()->index())->data() == nullptr) {
+          only_xnnpack = false;
+          continue;
+        }
+        payload = inl->Get(d->processed()->index())->data()->data();
+        payload_size = inl->Get(d->processed()->index())->data()->size();
+      }
+      // Named constants are read only when the payload has the XH00 header
+      // (XNNCompiler.cpp, getConstantDataPtr).
+      Result<XNNHeader> header = XNNHeader::Parse(payload, payload_size);
+      if (!header.ok()) {
+        continue;
+      }
+      if (static_cast<size_t>(header->flatbuffer_offset) > payload_size ||
+          static_cast<size_t>(header->flatbuffer_size) >
+              payload_size - header->flatbuffer_offset) {
+        only_xnnpack = false;
+        continue;
+      }
+      const uint8_t* graph_data = payload + header->flatbuffer_offset;
+      flatbuffers::Verifier verifier(graph_data, header->flatbuffer_size);
+      if (!verifier.VerifyBuffer<fbx::XNNGraph>(nullptr)) {
+        only_xnnpack = false;
+        continue;
+      }
+      const fbx::XNNGraph* graph = fbx::GetXNNGraph(graph_data);
+      if (graph == nullptr || graph->xvalues() == nullptr || graph->constant_data() == nullptr) {
+        continue;
+      }
+      auto use = [&](uint32_t buffer_idx) {
+        if (buffer_idx == 0 || buffer_idx >= graph->constant_data()->size()) {
+          return;
+        }
+        const fbx::ConstantDataOffset* c = graph->constant_data()->Get(buffer_idx);
+        if (c == nullptr || c->named_key() == nullptr) {
+          return;
+        }
+        auto it = named.find(c->named_key()->str());
+        size_t offset = 0, size = 0;
+        if (it != named.end() && segment(it->second, &offset, &size)) {
+          uses.emplace_back(offset, size);
+        }
+      };
+      for (const fbx::XValue* value : *graph->xvalues()) {
+        if (value == nullptr) {
+          continue;
+        }
+        const fbx::XNNTensorValue* tensor = nullptr;
+        if (value->xvalue_union_type() == fbx::XValueUnion::XNNTensorValue) {
+          tensor = value->xvalue_union_as_XNNTensorValue();
+        } else if (value->xvalue_union_type() == fbx::XValueUnion::XNNQuantizedTensorValue) {
+          const fbx::XNNQuantizedTensorValue* q = value->xvalue_union_as_XNNQuantizedTensorValue();
+          if (q == nullptr) {
+            continue;
+          }
+          tensor = q->tensor_value();
+          if (q->quant_params_type() == fbx::XNNQuantParams::PerChannelQuant &&
+              q->quant_params_as_PerChannelQuant() != nullptr) {
+            use(q->quant_params_as_PerChannelQuant()->scale_buffer_idx());
+          } else if (q->quant_params_type() == fbx::XNNQuantParams::PerChannelGroupQuant &&
+                     q->quant_params_as_PerChannelGroupQuant() != nullptr) {
+            use(q->quant_params_as_PerChannelGroupQuant()->scale_buffer_idx());
+          }
+        }
+        if (tensor != nullptr) {
+          use(tensor->constant_buffer_idx());
+        }
+      }
+    }
+  }
+  for (const auto& u : uses) {
+    program->loader.expect(u.first, u.second);
+  }
+  if (!only_xnnpack) {
+    for (const auto& kv : named) {
+      size_t offset = 0, size = 0;
+      if (segment(kv.second, &offset, &size)) {
+        program->loader.keep(offset);
+      }
+    }
+  }
 }
 
 // Every registered backend, comma separated, for a refusal's message.
@@ -705,7 +1013,11 @@ int32_t tn_et_threadpool_threads(void) {
   return static_cast<int32_t>(pool->get_thread_count());
 }
 
-int32_t tn_et_program_load(const uint8_t* data, size_t len, tn_et_program** out) {
+int32_t tn_et_program_load(
+    const uint8_t* data,
+    size_t len,
+    int32_t release_loaded_data,
+    tn_et_program** out) {
   ensure_init();
   log_clear();
   if (out == nullptr) {
@@ -740,12 +1052,19 @@ int32_t tn_et_program_load(const uint8_t* data, size_t len, tn_et_program** out)
     delete handle;
     return code(Error::MemoryAllocationFailed);
   }
+  if (release_loaded_data != 0) {
+    plan_releases(handle, len);
+  }
   *out = handle;
   return kOk;
 }
 
 void tn_et_program_free(tn_et_program* program) {
   delete program;
+}
+
+size_t tn_et_program_released_bytes(const tn_et_program* program) {
+  return program != nullptr ? program->loader.released_bytes() : 0;
 }
 
 size_t tn_et_program_num_methods(const tn_et_program* program) {

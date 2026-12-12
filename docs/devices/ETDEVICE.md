@@ -197,6 +197,40 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
     decode method beside a symbolic prefill would also need both methods to share one KV arena,
     which `executorch_rt` does not do (it allocates each method's planned memory at load_method).
     What would move decode speed is fewer weight bytes per token (agent proposal, not confirmed).
+- **First-call memory (issue #443 step 5).** Agent's analysis and fixes, measured on the Flip4
+  (SM-F721N, CPython 3.15.0t, SmolLM2-135M float32, 32 new tokens, adb launcher, 2026-12-12); both
+  generates gave the reference's 32 ids in every row.
+  - *Cause.* The free-threaded build's allocator (mimalloc) does not give freed memory back to the
+    system on the phone: 600 MB of `bytes`, deleted and collected, stayed resident whatever their
+    size class. So everything the lowering made as Python `bytes` stayed under the native
+    allocations that followed. At the 3648 MB peak, 1894 MB was the Python heap and 1734 MB native.
+  - *The program is serialised into the runtime.* `torch._C._et_serialize_pte_load` writes it once,
+    into the buffer the loaded program owns (`et_serialize.loading_into_runtime`). It was a 622 MiB
+    `bytes` that `torch._C._et_load` then copied. The buffer is a `calloc`, so its pages are resident
+    only as they are written.
+  - *Packed weights are released.* The shim's loader gives the pages of each delegate segment and
+    named-data range back to the system (`madvise`) once the delegates have loaded and freed it as
+    often as they will, counted from the program (`tn_et.cpp`, `plan_releases`). XNNPACK packs its
+    weights into its own memory during `load_method`, so until then they were resident twice. The
+    report's `released_bytes` is what went back: 537,067,520 of 652,299,776 bytes. A method of such
+    a program loads once; a second load is refused by name (`EtInvalidState`).
+  - *Delegated weights are read in place.* XNNPACK's preprocess hands the named-data store an
+    `et_serialize.TensorBytes` (the tensor's storage behind the buffer protocol) where it copied
+    the weight into `bytes` twice. The serializer releases each one as its segment is copied. The
+    shim's `untyped_storage()` is a copy on every call, so it is asked once and not kept.
+  - *Result.*
+
+    | state | VmHWM | resident after the first call | lowest MemAvailable | Python heap, most |
+    |---|---|---|---|---|
+    | develop 484f050e | 3653 MB | 3413 MB | 769 MB | 1894 MB |
+    | program into the runtime, packed weights released | 2956 MB | 2797 MB | 1692 MB | 1425 MB |
+    | and weights in place, buffer from `calloc` | 2520 MB | 2263 MB | 1868 MB | 879 MB |
+
+  - *Not done.* The Python heap still holds what the lowering freed (about 880 MB resident, of
+    which the imports and the model's loader are about 400 MB). `MIMALLOC_PURGE_DELAY=0` set before
+    the interpreter starts, plus one large allocation after the frees, returned all of it in a
+    probe (1632 to 81 MB); alone, in a full run, it changed nothing (3725 MB). It is an
+    environment variable of the app or launcher, not something torchnative can set.
   - *Device rerun harness.* `scripts/devices/etnpu_stages.py` measures the stages of the Flip4
     table of 2026-11-30 (issue #443, comment 7264281338): seconds, RSS before, at its peak and
     after, and MemAvailable per stage, both generates against the reference ids, and the report's

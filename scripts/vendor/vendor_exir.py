@@ -193,6 +193,19 @@ PATCHES = [
      '    method_to_partitioned_program = {\n        method_name: [\n            # perform deep copy here in case backends change graph inside preprocess method\n            copy.deepcopy(node.meta["submodule_program"])\n            for node in call_submodule_nodes\n        ]\n        for method_name, call_submodule_nodes in method_to_submodules_nodes.items()\n    }\n',
      '    method_to_partitioned_program = {\n        # perform deep copy here in case backends change graph inside preprocess method\n        # torchnative (#443): one partition at a time, as preprocess reads it\n        method_name: _DeepcopyOnRead(call_submodule_nodes)\n        for method_name, call_submodule_nodes in method_to_submodules_nodes.items()\n    }\n',
      1),
+    # Issue #443: XNNPACK's preprocess copied each delegated weight into a
+    # Python bytes twice (once to hash it, once for the named-data store): 540
+    # MB of bytes for SmolLM2-135M float32, which the free-threaded build's
+    # allocator kept resident on the Flip4 after they were freed. The store
+    # now holds `TensorBytes`, the tensor's storage read in place.
+    ("backends/xnnpack/operators/node_visitor.py",
+     '        size = const_val.untyped_storage().nbytes()\n        array_type = ctypes.c_char * size\n        array = ctypes.cast(\n            const_val.untyped_storage().data_ptr(),\n            ctypes.POINTER(array_type),\n        ).contents\n\n        check_or_raise(\n            size > 0,\n            f"Serializing constant data node {tensor} but tensor value has no bytes",\n        )\n        sha256_hash = hashlib.sha256(bytes(array))\n        named_key = sha256_hash.hexdigest()\n\n        size = const_val.untyped_storage().nbytes()\n',
+     '        # torchnative (#443): the weight is read where the tensor holds it,\n        # not copied into bytes (twice: once to hash, once to keep), and its\n        # storage is asked for once (the shim\'s is a snapshot on every call).\n        from torchnative.export.et_serialize import TensorBytes\n\n        array = TensorBytes(const_val)\n        size = len(array)\n\n        check_or_raise(\n            size > 0,\n            f"Serializing constant data node {tensor} but tensor value has no bytes",\n        )\n        sha256_hash = hashlib.sha256(array)\n        named_key = sha256_hash.hexdigest()\n\n',
+     1),
+    ("backends/xnnpack/operators/node_visitor.py",
+     '        self._named_data_store.add_named_data(\n            named_key,\n            bytes(array),\n            alignment=CONSTANT_TENSOR_ALIGNMENT,\n',
+     '        self._named_data_store.add_named_data(\n            named_key,\n            array,  # torchnative (#443)\n            alignment=CONSTANT_TENSOR_ALIGNMENT,\n',
+     1),
     # Issue #443: the XNNPACK group partitioner walked each external user's
     # transitive closure in Python to look for the merged partition; that walk
     # was 57 of 354 profiled seconds of SmolLM2-135M's lowering (host,
