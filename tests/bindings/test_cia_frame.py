@@ -1047,6 +1047,48 @@ print(json.dumps({"is_shim": IS_SHIM, "out": out}))
 '''
 
 
+_FAKE_ALONE_PROBE = r'''
+import json, sys
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils._python_dispatch import TorchDispatchMode
+IS_SHIM = hasattr(torch._C, "_aten_implemented")
+assert IS_SHIM == (sys.argv[1] == "shim"), ("shim" if IS_SHIM else "upstream", sys.argv[1])  # AGENTS.md 15.2
+
+def meta(t):
+    return [type(t).__name__, list(t.shape), str(t.dtype), bool(t.requires_grad), t.grad_fn is not None]
+
+def row():
+    return dict(torch._C._shim_cia_counters().get("aten.linear.default", {})) if IS_SHIM else None
+
+class Log(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.seen.append(str(func))
+        return func(*args, **(kwargs or {}))
+
+out = {}
+mode = FakeTensorMode()
+with mode:
+    x, w, b = torch.empty(3, 8), torch.empty(4, 8), torch.empty(4)
+    w.requires_grad_(True)
+    before = row()
+    with torch.no_grad():
+        y = [torch.nn.functional.linear(x, w, b) for _ in range(3)][-1]
+    out["alone"] = {"meta": meta(y), "before": before, "after": row()}
+    before = row()
+    y = torch.nn.functional.linear(x, w, b)
+    out["grad"] = {"meta": meta(y), "before": before, "after": row()}
+    before = row()
+    with torch.no_grad(), Log() as log:
+        y = torch.nn.functional.linear(x, w, b)
+    out["watched"] = {"meta": meta(y), "seen": log.seen, "before": before, "after": row()}
+print(json.dumps({"is_shim": IS_SHIM, "out": out}))
+'''
+
+
 _SHIM_PROBE = r'''
 import json, sys
 import torch
@@ -2035,6 +2077,36 @@ def test_an_uncovered_op_refuses_by_name():
     assert got["pending"] == [], got["pending"]
     assert got["stft_op_dk"] == [9, 13], got["stft_op_dk"]
     assert got["arm_non_aten"] is not None and "tnpl.f.default" in got["arm_non_aten"], got["arm_non_aten"]
+
+
+def test_a_lone_fake_mode_is_handed_the_op_and_anything_else_still_sees_the_body():
+    """Issue #443. When the only mode is a FakeTensorMode, the arguments are its
+    own fake tensors and no autograd graph is being built, nothing but that
+    mode can observe the decomposition, so the door hands it `linear` itself
+    (the `fake` counter) and its cache covers the repeats. The output's
+    metadata is upstream's. With a gradient to record, or with another mode
+    watching, the body still runs above the modes exactly as before: the
+    watcher sees upstream's ops, never `aten.linear.default`."""
+    if not _need_both():
+        return
+    shim = _run(_FAKE_ALONE_PROBE, True)["out"]
+    up = _run(_FAKE_ALONE_PROBE, False)["out"]
+    for case in ("alone", "grad", "watched"):
+        assert shim[case]["meta"] == up[case]["meta"], (case, shim[case]["meta"], up[case]["meta"])
+    # The aten ops only: under a fake mode upstream's watcher also receives
+    # `prim.device.default` (the C++ body reading a fake tensor's device),
+    # which this shim's body does not emit. That difference is not this test's.
+    aten = lambda seen: [n for n in seen if n.startswith("aten.")]  # noqa: E731
+    assert aten(shim["watched"]["seen"]) == aten(up["watched"]["seen"]), (
+        shim["watched"]["seen"], up["watched"]["seen"])
+    assert "aten.linear.default" not in shim["watched"]["seen"] and shim["watched"]["seen"], shim["watched"]
+
+    def moved(case, phase):
+        return shim[case]["after"].get(phase, 0) - (shim[case]["before"] or {}).get(phase, 0)
+
+    assert moved("alone", "fake") == 3 and moved("alone", "door") == 0, shim["alone"]
+    assert moved("grad", "fake") == 0 and moved("grad", "door") == 1, shim["grad"]
+    assert moved("watched", "fake") == 0 and moved("watched", "door") == 1, shim["watched"]
 
 
 def test_disarming_the_body_takes_linear_away():

@@ -277,6 +277,22 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
     17 passes over each delegate and each rebuilds every node (41%); `run_decompositions` (23%);
     inside both, `linear` on fake tensors is decomposed in Python by the shim's
     CompositeImplicitAutograd body every time (21%).
+  - *The `linear` part, done (2026-12-13).* The door decomposed `linear` (and `matmul` under it)
+    above the FakeTensorMode each time a pass re-ran a node: 10,529 bodies on a host profile. When
+    that mode is the only mode, the arguments are its own fake tensors and no autograd graph is
+    being built, nothing else can observe the pieces, so the door hands the mode the op itself
+    (`fake_mode_alone` in `bootstrap.py`, the `fake` counter of `_shim_cia_counters`) and the
+    mode's cache covers the repeats. With a gradient to record or another mode watching, the body
+    runs above the modes as before (`tests/bindings/test_cia_frame.py`). Same phone, single runs,
+    both generates equal to the reference's 32 ids, 34 delegates in both:
+
+    | state | lowering | first call | generate #2 |
+    |---|---|---|---|
+    | develop (a0da6957) | 158.8 s | 182.8 s | 24.2 tokens/s |
+    | and the lone fake mode handed the op | 139.2 s | 164.1 s | 24.3 tokens/s |
+
+    Host, under cProfile: lowering 119.2 s to 100.4 s, 1,512 bodies left. VmHWM was not measured
+    in these two runs.
   - *Left outside the delegate:* the KV write (`index_put`, 60), the cache-length bookkeeping
     (`select_copy`, `copy`, `add.Scalar`, 90), the positions (`arange`, `add.Tensor`, 65), and
     the mask and embedding at the head.

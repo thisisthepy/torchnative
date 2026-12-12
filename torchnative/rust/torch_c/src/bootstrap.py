@@ -14156,7 +14156,7 @@ def _install_cia(module, dispatch) -> None:
     def count(op_key, phase):
         row = counters.get(op_key)
         if row is None:
-            row = counters[op_key] = {"door": 0, "backend": 0, "op_dk": 0}
+            row = counters[op_key] = {"door": 0, "backend": 0, "op_dk": 0, "fake": 0}
         row[phase] += 1
 
     def overload(op_key):
@@ -14222,6 +14222,36 @@ def _install_cia(module, dispatch) -> None:
         enabled = getattr(module, "_is_inference_mode_enabled", None)
         return bool(enabled is not None and enabled())
 
+    def fake_mode_alone(args, kwargs):
+        """The op is about to be decomposed above a FakeTensorMode that is the
+        only mode there is, on that mode's own fake tensors, with no autograd
+        graph to build. Then nothing but that mode can observe the
+        decomposition, and all it does with the pieces is compute the output's
+        metadata. Handing it the op itself gives the same metadata through its
+        own `func.decompose()` path, which its cache covers; decomposed here,
+        each piece is a separate dispatch every time (issue #443: exir's passes
+        re-run every node of every delegate, and `linear` -> `matmul` -> their
+        pieces was 23% of the first-call lowering on a host profile)."""
+        fake = sys.modules.get("torch._subclasses.fake_tensor")
+        if fake is None or module._len_torch_dispatch_stack() != 1:
+            return False
+        mode = module._get_dispatch_stack_at(0)
+        if type(mode) is not fake.FakeTensorMode:
+            return False
+        TensorBase = module.TensorBase
+        grad = module.is_grad_enabled()
+        seen = False
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, TensorBase):
+                if type(value) is not fake.FakeTensor or value.fake_mode is not mode:
+                    return False
+                if grad and value.requires_grad:
+                    return False
+                seen = True
+            elif isinstance(value, (list, tuple)) and any(isinstance(v, TensorBase) for v in value):
+                return False
+        return seen
+
     def _shim_cia_dispatch(phase, op_key, observable, /, *args, **kwargs):
         """The door's two calls for an armed op (aten.rs `call_cia_body`).
 
@@ -14239,6 +14269,9 @@ def _install_cia(module, dispatch) -> None:
             if pre_dispatch_mode() or preserved(op_key) or below_autograd():
                 return no_cia
             if op_key in native and not observable:
+                return no_cia
+            if fake_mode_alone(args, kwargs):
+                count(op_key, "fake")
                 return no_cia
         elif op_key in native:
             return no_cia
