@@ -534,6 +534,29 @@ def test_the_rotary_embedding_runs_in_delegable_ops_in_the_cache_program():
     print(f"ok   etnpu: both layers' rotary embedding in delegable ops; outside the delegate: {left}")
 
 
+def test_reshapes_over_the_symbolic_length_run_in_the_delegate():
+    """Issue #443, partial delegation. With a symbolic sequence length each
+    layer's reshapes named the length (`view_copy(x, (1, seq, -1, 64))`), which
+    XNNPACK's partitioner refuses, and `torch.matmul` left an `expand_copy` of
+    each operand to the shape it already had. Both stayed on portable kernels
+    and cut every layer into seven delegates (SmolLM2-135M: 213 delegates, 240
+    `view_copy`, 120 `expand_copy` outside). A pass before the partitioner
+    writes the one symbolic dimension as the inferred one and removes the
+    expands that change nothing. Here: none of either is left, the report
+    counts them, and two layers are at most six delegates (they were 16)."""
+    if not _need_runtime():
+        return
+    cache = _side(True, "float32")["cache"]
+    left = cache["left_outside_delegate"]
+    assert left.get("aten.view_copy.default", 0) == 0, f"symbolic reshapes are outside the delegate: {left}"
+    assert left.get("aten.expand_copy.default", 0) == 0, f"expands to the same shape are back: {left}"
+    reshaped = cache["reshaped"]
+    assert reshaped.get("view_copy", 0) >= 2 * 8 and reshaped.get("expand_copy", 0) >= 2 * 4, reshaped
+    assert cache["delegated_subgraphs"] <= 6, cache["delegated_subgraphs"]
+    print(f"ok   etnpu: reshapes over the symbolic length in the delegate ({reshaped}); "
+          f"{cache['delegated_subgraphs']} delegates for two layers")
+
+
 def test_every_rmsnorm_mean_runs_in_the_delegate():
     """Issue #443: an RMSNorm's `pow(2).mean(-1) + eps` stayed on ExecuTorch's
     portable kernels (XNNPACK takes `mean.dim` only on rank 4 over dims (2, 3),
@@ -649,7 +672,7 @@ def test_the_lowering_stages_are_released_before_the_method_is_loaded():
         mod(*args)   # fills the output record `_bound_module` keeps
         return _EP("exported")
 
-    def fake_lower(ep, partitioner=None):
+    def fake_lower(ep, partitioner=None, transform_passes=None, compile_config=None):
         return _Edge("edge")
 
     def no_load(buf):
