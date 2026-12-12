@@ -319,7 +319,7 @@ EXAMPLES_PIN = REPO / ".github" / "scripts" / "examples_pin.py"
 EXAMPLES = (REPO / "examples" / "android", REPO / "examples" / "ios")
 
 
-def _pin_fixture(tmp, python_version, suffix, pin, gate):
+def _pin_fixture(tmp, python_version, suffix, pin, gate, toolchain_pin="1.0.0"):
     pm = pathlib.Path(tmp) / "python-multiplatform"
     pm.mkdir()
     (pm / "gradle.properties").write_text(
@@ -327,15 +327,53 @@ def _pin_fixture(tmp, python_version, suffix, pin, gate):
     ex = pathlib.Path(tmp) / "example"
     (ex / "gradle").mkdir(parents=True)
     (ex / "gradle" / "libs.versions.toml").write_text(
-        f'[versions]\npython-multiplatform = "{pin}"\ntoolchain = "1.0.0-alpha"\n')
+        f'[versions]\npython-multiplatform = "{pin}"\ntoolchain = "{toolchain_pin}"\n')
     (ex / "gradle.properties").write_text(
         "kotlin.code.style=official\n" + (f"typedpython.gate={gate}\n" if gate is not None else ""))
     return pm, ex
 
 
-def _run_pin(pm, *examples):
-    return subprocess.run([sys.executable, str(EXAMPLES_PIN), str(pm), *map(str, examples)],
+def _run_pin(pm, *examples, toolchain=None):
+    extra = ["--toolchain", str(toolchain)] if toolchain is not None else []
+    return subprocess.run([sys.executable, str(EXAMPLES_PIN), str(pm), *extra, *map(str, examples)],
                           capture_output=True, text=True)
+
+
+def test_the_examples_pin_check_refuses_a_toolchain_version_toolchain_does_not_publish():
+    """toolchain's develop moved from 1.0.0-alpha to 1.0.0 (toolchain #159, 2026-12-11) while both
+    examples still asked for 1.0.0-alpha: examples_ios.sh publishes toolchain develop to mavenLocal,
+    so Gradle would again say only "plugin was not found", after the publishes (run 48639743677 was
+    the same failure for python-multiplatform). With `--toolchain <checkout>`, `examples_pin.py` also
+    compares each example's `toolchain` pin with that checkout's `toolchainVersion`
+    (gradle.properties), and refuses by name.
+
+    Able to fail: ignore `--toolchain`, read another key, or exit 0 on a mismatch, and one case below
+    is red. What it cannot see: whether that version builds; the step is that check.
+    """
+    gate = "org.thisisthepy:python-multiplatform-ksp:3.15.0"
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate, toolchain_pin="1.0.0-alpha")
+        tc = pathlib.Path(tmp) / "toolchain"
+        tc.mkdir()
+        (tc / "gradle.properties").write_text("packpackVersion=1.0.0\ntoolchainVersion=1.0.0\n")
+        r = _run_pin(pm, ex, toolchain=tc)
+        assert r.returncode != 0, r.stdout
+        assert "toolchain" in r.stderr and "1.0.0-alpha" in r.stderr and "'1.0.0'" in r.stderr, r.stderr
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate, toolchain_pin="1.0.0")
+        tc = pathlib.Path(tmp) / "toolchain"
+        tc.mkdir()
+        (tc / "gradle.properties").write_text("toolchainVersion=1.0.0\n")
+        r = _run_pin(pm, ex, toolchain=tc)
+        assert r.returncode == 0, r.stderr
+        assert "toolchain 1.0.0" in r.stdout, r.stdout
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate)
+        tc = pathlib.Path(tmp) / "toolchain"
+        tc.mkdir()
+        (tc / "gradle.properties").write_text("packpackVersion=1.0.0\n")
+        r = _run_pin(pm, ex, toolchain=tc)
+        assert r.returncode != 0 and "toolchainVersion" in r.stderr, (r.returncode, r.stderr)
 
 
 def test_the_examples_pin_check_refuses_a_version_python_multiplatform_does_not_publish():
@@ -391,6 +429,7 @@ def test_the_ios_example_checks_the_pins_before_it_publishes_and_the_examples_ag
     call = [i for i, line in enumerate(lines) if "examples_pin.py" in line and not line.lstrip().startswith("#")]
     assert len(call) == 1, call
     assert '"$ci/python-multiplatform"' in lines[call[0]], lines[call[0]]
+    assert '--toolchain "$ci/toolchain"' in lines[call[0]], lines[call[0]]
     for ex in ("examples/android", "examples/ios"):
         assert ex in lines[call[0]], (ex, lines[call[0]])
     clone = max(i for i, line in enumerate(lines) if "git clone" in line)
@@ -405,6 +444,9 @@ def test_the_ios_example_checks_the_pins_before_it_publishes_and_the_examples_ag
         gate = re.findall(r"^typedpython\.gate=(.*)$", props, re.M)
         assert gate == [f"org.thisisthepy:python-multiplatform-ksp:{pin}"], (ex.name, gate, pin)
     assert len(pins) == 1, pins
+    toolchains = {re.search(r'^toolchain = "([^"]+)"$', (ex / "gradle" / "libs.versions.toml").read_text(), re.M).group(1)
+                  for ex in EXAMPLES}
+    assert len(toolchains) == 1, toolchains
 
 
 def test_the_ios_example_skips_the_global_deps_dlopen_before_importing_torch():
