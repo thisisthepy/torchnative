@@ -226,9 +226,15 @@ def matches(only=None):
 def tracked_manifests_changed():
     roots = [VE.DEST, VE.FB_DEST, VX.DEST] + [VE.VENDOR / n for n in VE.THIRD_PARTY]
     paths = [str(r / VE.MANIFEST) for r in roots]
-    done = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--", *paths],
-                          capture_output=True, text=True)
-    return done.stdout.strip()
+    git = lambda *a: subprocess.run(["git", "-C", str(REPO), *a, "--", *paths],  # noqa: E731
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    changed = git("status", "--porcelain").strip()
+    if not changed:
+        return ""
+    # Which lines, and how git reads the files' line endings: a refusal that only names
+    # the manifest cannot be judged from a CI log (fork run 49038675668, Windows).
+    diff = [ln for ln in git("diff", "--no-color", "-U0").splitlines() if ln[:1] in "+-"][:40]
+    return "\n".join([changed, *diff, git("ls-files", "--eol").strip()])
 
 
 def main():
