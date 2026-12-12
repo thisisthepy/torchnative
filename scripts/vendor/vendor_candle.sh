@@ -191,6 +191,12 @@ EOF
             exit 1
         fi
         echo "$dest is $name $version + $(basename "$patch_file"), byte for byte"
+    elif [ -d "$dest" ] && diff -r "$tree" "$dest" > /dev/null 2>&1; then
+        # Already the fork: leave every file and its mtime alone. Rewriting an
+        # identical tree makes cargo rebuild `_C`, and on Windows the relinked
+        # DLL is not byte-identical, so tests/run.sh then refuses the shim
+        # install_shim.sh had just installed as stale (run 48987878436).
+        echo "$dest is up to date"
     else
         # rm and cp, not rsync: the Windows runners' Git Bash has no rsync.
         rm -rf "$dest"
