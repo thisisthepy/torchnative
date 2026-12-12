@@ -99,6 +99,7 @@ device_run() {
 cmd_build() {
     command -v cargo-ndk >/dev/null || { echo "cargo-ndk not installed" >&2; exit 1; }
     echo "building _C for aarch64-linux-android"
+    sh "$repo/scripts/vendor/vendor_candle.sh"
     ( cd "$crate" && \
       ANDROID_NDK_HOME=$ANDROID_NDK_HOME \
       PYO3_CROSS=1 PYO3_CROSS_PYTHON_VERSION=3.13 \
@@ -202,6 +203,7 @@ host_parity_artefact() {
     command -v cargo >/dev/null || {
         echo "cargo not found -- parity has to build its own host artefact" >&2; exit 1; }
     echo "building host _C without Accelerate into $PARITY_HOST_TARGET_DIR"
+    sh "$repo/scripts/vendor/vendor_candle.sh" >&2
     ( cd "$crate" && CARGO_TARGET_DIR=$PARITY_HOST_TARGET_DIR \
         cargo build --release --config "$NO_ACCELERATE_CONFIG" >&2 )
 

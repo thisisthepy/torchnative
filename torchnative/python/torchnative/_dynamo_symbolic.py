@@ -1171,7 +1171,11 @@ def _install_dispatch(fake_tensor_mod):
                 if m is not None:
                     hidden.append((a, m))
         try:
-            out = run_kernel(self, func, types, hargs, hkw)
+            # Through the fake-tensor cache (issue #443): with the symbols hidden this is
+            # a call on concrete metadata like any other, and exir's passes repeat it for
+            # every node of every delegate. A miss comes back to `_dispatch_impl` without
+            # symbols and runs the kernel.
+            out = orig_cached(self, func, types, hargs, hkw)
         finally:
             for a, m in hidden:
                 a.__dict__["_tn_sym"] = m

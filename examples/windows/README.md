@@ -48,4 +48,12 @@ examples use the same ids. Equal ids are the criterion on every device.
 
 ## Last recorded result
 
-Not run yet.
+Run by `.github/workflows/test.yml`'s `windows` job, on the shim that job built (2026-12-12):
+
+| Runner | Run, tree | `cpu` | `npu` | `cuda` |
+|---|---|---|---|---|
+| x86_64 (`windows` runner, MSVC) | 48993952132, 231084d0 | 32 of 32 ids equal upstream's, 25.21 tokens/s | `unresolved` | `not_built` |
+
+The tokens per second come from a shared CI runner, so they are not a measurement. `npu` has not
+run: the runner has no Intel NPU. `cuda` is a separate wheel variant and is not in this build.
+Windows arm64 has not run.

@@ -441,6 +441,13 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.ref }}
 
+      # The candle forks are not in the tree (issue #498): they are crates.io
+      # 0.11.0 plus the patches in torchnative/rust/vendor, and every cargo
+      # call needs them on disk because [patch.crates-io] names their paths.
+      - name: materialise the candle forks
+        shell: bash
+        run: sh scripts/vendor/vendor_candle.sh
+
       - name: macOS deployment target for the host wheel (#244)
         if: matrix.target == 'host'
         run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
@@ -771,6 +778,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
+
+      # The candle forks are not in the tree (issue #498): they are crates.io
+      # 0.11.0 plus the patches in torchnative/rust/vendor, and every cargo
+      # call needs them on disk because [patch.crates-io] names their paths.
+      - name: materialise the candle forks
+        shell: bash
+        run: sh scripts/vendor/vendor_candle.sh
 
       - name: macOS deployment target for the host wheel (#244)
         if: matrix.target == 'host'

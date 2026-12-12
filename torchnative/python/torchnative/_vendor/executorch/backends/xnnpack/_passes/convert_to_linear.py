@@ -149,7 +149,8 @@ class ConvertToLinearPass(ExportPass):
     # override
     def call(self, graph_module: torch.fx.GraphModule):
         logger.debug("ConvertToLinear Begin: ")
-        logger.debug(graph_module.print_readable(print_output=False))
+        if logger.isEnabledFor(logging.DEBUG):  # torchnative (#443)
+            logger.debug(graph_module.print_readable(print_output=False))
 
         processed_partitions = 0
         while True:
@@ -193,6 +194,7 @@ class ConvertToLinearPass(ExportPass):
         graph_module = super().call(graph_module).graph_module
 
         logger.debug("ConvertToLinear End: ")
-        logger.debug(graph_module.print_readable(print_output=False))
+        if logger.isEnabledFor(logging.DEBUG):  # torchnative (#443)
+            logger.debug(graph_module.print_readable(print_output=False))
 
         return PassResult(graph_module, True)

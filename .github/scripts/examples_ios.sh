@@ -62,6 +62,7 @@ build_flags=Py_GIL_DISABLED
 suppress_build_script_link_lines=true
 EOF
 rustup target add aarch64-apple-ios-sim
+sh scripts/vendor/vendor_candle.sh
 export TORCHNATIVE_FT_CARGO_TARGET_DIR="$temp/target-ft"
 (cd torchnative/rust/torch_c && CARGO_TARGET_DIR="$TORCHNATIVE_FT_CARGO_TARGET_DIR" PYO3_CROSS=1 \
     PYO3_CROSS_PYTHON_VERSION=3.15 PYO3_CROSS_LIB_DIR="$prefix/lib" \

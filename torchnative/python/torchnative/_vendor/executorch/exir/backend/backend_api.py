@@ -516,6 +516,9 @@ def _create_partitions_in_graph_module(
             call_module_node.target
         )
 
+    # torchnative (#443): legalize_graph recompiled after every partition; once is enough
+    tagged_graph_module.recompile()
+
     created_submodule_nodes = {key: [] for key in backend_id_to_submodule_name.keys()}
     for backend_id, submodule_name in backend_id_to_submodule_name.items():
         for node in tagged_graph_module.graph.nodes:

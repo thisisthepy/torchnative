@@ -41,6 +41,9 @@ else
 fi
 echo "install_shim: cargo features: ${TORCHNATIVE_SHIM_FEATURES}"
 
+# The candle forks are not in the tree (issue #498); cargo needs them on disk.
+sh "$(dirname -- "$0")/vendor_candle.sh"
+
 cd -- "$crate"
 cargo build --release "$@"
 

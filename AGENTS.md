@@ -259,7 +259,7 @@ scripts/vendor/        vendor_torch.sh, install_shim.sh, vendor_candle.sh, gen_s
 scripts/wheel/         cross builds and wheel verification
 scripts/devices/       on-device harnesses (Android parity, Intel NPU, ...)
 scripts/scan/, scripts/colab/   upstream-source scanner; Colab notebook
-torchnative/rust/vendor/                the candle-core / candle-metal-kernels forks and their patches
+torchnative/rust/vendor/                the candle patches (the forks themselves are generated, §15.3)
 .github/scripts/       CI-only scripts; .github/scripts/release/ is release-sync
 docs/<folder>/         round-by-round records of what was measured (index: docs/README.md)
 ```
@@ -475,6 +475,35 @@ what was already there.
   install into it; read it and run its Python. If you need another package, make a separate venv
   **inside `.caches/`**.
 - **`.caches/emsdk`** is shared. Reuse `EM_CACHE`.
+- **`torchnative/rust/vendor/candle-core`, `candle-metal-kernels`, `candle-kernels`** are generated:
+  git-ignored, written by `sh scripts/vendor/vendor_candle.sh` from the sha256-pinned crates.io
+  packages plus the tracked `*.patch` files beside them (§15.3). `install_shim.sh`, `tests/run.sh`,
+  `device_android.sh` and the CI jobs run the script before cargo; a bare `cargo build` in a fresh
+  worktree fails at resolution until it has run once. Edit the patch, never the directory.
+
+### 15.3 No upstream sources in the tree (owner, 2026-12-12)
+
+The owner's rule, verbatim:
+
+> **업스트림 코드 반입 금지 (owner 2026-12-12):** 우리 레포에 업스트림(남의 레포) 소스를 복사해 넣지 않는다(벤더링 금지). 예외는 우리가 패치해야 하는 부분뿐이며, 그때도 전체 트리가 아니라 패치 대상만 최소로 두고 근거(owner 지시 원문 또는 패치 이유)를 남긴다. 필요한 외부 코드는 패키지/바이너리 의존성(pip, Maven/Gradle, crates.io, 미리 빌드된 배포물)으로 쓴다. 벤더링이 필요해 보이면 구현 전에 리더에게 Decision needed로 올린다.
+
+In English: do not copy another repository's sources into this one. The only exception is what we
+have to patch, and then the patch target alone, at the smallest scope, with the reason written
+beside it (the owner's words or why the patch exists). External code comes in as a package or
+binary dependency (pip, Maven/Gradle, crates.io, a prebuilt distribution). If vendoring looks
+necessary, raise it as "Decision needed" before implementing.
+
+What that means here (issue #498):
+
+| Tree | State |
+|---|---|
+| `torchnative/python/torch/` | never committed: generated from the pinned PyTorch wheel (§15.2) |
+| the three candle forks | removed from the tree. Only the patches are tracked, each with its reason: `int8-candle-0.11.0-cpu.patch` and `int8-candle-metal-kernels-0.11.0.patch` (`DType::I8`, which no released candle has, docs/numerics/INT8.md), `cuda12-candle-kernels-0.11.0.patch` (a header clash on CUDA 12.2+, issue #86) |
+| `torchnative/rust/vendor/{executorch,xnnpack,cpuinfo,pthreadpool,fxdiv,fp16,flatbuffers}` and `torchnative/python/torchnative/_vendor/executorch` | still in the tree. Their replacement is with the owner (issue #498); do not add to them, and do not vendor anything new beside them |
+
+A script under `scripts/vendor/` that would write upstream files into a tracked path is the thing
+this rule forbids. One that writes into a git-ignored path at build time is how the candle forks
+and `torchnative/python/torch/` work.
 
 ## 16. Say exactly what you proved
 

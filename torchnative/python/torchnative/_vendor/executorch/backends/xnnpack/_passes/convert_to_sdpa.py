@@ -97,7 +97,8 @@ class ConvertToSDPAPass(XNNPACKPass):
     # override
     def call(self, graph_module: torch.fx.GraphModule):
         logger.debug("ConvertToSDPA Begin: ")
-        logger.debug(graph_module.print_readable(print_output=False))
+        if logger.isEnabledFor(logging.DEBUG):  # torchnative (#443)
+            logger.debug(graph_module.print_readable(print_output=False))
 
         for pattern in sdpa.get_graphs():
             sm = SubgraphMatcher(pattern.graph, ignore_literals=True)
@@ -109,6 +110,7 @@ class ConvertToSDPAPass(XNNPACKPass):
         graph_module = super().call(graph_module).graph_module
 
         logger.debug("ConvertToSDPA End: ")
-        logger.debug(graph_module.print_readable(print_output=False))
+        if logger.isEnabledFor(logging.DEBUG):  # torchnative (#443)
+            logger.debug(graph_module.print_readable(print_output=False))
 
         return PassResult(graph_module, True)

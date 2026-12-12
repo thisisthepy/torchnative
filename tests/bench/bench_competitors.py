@@ -387,6 +387,76 @@ def first_divergence(ref: List[int], got: List[int]) -> Optional[int]:
     return None if len(ref) == len(got) else min(len(ref), len(got))
 
 
+def _foreign_cpu() -> Optional[float]:
+    """CPU percent (of one core) used by every process that is not this
+    benchmark: not this process, not an ancestor, not a descendant. None when
+    `ps` cannot say."""
+    try:
+        out = subprocess.run(["ps", "-Ao", "pid=,ppid=,pcpu="], capture_output=True, text=True).stdout
+    except OSError:
+        return None
+    rows = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3:
+            try:
+                rows.append((int(parts[0]), int(parts[1]), float(parts[2])))
+            except ValueError:
+                pass
+    if not rows:
+        return None
+    parent = {pid: ppid for pid, ppid, _ in rows}
+    mine = {os.getpid()}
+    pid = os.getpid()
+    while pid in parent and parent[pid] not in mine and parent[pid] > 1:
+        pid = parent[pid]
+        mine.add(pid)
+    grew = True
+    while grew:
+        grew = False
+        for pid, ppid, _ in rows:
+            if ppid in mine and pid not in mine and ppid != 1:
+                mine.add(pid)
+                grew = True
+    total = round(sum(cpu for pid, _, cpu in rows if pid not in mine), 1)
+    if total > 50.0:
+        top = max((r for r in rows if r[0] not in mine), key=lambda r: r[2])
+        name = subprocess.run(["ps", "-p", str(top[0]), "-o", "comm="], capture_output=True, text=True).stdout.strip()
+        sys.stderr.write(f"foreign cpu {total}%: largest is pid {top[0]} at {top[2]}% ({name})\n")
+    return total
+
+
+def _settled_foreign_cpu(max_foreign_cpu: float, patience_s: float = 90.0) -> Optional[float]:
+    """`_foreign_cpu()` once it is at or below max_foreign_cpu, waiting up to
+    patience_s for it. The previous backend's conversion writes files, and
+    macOS's fseventsd then spends most of a core for some seconds (measured
+    2026-12-13: 78% and 93% right after the ONNX worker, on a machine reserved
+    for this benchmark). That is this benchmark's own wake, so the next backend
+    waits for it instead of being measured beside it. What is returned is what
+    was there when the wait ended, settled or not."""
+    import time
+
+    deadline = time.monotonic() + patience_s
+    foreign = _foreign_cpu()
+    while foreign is not None and foreign > max_foreign_cpu and time.monotonic() < deadline:
+        time.sleep(5.0)
+        foreign = _foreign_cpu()
+    return foreign
+
+
+def _alone(r: Dict[str, Any], max_foreign_cpu: float) -> bool:
+    """True only when the result has a bracket of other processes' CPU use and
+    neither end of it is above max_foreign_cpu.
+
+    Not the load average: a backend that runs four threads lifts the 1-minute
+    load above any useful threshold by itself, so the load bracket called the
+    competitors "not alone" on a machine where `ps` showed nothing but this
+    benchmark (#283, 2026-12-13, two runs inside a window reserved for it).
+    The load bracket is still recorded beside it."""
+    foreign = [r.get("foreign_cpu_before"), r.get("foreign_cpu_after")]
+    return all(x is not None for x in foreign) and max(foreign) <= max_foreign_cpu
+
+
 def _record_refusal(res: Dict[str, Any], backend: str, why: str) -> None:
     res[backend] = {"refused": why if why.startswith(backend) else f"{backend}: {why}"}
     print(f"SKIP {backend}: {res[backend]['refused'].split(': ', 1)[-1]}")
@@ -401,6 +471,8 @@ def parse_args():
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--max-load", type=float, default=2.0)
+    p.add_argument("--max-foreign-cpu", type=float, default=50.0,
+                   help="percent of one core other processes may use around a run that counts as alone")
     p.add_argument("--bench-python", default=DEFAULT_BENCH_PY, help="interpreter of .caches/bench-venv")
     p.add_argument("--tn-python", default=DEFAULT_TN_PY, help="interpreter that runs the shim")
     p.add_argument("--out", default=os.path.join("tests", "bench", "results_competitors.json"))
@@ -464,6 +536,7 @@ def main() -> int:
             if not os.path.isfile(args.tn_python):
                 _record_refusal(results, b, f"no interpreter at {args.tn_python}")
                 continue
+            foreign_before = _settled_foreign_cpu(args.max_foreign_cpu)
             try:
                 r = L.run_torchnative_task(
                     args.tn_python,
@@ -476,15 +549,21 @@ def main() -> int:
             if not r.get("is_shim"):
                 _record_refusal(results, b, "worker did not run the shim (torch._C has no _aten_implemented)")
                 continue
+            r["foreign_cpu_before"], r["foreign_cpu_after"] = foreign_before, _foreign_cpu()
             r["kv_cache"] = "dynamic cache (transformers default)"
             toks = r.get("verify", {}).get("tokens_128", [])[:VERIFY_TOKENS]
         else:
             if not os.path.isfile(args.bench_python):
                 _record_refusal(results, b, f"no bench venv interpreter at {args.bench_python}")
                 continue
+            foreign_before = _settled_foreign_cpu(args.max_foreign_cpu)
+            before = list(os.getloadavg())
             r = _run_worker(args.bench_python, {
                 "backend": b, "reps": args.repeats, "prompt_lens": lens, "decode_tokens": args.decode_tokens,
                 "threads": args.threads, "scratch": scratch}, shim=False)
+            if "refused" not in r:
+                r["load_before"], r["load_after"] = before, list(os.getloadavg())
+                r["foreign_cpu_before"], r["foreign_cpu_after"] = foreign_before, _foreign_cpu()
             if "refused" in r:
                 _record_refusal(results, b, r["refused"])
                 continue
@@ -496,12 +575,18 @@ def main() -> int:
                               "oracle": "upstream torch float32 greedy"}
         else:
             r["agreement"] = {"grade": "not measured: reference unavailable"}
+        # Every backend carries the load and the other processes' CPU around its own run; a
+        # run with other processes above --max-foreign-cpu was not measured alone (AGENTS.md rule 8)
+        # and says so, rather than reading as a clean number (#283, 2026-12-09:
+        # the competitors ran while the host load climbed to 7.35 unrecorded).
+        r["alone"] = _alone(r, args.max_foreign_cpu)
         results[b] = r
         print(f"done {b}: " + (f"decode median tok/s {r['decode'].get('median_decode_tok_s')}"
                                  if "decode" in r else "no decode"))
 
     meta["host"]["uptime_end"] = _uptime()
     meta["host"]["loadavg_end"] = os.getloadavg()
+    meta["not_alone"] = sorted(k for k, v in results.items() if "refused" not in v and not v.get("alone"))
     meta["reference_tokens"] = ref_tokens
     out_path = args.out if os.path.isabs(args.out) else os.path.join(L._ROOT, args.out)
     with open(out_path, "w", encoding="utf-8") as f:
