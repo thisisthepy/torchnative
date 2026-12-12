@@ -7,10 +7,12 @@
 //! which keeps exir's signatures and hooks them into exir.
 
 use crate::et_pte::{self, NamedEntry, PteOptions};
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 fn alignment(name: &str, v: Option<i64>) -> PyResult<Option<usize>> {
     match v {
@@ -46,9 +48,17 @@ pub(crate) struct PteArgs<'py> {
 /// its destination. Issue #443: the named buffers (XNNPACK's weights) are
 /// borrowed from the Python `bytes` objects, not copied, so the weights are
 /// copied once, by `write`.
+///
+/// A named buffer that is not a `bytes` is read through the buffer protocol,
+/// in place (`et_serialize.TensorBytes`: a tensor's own storage). `write`
+/// also gets `copied`, to pass to `PteImage::write_to_with`: with
+/// `consume_named_buffers` it calls a buffer object's `release()` as soon as
+/// its segment is copied, so a weight and its copy in the program are
+/// resident together one at a time, not all at once.
 pub(crate) fn with_pte_image<T>(
     args: PteArgs<'_>,
-    write: impl FnOnce(&et_pte::PteImage<'_>) -> PyResult<T>,
+    consume_named_buffers: bool,
+    write: impl FnOnce(&et_pte::PteImage<'_>, &mut dyn FnMut(&[u8])) -> PyResult<T>,
 ) -> PyResult<T> {
     if args.segment_alignment <= 0 {
         return Err(PyValueError::new_err(format!("Bad segment_alignment {}", args.segment_alignment)));
@@ -69,14 +79,34 @@ pub(crate) fn with_pte_image<T>(
         _ => return Err(PyValueError::new_err("named_buffers and named_entries go together")),
     };
     let mut borrowed: Vec<Cow<'_, [u8]>> = Vec::new();
+    // The exports behind the borrowed slices of non-`bytes` buffers, and
+    // where each one's data starts (to find it again in `copied`).
+    let mut exports: Vec<Option<(PyBuffer<u8>, Bound<'_, PyAny>)>> = Vec::new();
+    let mut export_at: HashMap<usize, usize> = HashMap::new();
     let mut entries: Vec<NamedEntry> = Vec::new();
     let has_named = named_objs.is_some();
     if let Some((b, e)) = &named_objs {
         for o in b.iter() {
-            borrowed.push(match o.cast::<PyBytes>() {
-                Ok(pb) => Cow::Borrowed(pb.as_bytes()),
-                Err(_) => Cow::Owned(et_pte::coerce_bytes(o)?),
-            });
+            if let Ok(pb) = o.cast::<PyBytes>() {
+                borrowed.push(Cow::Borrowed(pb.as_bytes()));
+                continue;
+            }
+            match PyBuffer::<u8>::get(o) {
+                Ok(buf) if buf.is_c_contiguous() && buf.item_size() == 1 => {
+                    // SAFETY: a C-contiguous export of len_bytes() bytes that
+                    // stays valid until the PyBuffer is dropped, which is
+                    // after the last read of this slice: at the end of this
+                    // function, or in `copied`, right after the one copy.
+                    let slice: &[u8] =
+                        unsafe { std::slice::from_raw_parts(buf.buf_ptr() as *const u8, buf.len_bytes()) };
+                    if !slice.is_empty() {
+                        export_at.insert(slice.as_ptr() as usize, exports.len());
+                    }
+                    exports.push(Some((buf, o.clone())));
+                    borrowed.push(Cow::Borrowed(slice));
+                }
+                _ => borrowed.push(Cow::Owned(et_pte::coerce_bytes(o)?)),
+            }
         }
         entries = e
             .iter()
@@ -89,7 +119,26 @@ pub(crate) fn with_pte_image<T>(
     }
     let named = if has_named { Some((borrowed.as_slice(), entries)) } else { None };
     let image = et_pte::serialize_pte(&args.program, mutable, named, &opt)?;
-    write(&image)
+    let mut failed: Option<PyErr> = None;
+    let mut copied = |data: &[u8]| {
+        if !consume_named_buffers || data.is_empty() {
+            return;
+        }
+        let Some(i) = export_at.remove(&(data.as_ptr() as usize)) else { return };
+        let Some((buf, obj)) = exports[i].take() else { return };
+        // The export goes first: the object cannot free what is still exported.
+        drop(buf);
+        if let Ok(release) = obj.getattr("release") {
+            if let Err(e) = release.call0() {
+                failed.get_or_insert(e);
+            }
+        }
+    };
+    let out = write(&image, &mut copied)?;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 
 #[pyfunction]
@@ -116,7 +165,7 @@ fn et_serialize_pte(
         constant_tensor_alignment,
         delegate_alignment,
     };
-    with_pte_image(args, |image| {
+    with_pte_image(args, false, |image, _copied| {
         let out = PyBytes::new_with(py, image.len(), |dst| {
             image.write_to(dst);
             Ok(())

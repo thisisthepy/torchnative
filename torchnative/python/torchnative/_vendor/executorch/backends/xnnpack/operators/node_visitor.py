@@ -624,7 +624,12 @@ class NodeVisitor:
             size > 0,
             f"Serializing constant data node {tensor} but tensor value has no bytes",
         )
-        sha256_hash = hashlib.sha256(bytes(array))
+        # torchnative (#443): the weight is read where the tensor holds it,
+        # not copied into bytes (twice: once to hash, once to keep).
+        from torchnative.export.et_serialize import TensorBytes
+
+        array = TensorBytes(const_val)
+        sha256_hash = hashlib.sha256(array)
         named_key = sha256_hash.hexdigest()
 
         size = const_val.untyped_storage().nbytes()
@@ -642,7 +647,7 @@ class NodeVisitor:
             )
         self._named_data_store.add_named_data(
             named_key,
-            bytes(array),
+            array,  # torchnative (#443)
             alignment=CONSTANT_TENSOR_ALIGNMENT,
             external_tag=external_tag,
         )

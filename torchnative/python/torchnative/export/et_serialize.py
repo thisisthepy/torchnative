@@ -36,6 +36,7 @@ import sys
 import threading
 
 __all__ = [
+    "TensorBytes",
     "loading_into_runtime",
     "SerializerNotLinked",
     "serialize_pte_binary",
@@ -140,6 +141,8 @@ def serialize_pte_bytes(
             constant_tensor_alignment=constant_tensor_alignment,
             delegate_alignment=delegate_alignment,
             release_loaded_data=sink.release,
+            # The store is not read again: `to_executorch`'s result is dropped.
+            consume_named_buffers=True,
         ))
     data = _c("_et_serialize_pte")(
         pte_file.program,
@@ -152,6 +155,60 @@ def serialize_pte_bytes(
         delegate_alignment=delegate_alignment,
     )
     return data
+
+
+class TensorBytes:
+    """A tensor's storage as a bytes-like object, read in place (issue #443).
+
+    exir's XNNPACK preprocess copied every delegated weight into a Python
+    `bytes` for the named-data store (540 MB for SmolLM2-135M float32); on the
+    Flip4 the free-threaded build's allocator keeps that memory resident after
+    the bytes are freed. This object exposes the storage through the buffer
+    protocol instead and keeps the tensor alive, so the weight is copied once,
+    by the serializer, into the program. It answers what `NamedDataStore` asks
+    of a `bytes`: `len`, a slice (as `bytes`), equality by content, and
+    `hashlib` reading it as a buffer. `release()` drops the tensor once the
+    serializer has copied it; the object is then empty."""
+
+    __slots__ = ("_tensor", "_storage", "_view")
+    __hash__ = None
+
+    def __init__(self, tensor):
+        import ctypes
+
+        storage = tensor.untyped_storage()
+        size = storage.nbytes()
+        array = (ctypes.c_char * size).from_address(storage.data_ptr()) if size else b""
+        self._tensor = tensor
+        self._storage = storage
+        self._view = memoryview(array).cast("B").toreadonly()
+
+    def __buffer__(self, flags):
+        return memoryview(self._view)
+
+    def __len__(self):
+        return len(self._view)
+
+    def __getitem__(self, index):
+        got = self._view[index]
+        return bytes(got) if isinstance(index, slice) else got
+
+    def __eq__(self, other):
+        try:
+            return self._view == memoryview(other).cast("B")
+        except TypeError:
+            return NotImplemented
+
+    def __ne__(self, other):
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
+
+    def __bytes__(self):
+        return bytes(self._view)
+
+    def release(self):
+        self._view = memoryview(b"")
+        self._tensor = self._storage = None
 
 
 class loading_into_runtime:

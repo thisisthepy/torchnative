@@ -359,8 +359,11 @@ mod enabled {
     /// the delegates' weights back to the system once they are packed
     /// (`executorch_rt::Program::load_owned`); `EtProgram.released_bytes`
     /// counts them, and a second `load_method` of a method is then refused.
+    /// `consume_named_buffers=True` calls `release()` on each named buffer
+    /// that is not a `bytes` (`et_serialize.TensorBytes`) as soon as it is
+    /// copied into the program; the caller's named-data store is spent.
     #[pyfunction]
-    #[pyo3(name = "_et_serialize_pte_load", signature = (program, mutable_data = None, named_buffers = None, named_entries = None, *, extract_delegate_segments = false, segment_alignment = 128, constant_tensor_alignment = None, delegate_alignment = None, release_loaded_data = false))]
+    #[pyo3(name = "_et_serialize_pte_load", signature = (program, mutable_data = None, named_buffers = None, named_entries = None, *, extract_delegate_segments = false, segment_alignment = 128, constant_tensor_alignment = None, delegate_alignment = None, release_loaded_data = false, consume_named_buffers = false))]
     #[allow(clippy::too_many_arguments)]
     fn et_serialize_pte_load(
         py: Python<'_>,
@@ -373,6 +376,7 @@ mod enabled {
         constant_tensor_alignment: Option<i64>,
         delegate_alignment: Option<i64>,
         release_loaded_data: bool,
+        consume_named_buffers: bool,
     ) -> PyResult<PyEtProgram> {
         let args = crate::et_serialize::PteArgs {
             program: program.clone(),
@@ -384,14 +388,14 @@ mod enabled {
             constant_tensor_alignment,
             delegate_alignment,
         };
-        let bytes = crate::et_serialize::with_pte_image(args, |image| {
+        let bytes = crate::et_serialize::with_pte_image(args, consume_named_buffers, |image, copied| {
             let mut bytes = rt::ProgramBytes::zeroed(image.len()).ok_or_else(|| {
                 pyo3::exceptions::PyMemoryError::new_err(format!(
                     "cannot allocate {} bytes for the program",
                     image.len()
                 ))
             })?;
-            image.write_to(bytes.as_mut_slice());
+            image.write_to_with(bytes.as_mut_slice(), copied);
             Ok(bytes)
         })?;
         let loaded = py.detach(move || rt::Program::load_owned(bytes, release_loaded_data));

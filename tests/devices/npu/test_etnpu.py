@@ -701,8 +701,14 @@ def count_load(buf):
 def count_direct(*a, **k):
     calls["direct"] += 1
     calls["release"] = k.get("release_loaded_data")
-    calls["nbytes"].append(len(real_bytes(*a, **{n: v for n, v in k.items() if n != "release_loaded_data"})))
+    calls["consume"] = k.get("consume_named_buffers")
+    own = ("release_loaded_data", "consume_named_buffers")
+    calls["nbytes"].append(len(real_bytes(*a, **{n: v for n, v in k.items() if n not in own})))
+    named = list(a[2] or [])
+    calls["named_types"] = sorted({type(b).__name__ for b in named})
+    calls["named_len_before"] = sum(len(b) for b in named)
     programs.append(real_direct(*a, **k))
+    calls["named_len_after"] = sum(len(b) for b in named)
     return programs[-1]
 
 torch._C._et_serialize_pte, torch._C._et_load = count_bytes, count_load
@@ -745,7 +751,9 @@ def test_the_program_is_serialised_into_the_runtime_and_never_copied():
     result in the delegate. It is loaded with `release_loaded_data`: the weight's
     pages go back to the system once XNNPACK packed them (427 MB for SmolLM2-135M on
     the Flip4, held twice until then), counted by `EtProgram.released_bytes`; a
-    second `load_method` is refused by name."""
+    second `load_method` is refused by name. The weights reach the serializer as
+    `et_serialize.TensorBytes` (the tensors' storage, read in place) and are
+    released as they are copied."""
     if not _need_runtime():
         return
     env = dict(os.environ)
@@ -777,6 +785,12 @@ def test_the_program_is_serialised_into_the_runtime_and_never_copied():
     # A released range reads as zeros, so loading the method again is refused by name.
     assert rec["second_load"] and "released" in rec["second_load"] and "443" in rec["second_load"], (
         f"a method was loaded a second time from released program data: {rec['second_load']}")
+    # The delegate's weights reach the serializer as the tensors' own storage, not
+    # as Python bytes (540 MB of them for SmolLM2-135M, which the free-threaded
+    # build's allocator kept resident), and each is let go once it is copied.
+    assert calls["named_types"] == ["TensorBytes"], calls["named_types"]
+    assert calls["consume"] is True and calls["named_len_before"] >= weight_bytes, calls
+    assert calls["named_len_after"] == 0, f"named buffers still held after the copy: {calls}"
     # A second program inside one context is refused by name, not loaded over the first.
     assert rec["second_program"] and "second program" in rec["second_program"], rec["second_program"]
     print(f"ok   etnpu: the program is serialised into the runtime's buffer, with no bytes and no "

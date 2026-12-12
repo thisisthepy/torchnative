@@ -1225,10 +1225,19 @@ impl PteImage<'_> {
 
     /// Writes the program into `dst`, which is `len()` bytes, zero-filled.
     pub(crate) fn write_to(&self, dst: &mut [u8]) {
+        self.write_to_with(dst, &mut |_| {});
+    }
+
+    /// `write_to`, calling `copied` with each segment's source right after it
+    /// is copied (issue #443): the caller can then let go of a borrowed
+    /// source, so the sources and the program are never all resident at once.
+    /// `copied` must not use the slice it is given once it has released it.
+    pub(crate) fn write_to_with(&self, dst: &mut [u8], copied: &mut dyn FnMut(&[u8])) {
         debug_assert_eq!(dst.len(), self.total);
         dst[..self.head.len()].copy_from_slice(&self.head);
         for (at, data) in &self.segments {
             dst[*at..*at + data.len()].copy_from_slice(data);
+            copied(data);
         }
     }
 
