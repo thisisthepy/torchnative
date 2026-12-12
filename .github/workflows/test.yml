@@ -520,6 +520,13 @@ jobs:
         with:
           version: "0.13.6"
 
+      # python-multiplatform's build applies the fork's Compose Gradle plugins 1.13.0-rc01-ext.2, which
+      # Maven Central does not carry (python-multiplatform#349). Its own action builds them into
+      # mavenLocal from compose-multiplatform-extended, cached per commit.
+      - name: The fork's Compose Gradle plugins in mavenLocal
+        if: ${{ always() && matrix.shard == 3 }}
+        uses: thisisthepy/python-multiplatform/.github/actions/compose-plugins-local@develop
+
       - name: examples/ios (issue 437, shard 3)
         if: ${{ always() && matrix.shard == 3 }}
         timeout-minutes: 90
