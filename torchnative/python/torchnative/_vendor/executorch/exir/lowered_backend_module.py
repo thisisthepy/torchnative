@@ -904,7 +904,10 @@ def create_submodule_from_nodes(
     # TODO : T153794167 Get rid of support for skipping legalize graph in create_submodule_from_nodes
     # once we transition to using fuse_by_partitions.
     if not skip_legalize_graph:
-        legalize_graph(gm)
+        # torchnative (#443): the same order, with the nodes moved and not copied
+        from torchnative._vendor.executorch._torchnative import legalize_graph_in_place
+
+        legalize_graph_in_place(gm)
 
     # Get the call_module node
     submodule_node = None
