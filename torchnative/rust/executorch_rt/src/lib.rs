@@ -435,6 +435,13 @@ struct AlignedBytes {
     ptr: NonNull<u8>,
     len: usize,
     layout: Layout,
+    /// `zeroed`'s allocation, which `ptr` points into; freed with `free`.
+    calloc_base: Option<NonNull<u8>>,
+}
+
+extern "C" {
+    fn calloc(count: usize, size: usize) -> *mut std::ffi::c_void;
+    fn free(ptr: *mut std::ffi::c_void);
 }
 
 /// The runtime requires `alignof(max_align_t)` (16 on arm64); 64 also covers
@@ -449,18 +456,33 @@ impl AlignedBytes {
         // SAFETY: ptr is valid for layout.size() >= bytes.len() bytes and does
         // not overlap bytes (fresh allocation).
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), bytes.len()) };
-        Some(Self { ptr, len: bytes.len(), layout })
+        Some(Self { ptr, len: bytes.len(), layout, calloc_base: None })
     }
 }
 
 impl AlignedBytes {
     /// `len` zero bytes (issue #443): the destination a serializer writes a
     /// program into, so the program never exists as a second copy.
+    ///
+    /// From `calloc`, not `alloc_zeroed`: for an alignment above the
+    /// platform's minimum, Rust's allocator answers `alloc_zeroed` with an
+    /// aligned allocation it then fills with zeros, which makes every page
+    /// resident at once (652 MB for SmolLM2-135M; on the Flip4 that was a 700
+    /// MB spike while the weights it was about to receive were still held). A
+    /// large `calloc` is fresh zero pages, resident only as they are written.
+    /// It is over-allocated by the alignment and `ptr` is the first aligned
+    /// address in it.
     fn zeroed(len: usize) -> Option<Self> {
         let layout = Layout::from_size_align(len.max(1), PROGRAM_ALIGNMENT).ok()?;
-        // SAFETY: layout has non-zero size.
-        let ptr = NonNull::new(unsafe { alloc::alloc_zeroed(layout) })?;
-        Some(Self { ptr, len, layout })
+        let total = layout.size().checked_add(PROGRAM_ALIGNMENT)?;
+        // SAFETY: calloc with a non-zero size; the result is checked.
+        let base = NonNull::new(unsafe { calloc(1, total) } as *mut u8)?;
+        let offset = base.as_ptr().align_offset(PROGRAM_ALIGNMENT);
+        debug_assert!(offset < PROGRAM_ALIGNMENT);
+        // SAFETY: offset < PROGRAM_ALIGNMENT, so ptr and the len bytes after
+        // it are inside the total bytes calloc returned.
+        let ptr = unsafe { NonNull::new_unchecked(base.as_ptr().add(offset)) };
+        Some(Self { ptr, len, layout, calloc_base: Some(base) })
     }
 }
 
@@ -495,8 +517,12 @@ impl ProgramBytes {
 
 impl Drop for AlignedBytes {
     fn drop(&mut self) {
-        // SAFETY: allocated with exactly this layout in copy_of.
-        unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) }
+        match self.calloc_base {
+            // SAFETY: calloc's own pointer, freed exactly once.
+            Some(base) => unsafe { free(base.as_ptr() as *mut std::ffi::c_void) },
+            // SAFETY: allocated with exactly this layout in copy_of.
+            None => unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) },
+        }
     }
 }
 
