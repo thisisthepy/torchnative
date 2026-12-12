@@ -199,8 +199,8 @@ PATCHES = [
     # allocator kept resident on the Flip4 after they were freed. The store
     # now holds `TensorBytes`, the tensor's storage read in place.
     ("backends/xnnpack/operators/node_visitor.py",
-     '        sha256_hash = hashlib.sha256(bytes(array))\n        named_key = sha256_hash.hexdigest()\n\n        size = const_val.untyped_storage().nbytes()\n',
-     '        # torchnative (#443): the weight is read where the tensor holds it,\n        # not copied into bytes (twice: once to hash, once to keep).\n        from torchnative.export.et_serialize import TensorBytes\n\n        array = TensorBytes(const_val)\n        sha256_hash = hashlib.sha256(array)\n        named_key = sha256_hash.hexdigest()\n\n        size = const_val.untyped_storage().nbytes()\n',
+     '        size = const_val.untyped_storage().nbytes()\n        array_type = ctypes.c_char * size\n        array = ctypes.cast(\n            const_val.untyped_storage().data_ptr(),\n            ctypes.POINTER(array_type),\n        ).contents\n\n        check_or_raise(\n            size > 0,\n            f"Serializing constant data node {tensor} but tensor value has no bytes",\n        )\n        sha256_hash = hashlib.sha256(bytes(array))\n        named_key = sha256_hash.hexdigest()\n\n        size = const_val.untyped_storage().nbytes()\n',
+     '        # torchnative (#443): the weight is read where the tensor holds it,\n        # not copied into bytes (twice: once to hash, once to keep), and its\n        # storage is asked for once (the shim\'s is a snapshot on every call).\n        from torchnative.export.et_serialize import TensorBytes\n\n        array = TensorBytes(const_val)\n        size = len(array)\n\n        check_or_raise(\n            size > 0,\n            f"Serializing constant data node {tensor} but tensor value has no bytes",\n        )\n        sha256_hash = hashlib.sha256(array)\n        named_key = sha256_hash.hexdigest()\n\n',
      1),
     ("backends/xnnpack/operators/node_visitor.py",
      '        self._named_data_store.add_named_data(\n            named_key,\n            bytes(array),\n            alignment=CONSTANT_TENSOR_ALIGNMENT,\n',

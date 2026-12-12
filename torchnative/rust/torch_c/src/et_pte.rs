@@ -1304,22 +1304,32 @@ pub(crate) fn serialize_pte<'a>(
             Vec::new()
         }
     };
+    // The constant segment's buffers, each at its offset in the segment. They
+    // are moved out of the program and written to the destination from where
+    // they are (issue #443): joined into one vector first, SmolLM2-135M's 113
+    // MB embedding was resident a second time while the program was written.
+    let mut constant_parts: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut constant_segment: Option<(usize, usize)> = None; // (segment index, length)
     if !constant.is_empty() {
         let bt = sch.table("Buffer");
         let sf = sch.field(bt, "storage");
-        let mut data = Vec::new();
         let mut offsets = Vec::new();
         let mut current = 0usize;
-        for (i, buf) in constant.iter().enumerate() {
-            let storage = raw_of(&buf.v[sf])
-                .ok_or_else(|| PyTypeError::new_err(format!("Program.constant_buffer[{i}].storage is None")))?;
-            data.extend_from_slice(storage);
+        let mut len = 0usize;
+        let count = constant.len();
+        for (i, mut buf) in constant.into_iter().enumerate() {
+            let storage = match std::mem::replace(&mut buf.v[sf], Val::Absent) {
+                Val::Raw { data, .. } => data,
+                _ => return Err(PyTypeError::new_err(format!("Program.constant_buffer[{i}].storage is None"))),
+            };
             let pad = padding_required(storage.len(), tensor_alignment);
-            if i < constant.len() - 1 {
-                data.extend(std::iter::repeat_n(0u8, pad));
-            }
+            len = current + storage.len() + if i < count - 1 { pad } else { 0 };
             offsets.push(current);
-            current += storage.len() + pad;
+            let size = storage.len();
+            if size != 0 {
+                constant_parts.push((current, storage));
+            }
+            current += size + pad;
         }
         prog.v[fi("constant_segment")] = Val::Table(Box::new(mk(
             sch,
@@ -1327,8 +1337,10 @@ pub(crate) fn serialize_pte<'a>(
             vec![("segment_index", Val::Num(Num::I(segments.len() as i128))), ("offsets", u64_list(&offsets))],
         )));
         prog.v[fi("constant_buffer")] = Val::Tables(Vec::new());
-        drop(constant);
-        segments.push((Cow::Owned(data), 1));
+        // A placeholder of the segment's length holds its place in the
+        // order; the parts are placed below, at its offset.
+        constant_segment = Some((segments.len(), len));
+        segments.push((Cow::Borrowed(&[][..]), 1));
     }
 
     if let Some(mutable) = mutable_data {
@@ -1395,7 +1407,12 @@ pub(crate) fn serialize_pte<'a>(
     // copy of the segment data is built (#443).
     let mut placed: Vec<(usize, Cow<'a, [u8]>)> = Vec::with_capacity(segments.len());
     let mut segments_len = 0usize;
-    for (data, align) in segments {
+    for (index, (data, align)) in segments.into_iter().enumerate() {
+        let parts = match constant_segment {
+            Some((i, len)) if i == index => Some(len),
+            _ => None,
+        };
+        let size = parts.unwrap_or(data.len());
         let prev_end = table.last().map(|s| (num_of(&s.v[off_f]) + num_of(&s.v[size_f])) as usize).unwrap_or(0);
         let alignment = lcm(opt.segment_alignment, align);
         table.push(mk(
@@ -1403,12 +1420,19 @@ pub(crate) fn serialize_pte<'a>(
             "DataSegment",
             vec![
                 ("offset", Val::Num(Num::I(aligned_size(prev_end, alignment) as i128))),
-                ("size", Val::Num(Num::I(data.len() as i128))),
+                ("size", Val::Num(Num::I(size as i128))),
             ],
         ));
         let at = segments_len + padding_required(segments_len, alignment);
-        segments_len = at + data.len();
-        placed.push((at, data));
+        segments_len = at + size;
+        if parts.is_some() {
+            // The padding between the parts is the destination's zeros.
+            for (rel, part) in std::mem::take(&mut constant_parts) {
+                placed.push((at + rel, Cow::Owned(part)));
+            }
+        } else {
+            placed.push((at, data));
+        }
     }
     prog.v[sf] = Val::Tables(table);
 

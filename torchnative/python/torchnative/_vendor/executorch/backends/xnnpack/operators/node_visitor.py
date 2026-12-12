@@ -613,26 +613,21 @@ class NodeVisitor:
         if quant_params is not None and quant_params.is_qc4w:
             const_val = self.convert_to_qc4w(const_val)
 
-        size = const_val.untyped_storage().nbytes()
-        array_type = ctypes.c_char * size
-        array = ctypes.cast(
-            const_val.untyped_storage().data_ptr(),
-            ctypes.POINTER(array_type),
-        ).contents
+        # torchnative (#443): the weight is read where the tensor holds it,
+        # not copied into bytes (twice: once to hash, once to keep), and its
+        # storage is asked for once (the shim's is a snapshot on every call).
+        from torchnative.export.et_serialize import TensorBytes
+
+        array = TensorBytes(const_val)
+        size = len(array)
 
         check_or_raise(
             size > 0,
             f"Serializing constant data node {tensor} but tensor value has no bytes",
         )
-        # torchnative (#443): the weight is read where the tensor holds it,
-        # not copied into bytes (twice: once to hash, once to keep).
-        from torchnative.export.et_serialize import TensorBytes
-
-        array = TensorBytes(const_val)
         sha256_hash = hashlib.sha256(array)
         named_key = sha256_hash.hexdigest()
 
-        size = const_val.untyped_storage().nbytes()
         xnn_graph.constant_data.append(
             ConstantDataOffset(offset=UINT64_MAX, size=size, named_key=named_key)
         )

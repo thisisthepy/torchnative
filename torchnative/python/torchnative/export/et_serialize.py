@@ -170,17 +170,22 @@ class TensorBytes:
     `hashlib` reading it as a buffer. `release()` drops the tensor once the
     serializer has copied it; the object is then empty."""
 
-    __slots__ = ("_tensor", "_storage", "_view")
+    __slots__ = ("_tensor", "_view")
     __hash__ = None
 
     def __init__(self, tensor):
         import ctypes
 
+        # The shim's `untyped_storage()` is a snapshot, a copy made on every
+        # call, whose `data_ptr()` is the address of the tensor's own buffer.
+        # It is asked once, for the address and the size, and not kept: kept,
+        # every weight was resident twice (measured on the Flip4, 1030 MB for
+        # 538 MB of weights). The tensor is what keeps the buffer alive.
         storage = tensor.untyped_storage()
-        size = storage.nbytes()
-        array = (ctypes.c_char * size).from_address(storage.data_ptr()) if size else b""
+        size, address = storage.nbytes(), storage.data_ptr()
+        del storage
+        array = (ctypes.c_char * size).from_address(address) if size else b""
         self._tensor = tensor
-        self._storage = storage
         self._view = memoryview(array).cast("B").toreadonly()
 
     def __buffer__(self, flags):
@@ -208,7 +213,7 @@ class TensorBytes:
 
     def release(self):
         self._view = memoryview(b"")
-        self._tensor = self._storage = None
+        self._tensor = None
 
 
 class loading_into_runtime:
