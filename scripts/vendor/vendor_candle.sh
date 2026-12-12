@@ -1,6 +1,13 @@
 #!/bin/sh
 # Materialise the candle forks that give this crate `DType::I8`, or check that
-# the committed copies are exactly those forks.
+# the copies on disk are exactly those forks.
+#
+# The forks are NOT in the repository (issue #498, owner 2026-12-12: no
+# upstream sources in the tree; what we patch is kept as the patch alone).
+# Only the three patch files are tracked. The directories this writes are
+# git-ignored, and every build entry point runs this script before cargo
+# (install_shim.sh, tests/run.sh, device_android.sh, the CI jobs), because
+# `[patch.crates-io]` names the directories and cargo refuses a missing path.
 #
 #   sh scripts/vendor/vendor_candle.sh           write  torchnative/rust/vendor/candle-core/
 #                                              torchnative/rust/vendor/candle-metal-kernels/
@@ -177,7 +184,7 @@ EOF
             cat >&2 <<EOF
 vendor_candle.sh --check: $dest is NOT $name $version + $(basename "$patch_file").
 
-Every edit to the fork belongs in the patch; the committed tree is regenerated
+Every edit to the fork belongs in the patch; the tree is regenerated
 from it with \`sh scripts/vendor/vendor_candle.sh\`. The difference:
 EOF
             cat "$work/drift.txt" >&2
@@ -185,8 +192,10 @@ EOF
         fi
         echo "$dest is $name $version + $(basename "$patch_file"), byte for byte"
     else
-        mkdir -p "$dest"
-        rsync -a --delete "$tree/" "$dest/"
+        # rm and cp, not rsync: the Windows runners' Git Bash has no rsync.
+        rm -rf "$dest"
+        mkdir -p "$(dirname -- "$dest")"
+        cp -R "$tree" "$dest"
         echo "wrote $dest"
     fi
 done

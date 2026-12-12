@@ -81,6 +81,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The candle forks are not in the tree (issue #498): they are crates.io
+      # 0.11.0 plus the patches in torchnative/rust/vendor, and every cargo
+      # call needs them on disk because [patch.crates-io] names their paths.
+      - name: materialise the candle forks
+        shell: bash
+        run: sh scripts/vendor/vendor_candle.sh
+
       # The full CUDA toolkit is several gigabytes and a hosted runner starts
       # with about fourteen free. Removing the preinstalled Android SDK and
       # .NET is the standard reclamation and costs about a minute.
@@ -365,6 +372,13 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+
+      # The candle forks are not in the tree (issue #498): they are crates.io
+      # 0.11.0 plus the patches in torchnative/rust/vendor, and every cargo
+      # call needs them on disk because [patch.crates-io] names their paths.
+      - name: materialise the candle forks
+        shell: bash
+        run: sh scripts/vendor/vendor_candle.sh
 
       - uses: actions/setup-python@v5
         with:

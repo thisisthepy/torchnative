@@ -216,6 +216,13 @@ cython_debug/
 /torchnative/python/functorch/
 /torchnative/rust/vendor/probe/
 
+# The candle forks: crates.io 0.11.0 plus the tracked *.patch files beside
+# them, written by scripts/vendor/vendor_candle.sh before every build and never
+# committed (issue #498).
+/torchnative/rust/vendor/candle-core/
+/torchnative/rust/vendor/candle-metal-kernels/
+/torchnative/rust/vendor/candle-kernels/
+
 # The tree used to land in /vendor. Kept ignored so a checkout made before the
 # move -- a worktree, say -- does not fill `git status` with 2286 files.
 /torchnative/rust/vendor/torch/

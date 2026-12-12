@@ -87,6 +87,26 @@ def test_the_lock_resolves_candle_core_from_the_fork_not_the_registry():
         % entries[0]["source"])
 
 
+def test_no_candle_fork_is_tracked_and_only_the_patches_are():
+    # Issue #498 (owner, 2026-12-12): no upstream sources in the tree. What we
+    # patch stays as the patch alone; the forks are written at build time.
+    vendor = "torchnative/rust/vendor"
+    tracked = subprocess.run(
+        ["git", "-C", _REPO_ROOT, "ls-files", "--", vendor], capture_output=True, text=True,
+        check=True).stdout.split("\n")
+    forks = [p for p in tracked
+             if p.startswith((vendor + "/candle-core/", vendor + "/candle-metal-kernels/",
+                              vendor + "/candle-kernels/"))]
+    assert forks == [], "upstream candle sources are tracked again: %s" % forks[:5]
+    patches = sorted(p[len(vendor) + 1:] for p in tracked if p.endswith(".patch"))
+    assert patches == ["cuda12-candle-kernels-0.11.0.patch", "int8-candle-0.11.0-cpu.patch",
+                       "int8-candle-metal-kernels-0.11.0.patch"], patches
+    for name in ("candle-core", "candle-metal-kernels", "candle-kernels"):
+        ignored = subprocess.run(
+            ["git", "-C", _REPO_ROOT, "check-ignore", "-q", "%s/%s/Cargo.toml" % (vendor, name)])
+        assert ignored.returncode == 0, "%s/%s is not git-ignored" % (vendor, name)
+
+
 def test_the_committed_fork_is_the_pinned_crate_plus_the_patch():
     proc = _run_script("--check")
     assert proc.returncode == 0, "exit %d\n%s\n%s" % (proc.returncode, proc.stdout, proc.stderr)
