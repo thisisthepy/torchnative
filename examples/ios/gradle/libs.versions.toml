@@ -6,7 +6,7 @@ kotlin = "2.4.20-Beta2"
 # python-multiplatform #377. gradle.properties' typedpython.gate names the same version;
 # .github/scripts/examples_pin.py checks both in CI.
 python-multiplatform = "3.15.0"
-toolchain = "1.0.0-alpha"
+toolchain = "1.0.0"
 
 [libraries]
 python-multiplatform = { module = "org.thisisthepy:python-multiplatform", version.ref = "python-multiplatform" }

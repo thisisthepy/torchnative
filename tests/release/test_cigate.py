@@ -252,8 +252,10 @@ def test_the_macos_job_runs_the_ios_example_in_the_simulator_on_shard_3():
 
     The step runs once (shard 3), after the gate, even when the gate is red, and the script's
     exit code is the step's. The script checks out the three repositories at develop and prints
-    their SHAs, says it switches to Maven Central coordinates once they are published, and passes
-    only on a COMMON_TASK line whose ids agree with upstream's.
+    their SHAs, says the three are consumed from mavenLocal only (owner, 2026-12-11: no Maven
+    Central publishing; the organization is over Central's monthly file limit until 2027-01-01)
+    with no plan to switch to Central, and passes only on a COMMON_TASK line whose ids agree with
+    upstream's.
 
     Able to fail: drop the step, run it on every shard or before the gate, swallow its exit code,
     drop a checkout or the SHA print, or let a run that does not agree pass, and one assertion is
@@ -280,7 +282,8 @@ def test_the_macos_job_runs_the_ios_example_in_the_simulator_on_shard_3():
     assert "https://github.com/thisisthepy/$name" in script, "the checkouts are not thisisthepy's"
     assert "--branch develop" in script and ".ci/" in script, "the three are not checked out at develop under .ci/"
     assert "rev-parse HEAD" in script, "the three SHAs are not printed"
-    assert "Maven Central" in script, "no note that the step switches to Maven Central coordinates"
+    assert "mavenLocal only" in script and "2026-12-11" in script, "no note that the three come from mavenLocal only"
+    assert "once they are published" not in script, "the script still plans a switch to Maven Central"
     assert "set -euo pipefail" in script
     assert '"agrees_with_upstream": true' in script, "a run that disagrees would pass"
 
@@ -319,22 +322,25 @@ EXAMPLES_PIN = REPO / ".github" / "scripts" / "examples_pin.py"
 EXAMPLES = (REPO / "examples" / "android", REPO / "examples" / "ios")
 
 
-def _pin_fixture(tmp, python_version, suffix, pin, gate):
+def _pin_fixture(tmp, python_version, suffix, pin, gate, toolchain_version="1.0.0", toolchain_pin="1.0.0"):
     pm = pathlib.Path(tmp) / "python-multiplatform"
     pm.mkdir()
     (pm / "gradle.properties").write_text(
         f"pythonVersion={python_version}\nlibraryVersionSuffix={suffix}\n")
+    tc = pathlib.Path(tmp) / "toolchain"
+    tc.mkdir()
+    (tc / "gradle.properties").write_text(f"toolchainVersion={toolchain_version}\npackpackVersion=1.0.0\n")
     ex = pathlib.Path(tmp) / "example"
     (ex / "gradle").mkdir(parents=True)
     (ex / "gradle" / "libs.versions.toml").write_text(
-        f'[versions]\npython-multiplatform = "{pin}"\ntoolchain = "1.0.0-alpha"\n')
+        f'[versions]\npython-multiplatform = "{pin}"\ntoolchain = "{toolchain_pin}"\n')
     (ex / "gradle.properties").write_text(
         "kotlin.code.style=official\n" + (f"typedpython.gate={gate}\n" if gate is not None else ""))
-    return pm, ex
+    return pm, tc, ex
 
 
-def _run_pin(pm, *examples):
-    return subprocess.run([sys.executable, str(EXAMPLES_PIN), str(pm), *map(str, examples)],
+def _run_pin(pm, tc, *examples):
+    return subprocess.run([sys.executable, str(EXAMPLES_PIN), str(pm), str(tc), *map(str, examples)],
                           capture_output=True, text=True)
 
 
@@ -352,27 +358,49 @@ def test_the_examples_pin_check_refuses_a_version_python_multiplatform_does_not_
     """
     gate = "org.thisisthepy:python-multiplatform-ksp:"
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
-        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0-alpha03", gate + "3.15.0-alpha03")
-        r = _run_pin(pm, ex)
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0-alpha03", gate + "3.15.0-alpha03")
+        r = _run_pin(pm, tc, ex)
         assert r.returncode != 0, r.stdout
         assert "3.15.0-alpha03" in r.stderr and "'3.15.0'" in r.stderr, r.stderr
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
-        pm, ex = _pin_fixture(tmp, "3.15.0", "alpha03", "3.15.0-alpha03", gate + "3.15.0-alpha03")
-        r = _run_pin(pm, ex)
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "alpha03", "3.15.0-alpha03", gate + "3.15.0-alpha03")
+        r = _run_pin(pm, tc, ex)
         assert r.returncode == 0, r.stderr
         assert "3.15.0-alpha03" in r.stdout, r.stdout
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
-        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate + "3.15.0-alpha03")
-        r = _run_pin(pm, ex)
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate + "3.15.0-alpha03")
+        r = _run_pin(pm, tc, ex)
         assert r.returncode != 0 and "typedpython.gate" in r.stderr, (r.returncode, r.stderr)
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
-        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", None)
-        r = _run_pin(pm, ex)
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", None)
+        r = _run_pin(pm, tc, ex)
         assert r.returncode != 0 and "typedpython.gate" in r.stderr, (r.returncode, r.stderr)
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
-        pm, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate + "3.15.0")
-        r = _run_pin(pm, ex)
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate + "3.15.0")
+        r = _run_pin(pm, tc, ex)
         assert r.returncode == 0, r.stderr
+
+
+def test_the_examples_pin_check_refuses_a_toolchain_version_the_checkout_does_not_publish():
+    """The same failure one plugin over (2026-12-12): toolchain develop (f873a2b, its #159)
+    publishes 1.0.0, and both examples pinned 1.0.0-alpha, which the step no longer puts in
+    mavenLocal. `examples_pin.py` compares each example's `toolchain` pin with the toolchain
+    checkout's `toolchainVersion` and refuses by name.
+
+    Able to fail: skip the toolchain pin, or read another property, and a case below is red.
+    What it cannot see: whether the plugin at that version builds the app; the step is that check.
+    """
+    gate = "org.thisisthepy:python-multiplatform-ksp:3.15.0"
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate, "1.0.0", "1.0.0-alpha")
+        r = _run_pin(pm, tc, ex)
+        assert r.returncode != 0, r.stdout
+        assert "toolchain" in r.stderr and "1.0.0-alpha" in r.stderr and "'1.0.0'" in r.stderr, r.stderr
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate, "1.1.0", "1.1.0")
+        r = _run_pin(pm, tc, ex)
+        assert r.returncode == 0, r.stderr
+        assert "toolchain 1.1.0" in r.stdout, r.stdout
 
 
 def test_the_ios_example_checks_the_pins_before_it_publishes_and_the_examples_agree():
@@ -390,7 +418,7 @@ def test_the_ios_example_checks_the_pins_before_it_publishes_and_the_examples_ag
     lines = script.splitlines()
     call = [i for i, line in enumerate(lines) if "examples_pin.py" in line and not line.lstrip().startswith("#")]
     assert len(call) == 1, call
-    assert '"$ci/python-multiplatform"' in lines[call[0]], lines[call[0]]
+    assert '"$ci/python-multiplatform" "$ci/toolchain"' in lines[call[0]], lines[call[0]]
     for ex in ("examples/android", "examples/ios"):
         assert ex in lines[call[0]], (ex, lines[call[0]])
     clone = max(i for i, line in enumerate(lines) if "git clone" in line)
@@ -400,7 +428,7 @@ def test_the_ios_example_checks_the_pins_before_it_publishes_and_the_examples_ag
     for ex in EXAMPLES:
         toml = (ex / "gradle" / "libs.versions.toml").read_text()
         pin = re.search(r'^python-multiplatform = "([^"]+)"$', toml, re.M).group(1)
-        pins.add(pin)
+        pins.add((pin, re.search(r'^toolchain = "([^"]+)"$', toml, re.M).group(1)))
         props = (ex / "gradle.properties").read_text()
         gate = re.findall(r"^typedpython\.gate=(.*)$", props, re.M)
         assert gate == [f"org.thisisthepy:python-multiplatform-ksp:{pin}"], (ex.name, gate, pin)

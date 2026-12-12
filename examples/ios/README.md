@@ -17,10 +17,11 @@ physical iPhone (the device wheel is not wired, `scripts/wheel/ftabi.py`) and Co
 
 Where it runs: `.github/workflows/test.yml`'s macOS job runs `.github/scripts/examples_ios.sh` after
 the gate, on shard 3 only. The script builds the wheel and the app and runs the common task in a
-simulator; its exit code is the step's. The toolchain plugin and python-multiplatform are not on
-Maven Central yet, so the script checks out pypackpack, toolchain and python-multiplatform at
-`develop` (under the runner's temp) and publishes them to mavenLocal first, printing their SHAs. It
-switches to their Maven Central coordinates once they are published.
+simulator; its exit code is the step's. The toolchain plugin and python-multiplatform come from
+mavenLocal only: nothing is published to Maven Central (owner, 2026-12-11; the organization is over
+Central's monthly file limit until 2027-01-01). The script checks out pypackpack, toolchain and
+python-multiplatform at `develop` (under the runner's temp) and publishes them to mavenLocal first,
+printing their SHAs.
 
 ## How it is built
 
