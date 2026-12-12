@@ -1,0 +1,2 @@
+# The manifest pins sha256 of bytes; a checkout must not rewrite its line endings.
+executorch/MANIFEST.tsv -text

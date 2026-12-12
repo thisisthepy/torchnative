@@ -44,6 +44,14 @@ echo "install_shim: cargo features: ${TORCHNATIVE_SHIM_FEATURES}"
 # The candle forks are not in the tree (issue #498); cargo needs them on disk.
 sh "$(dirname -- "$0")/vendor_candle.sh"
 
+# Neither are the ExecuTorch trees (issue #498): fetched at their pinned commits
+# and generated here. Every build carries exir's passes (Python); only a build
+# with the `executorch` feature compiles the runtime trees.
+case " $(printf '%s' "$TORCHNATIVE_SHIM_FEATURES" | tr ',' ' ') " in
+    *" executorch "*) "${PYTHON:-python3}" "$(dirname -- "$0")/fetch_upstream.py" ;;
+    *) "${PYTHON:-python3}" "$(dirname -- "$0")/fetch_upstream.py" --only exir ;;
+esac
+
 cd -- "$crate"
 cargo build --release "$@"
 

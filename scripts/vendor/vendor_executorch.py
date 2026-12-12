@@ -34,6 +34,14 @@ and --check; cloning them at vendor time (never at build time); shipping their
 licence files; KleidiAI and SME2 off; aarch64 only at first (macOS arm64,
 Android arm64).
 
+Since 2026-12-13 (issue #498, AGENTS.md section 15.3) the trees this script
+writes are not committed: they are git-ignored except their MANIFEST.tsv, and
+scripts/vendor/fetch_upstream.py runs this script at build time on checkouts it
+fetches at the pins below. The owner on fetching at build time: "내려받는 거는
+괜찮지. 그럼 빌드 캐시잖아, 그거는. 그거는 해." That replaces the 2026-11-14
+rule above that the network and flatc never run at build time; "vendor time"
+below now means that build step. CMake still never runs.
+
 What is vendored in torchnative/rust/vendor/executorch/ (pinned: tag v1.4.1,
 commit e4d02f41):
 

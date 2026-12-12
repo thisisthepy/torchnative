@@ -255,7 +255,7 @@ tests/_support/        shared helpers on PYTHONPATH (test_shim, _skip, sweeps, f
 tests/golden/          value-comparison harness against upstream
 tests/docwatch/        the documentation checker (DOCWATCH)
 tests/bench/               measurement harnesses
-scripts/vendor/        vendor_torch.sh, install_shim.sh, vendor_candle.sh, gen_surface.py, probe.py
+scripts/vendor/        vendor_torch.sh, install_shim.sh, vendor_candle.sh, fetch_upstream.py, gen_surface.py, probe.py
 scripts/wheel/         cross builds and wheel verification
 scripts/devices/       on-device harnesses (Android parity, Intel NPU, ...)
 scripts/scan/, scripts/colab/   upstream-source scanner; Colab notebook
@@ -499,11 +499,22 @@ What that means here (issue #498):
 |---|---|
 | `torchnative/python/torch/` | never committed: generated from the pinned PyTorch wheel (§15.2) |
 | the three candle forks | removed from the tree. Only the patches are tracked, each with its reason: `int8-candle-0.11.0-cpu.patch` and `int8-candle-metal-kernels-0.11.0.patch` (`DType::I8`, which no released candle has, docs/numerics/INT8.md), `cuda12-candle-kernels-0.11.0.patch` (a header clash on CUDA 12.2+, issue #86) |
-| `torchnative/rust/vendor/{executorch,xnnpack,cpuinfo,pthreadpool,fxdiv,fp16,flatbuffers}` and `torchnative/python/torchnative/_vendor/executorch` | still in the tree. Their replacement is with the owner (issue #498); do not add to them, and do not vendor anything new beside them |
+| `torchnative/rust/vendor/{executorch,xnnpack,cpuinfo,pthreadpool,fxdiv,fp16,flatbuffers}` and `torchnative/python/torchnative/_vendor/executorch` | removed from the tree. Each directory tracks only its `MANIFEST.tsv` (every file's sha256). `scripts/vendor/fetch_upstream.py` fetches the pinned commits (ExecuTorch v1.4.1, flatbuffers v24.3.25, the five XNNPACK third-party trees at the commits ExecuTorch pins) into the git-ignored cache and generates the trees at build time, then refuses unless they match the manifests byte for byte. What we change in upstream's files is `PATCHES` and `AUTHORED` in `scripts/vendor/vendor_exir.py`, each with its reason |
+
+Fetching at build time is allowed. The owner, 2026-12-13, asked whether downloading a pinned
+upstream tag at build time into a git-ignored path counts as a dependency:
+
+> 내려받는 거는 괜찮지. 그럼 빌드 캐시잖아, 그거는. 그거는 해.
+
+In English: downloading is fine, that is a build cache, do that. So the rule is about what the
+repository holds, not about what a build may fetch. The same applies to a QNN adapter: fetched
+from the upstream tag and compiled at build time, never copied in.
 
 A script under `scripts/vendor/` that would write upstream files into a tracked path is the thing
-this rule forbids. One that writes into a git-ignored path at build time is how the candle forks
-and `torchnative/python/torch/` work.
+this rule forbids. One that writes into a git-ignored path at build time is how
+`torchnative/python/torch/`, the candle forks and the ExecuTorch trees work. `install_shim.sh`,
+`tests/run.sh` and `scripts/devices/device_android.sh` call them; a tree that already matches its
+manifest is left alone, so a second call costs no network and no rebuild.
 
 ## 16. Say exactly what you proved
 

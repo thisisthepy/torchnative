@@ -689,6 +689,16 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      # No upstream source is in the tree (issue #498, AGENTS.md section 15.3): the
+      # ExecuTorch runtime, XNNPACK and exir trees are fetched at their pinned
+      # commits and generated here. Upstream's codegen needs torch's torchgen.
+      - name: fetch and generate the upstream trees
+        run: |
+          set -eux
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_WHEEL_VERSION}"
+          python -m pip install pyyaml==6.0.3
+          python scripts/vendor/fetch_upstream.py
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: rust target

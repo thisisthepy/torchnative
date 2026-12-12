@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Fetch the pinned upstream sources at build time and generate the trees the build compiles.
+
+    python scripts/vendor/fetch_upstream.py
+        make every tree below match its tracked MANIFEST.tsv; a tree that already
+        matches is left alone (no network, nothing rewritten, so cargo sees no change)
+    python scripts/vendor/fetch_upstream.py --check
+        only say whether the trees match; exit 1 if one does not
+    python scripts/vendor/fetch_upstream.py --only exir
+        only exir's passes (the Python tree every wheel carries); `--only runtime` is
+        the seven trees a build with the `executorch` cargo feature compiles
+
+No upstream source is in this repository (AGENTS.md section 15.3, issue #498). The owner,
+2026-12-13, on fetching at build time: "내려받는 거는 괜찮지. 그럼 빌드 캐시잖아, 그거는.
+그거는 해." So the trees are a build cache:
+
+    torchnative/rust/vendor/{executorch,flatbuffers,xnnpack,cpuinfo,pthreadpool,fxdiv,fp16}/
+    torchnative/python/torchnative/_vendor/executorch/
+
+Each is git-ignored except its MANIFEST.tsv, which lists every file with its sha256. The
+manifest is what pins the content: this script fetches the commits named in
+vendor_executorch.py and vendor_exir.py (ExecuTorch v1.4.1, flatbuffers v24.3.25 and the five
+XNNPACK third-party trees at the commits ExecuTorch pins), runs those two scripts, and then
+refuses unless the result matches the tracked manifests byte for byte. What torchnative
+changes in upstream's files is in vendor_exir.py (`PATCHES`, `AUTHORED`), with the reason
+beside each change; the runtime trees are upstream's files unchanged.
+
+Where things go, all git-ignored:
+    <caches>/upstream/<name>-<commit12>/   the shallow checkouts (one commit each)
+    <caches>/upstream/flatc-24.3.25/       flatc from flatbuffers' own release, sha256-pinned
+`<caches>` is TORCHNATIVE_CACHES, else .caches of this checkout, else .caches of the main
+checkout when this one is a worktree.
+
+What generating needs:
+    runtime  torch 2.13.0's `torchgen` and `yaml` in the interpreter that runs this script, or
+             in TORCHNATIVE_ET_CODEGEN_PYTHON (upstream's own codegen makes the kernel
+             registrations). vendor_executorch.py refuses by name when they are missing.
+    exir     a YAML loader for edge.yaml. Where neither `ruamel.yaml` nor `yaml` is
+             importable, the pinned PyYAML is installed into <caches>/upstream/pydeps with pip.
+"""
+
+import argparse
+import hashlib
+import os
+import pathlib
+import platform
+import shutil
+import subprocess
+import sys
+import zipfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+
+import vendor_executorch as VE  # noqa: E402
+import vendor_exir as VX  # noqa: E402
+
+ET_URL = "https://github.com/pytorch/executorch"
+FB_URL = "https://github.com/google/flatbuffers"
+FLATC_RELEASE = f"{FB_URL}/releases/download/{VE.FB_TAG}/"
+# flatbuffers' own release archives of v24.3.25: (file, sha256, member).
+FLATC = {
+    "Darwin": ("Mac.flatc.binary.zip",
+               "277274f4e1037dbb57b1b95719721fe3d58c86983d634103284ad8c1d9cf19dd", "flatc"),
+    "Linux": ("Linux.flatc.binary.clang++-15.zip",
+              "e7ac9c277adbad6a80321108eacf264046d1fba47300a060a6d7d686e7e4d7be", "flatc"),
+    "Windows": ("Windows.flatc.binary.zip",
+                "6455f5b6272b908dad073721e21b11720a9fddbae06e28b5c75f8ec458e7fe30", "flatc.exe"),
+}
+
+
+class Failed(Exception):
+    pass
+
+
+def caches():
+    env = os.environ.get("TORCHNATIVE_CACHES")
+    if env:
+        return pathlib.Path(env)
+    here = REPO / ".caches"
+    if here.is_dir():
+        return here
+    parts = REPO.parts
+    if ".worktrees" in parts:
+        main = pathlib.Path(*parts[: parts.index(".worktrees")]) / ".caches"
+        if main.is_dir():
+            return main
+    return here
+
+
+def run(cmd, **kw):
+    done = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, **kw)
+    if done.returncode != 0:
+        raise Failed(f"{' '.join(str(c) for c in cmd)} failed (exit {done.returncode}):\n"
+                     f"{(done.stdout + done.stderr).strip()[-2000:]}")
+    return done.stdout
+
+
+def checkout(root, name, url, commit):
+    """A shallow checkout of exactly `commit`, reused when it is already there and clean."""
+    d = root / f"{name}-{commit[:12]}"
+    if (d / ".git").exists():
+        head = subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], capture_output=True, text=True)
+        dirty = subprocess.run(["git", "-C", str(d), "status", "--porcelain"], capture_output=True, text=True)
+        if head.stdout.strip() == commit and not dirty.stdout.strip():
+            return d
+        shutil.rmtree(d)
+    elif d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True)
+    print(f"fetch_upstream: fetching {url} at {commit[:12]}", flush=True)
+    run(["git", "init", "-q", d])
+    # autocrlf off: the manifests are sha256 of upstream's bytes, on Windows too.
+    run(["git", "-C", d, "config", "core.autocrlf", "false"])
+    run(["git", "-C", d, "fetch", "-q", "--depth", "1", url, commit])
+    run(["git", "-C", d, "checkout", "-q", "FETCH_HEAD"])
+    return d
+
+
+def flatc(root):
+    system = platform.system()
+    if system not in FLATC:
+        raise Failed(f"no flatc {VE.FB_TAG} release archive is known for {system}; set TORCHNATIVE_FLATC")
+    archive, want, member = FLATC[system]
+    d = root / f"flatc-{VE.FB_TAG.lstrip('v')}"
+    exe = d / member
+    if exe.is_file():
+        return exe
+    d.mkdir(parents=True, exist_ok=True)
+    z = d / archive
+    print(f"fetch_upstream: fetching {FLATC_RELEASE}{archive}", flush=True)
+    # curl, not urllib: a python.org interpreter on macOS has no CA bundle until its
+    # "Install Certificates" step is run, and every runner has curl.
+    run(["curl", "-fsSL", "--retry", "3", "-o", z, FLATC_RELEASE + archive])
+    got = hashlib.sha256(z.read_bytes()).hexdigest()
+    if got != want:
+        z.unlink()
+        raise Failed(f"{archive} has sha256 {got}, not the pinned {want}; nothing was unpacked")
+    with zipfile.ZipFile(z) as zf:
+        zf.extract(member, d)
+    exe.chmod(0o755)
+    return exe
+
+
+PYYAML = "pyyaml==6.0.3"  # .github/scripts/gate-requirements.txt pins the same
+
+
+def yaml_env(root):
+    """The environment vendor_exir.py runs in: with a YAML loader on its path."""
+    probe = "import importlib.util as u, sys; sys.exit(0 if u.find_spec('ruamel.yaml') or u.find_spec('yaml') else 1)"
+    try:
+        have = subprocess.run([sys.executable, "-c", probe], capture_output=True).returncode == 0
+    except OSError:
+        have = False
+    if have:
+        return None
+    deps = root / "pydeps"
+    if not (deps / "yaml").is_dir():
+        print(f"fetch_upstream: installing {PYYAML} into {deps}", flush=True)
+        run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+             "--target", deps, PYYAML])
+    old = os.environ.get("PYTHONPATH")
+    return dict(os.environ, PYTHONPATH=str(deps) + (os.pathsep + old if old else ""))
+
+
+def matches(only=None):
+    """The trees that do not match their tracked manifests, by name."""
+    bad = []
+    if only in (None, "runtime"):
+        trees = [("executorch", VE.DEST, VE.COMMIT), ("flatbuffers", VE.FB_DEST, VE.FB_COMMIT)]
+        trees += [(n, VE.VENDOR / n, s["commit"]) for n, s in VE.THIRD_PARTY.items()]
+        for name, root, commit in trees:
+            problems, entries = VE.check_against_manifest(root, commit)
+            if not problems and name != "flatbuffers":
+                problems += VE.check_build_groups(root, entries)
+            if problems:
+                bad.append((name, problems[0]))
+    if only in (None, "exir"):
+        problems = VX.check()
+        if problems:
+            bad.append(("exir", problems[0]))
+    return bad
+
+
+def tracked_manifests_changed():
+    roots = [VE.DEST, VE.FB_DEST, VX.DEST] + [VE.VENDOR / n for n in VE.THIRD_PARTY]
+    paths = [str(r / VE.MANIFEST) for r in roots]
+    done = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--", *paths],
+                          capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--check", action="store_true", help="only report; exit 1 if a tree does not match")
+    ap.add_argument("--only", choices=["exir", "runtime"], help="one group of trees instead of all")
+    args = ap.parse_args()
+    what = {None: "every upstream tree", "exir": "the exir tree", "runtime": "every runtime tree"}[args.only]
+    bad = matches(args.only)
+    if not bad:
+        print(f"fetch_upstream: {what} matches its manifest; nothing to do")
+        return 0
+    if args.check:
+        for name, why in bad:
+            print(f"fetch_upstream: {name} does not match its manifest: {why}", file=sys.stderr)
+        return 1
+    try:
+        root = caches() / "upstream"
+        root.mkdir(parents=True, exist_ok=True)
+        et = checkout(root, "executorch", ET_URL, VE.COMMIT)
+        names = {n for n, _ in bad}
+        runtime = names - {"exir"}
+        if runtime:
+            # Only the trees that do not match are written, so cargo rebuilds only what changed.
+            cmd = [sys.executable, HERE / "vendor_executorch.py"]
+            if "executorch" in runtime:
+                cmd += ["--source", et, "--flatc", os.environ.get("TORCHNATIVE_FLATC") or flatc(root)]
+                if os.environ.get("TORCHNATIVE_ET_CODEGEN_PYTHON"):
+                    cmd += ["--codegen-python", os.environ["TORCHNATIVE_ET_CODEGEN_PYTHON"]]
+            if "flatbuffers" in runtime:
+                cmd += ["--flatbuffers-source", checkout(root, "flatbuffers", FB_URL, VE.FB_COMMIT)]
+            for n, spec in VE.THIRD_PARTY.items():
+                if n in runtime:
+                    cmd += [f"--{n}-source", checkout(root, n, spec["url"], spec["commit"])]
+            print(run(cmd).strip(), flush=True)
+        if "exir" in names:
+            print(run([sys.executable, HERE / "vendor_exir.py", "--source", et], env=yaml_env(root)).strip(),
+                  flush=True)
+        changed = tracked_manifests_changed()
+        if changed:
+            raise Failed("the generated trees do not match the tracked manifests, so this is not the pinned "
+                         f"content:\n{changed}")
+        left = matches(args.only)
+        if left:
+            raise Failed(f"after generating, these still do not match: {left}")
+    except (Failed, VE.Refusal, VX.Refusal) as e:
+        print(f"fetch_upstream: refusing: {e}", file=sys.stderr)
+        return 2
+    print(f"fetch_upstream: {what} is generated and matches its manifest")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -100,6 +100,8 @@ cmd_build() {
     command -v cargo-ndk >/dev/null || { echo "cargo-ndk not installed" >&2; exit 1; }
     echo "building _C for aarch64-linux-android"
     sh "$repo/scripts/vendor/vendor_candle.sh"
+    # The ExecuTorch trees are fetched and generated at build time (issue #498).
+    "${PYTHON:-python3}" "$repo/scripts/vendor/fetch_upstream.py"
     ( cd "$crate" && \
       ANDROID_NDK_HOME=$ANDROID_NDK_HOME \
       PYO3_CROSS=1 PYO3_CROSS_PYTHON_VERSION=3.13 \
