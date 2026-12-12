@@ -1534,8 +1534,17 @@ def xnnpack_microkernel_check(src, work):
     run([sys.executable, "-B", src / "tools" / "update-microkernels.py", "--root_dir", src, "--output", out],
         cwd=work)
     gen = out / "cmake" / "gen"
+    # Upstream's script builds its paths with os.path.join and writes in text
+    # mode, so on Windows the same lists come out with backslashes and CRLF
+    # (fork CI run 49034808566), and sorted with the backslash in the key, which
+    # orders `hwc\\` after `hwc2chw\\`. So a file that holds the same lines once
+    # the two spellings are undone is the same list, and the checked-in bytes
+    # are then what the evaluation below reads.
+    same = lambda b: sorted(b.replace(b"\r\n", b"\n").replace(b"\\", b"/").split(b"\n"))  # noqa: E731
     for p in sorted(gen.iterdir()):
         mine = src / "cmake" / "gen" / p.name
+        if mine.is_file() and mine.read_bytes() != p.read_bytes() and same(mine.read_bytes()) == same(p.read_bytes()):
+            p.write_bytes(mine.read_bytes())
         if not mine.is_file() or mine.read_bytes() != p.read_bytes():
             raise Refusal(f"vendor_executorch: refusing: upstream's tools/update-microkernels.py produces a "
                           f"cmake/gen/{p.name} that differs from the checked-in one; the lists this script "
