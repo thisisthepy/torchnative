@@ -1611,6 +1611,11 @@ pub fn aten_dispatch_entry(
     // below, before the native table. One relaxed load while nothing is armed.
     let cia = cia_armed(op);
     if cia {
+        if op == "aten.linear.default" {
+            if let Some(value) = linear_unobserved(py, &rest, kwargs)? {
+                return Ok(value);
+            }
+        }
         if let Some(value) = call_cia_body(py, "door", op, &rest, kwargs)? {
             return Ok(value);
         }
@@ -1781,6 +1786,78 @@ fn cia_armed(op: &str) -> bool {
         Ok(set) => set.contains(op),
         Err(poisoned) => poisoned.into_inner().contains(op),
     }
+}
+
+/// How many `aten.linear.default` calls `linear_unobserved` answered
+/// (`torch._C._shim_linear_unobserved_count()`).
+static LINEAR_UNOBSERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[pyfunction]
+#[pyo3(name = "_shim_linear_unobserved_count")]
+pub fn shim_linear_unobserved_count() -> u64 {
+    LINEAR_UNOBSERVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `aten.linear.default` with nothing observing: the ops its body emits, sent
+/// from here instead of from Python (issue #505).
+///
+/// `linear` has no kernel of its own, so every call ran `_cia_linear` in
+/// Python: the body, and one trip back through `_aten_dispatch` per emitted
+/// op. A decode step of SmolLM2-135M does that 211 times. When no mode, no
+/// functional tensor and no subclass argument can see the pieces (the same
+/// `observable` test `call_cia_body` hands the Python side), which pieces
+/// were emitted is not observable, only the result is; so the two commonest
+/// branches of the body are issued here, through the same entrance, in the
+/// same order, and autograd, devices and layouts are handled by that
+/// entrance exactly as when the body issued them:
+///
+///     no bias                 t, matmul
+///     bias, 2-D input         t, addmm
+///
+/// Every other case (a bias with another input rank, keyword arguments, a
+/// 0-D operand whose error the body words) answers `None` and takes the body.
+fn linear_unobserved(
+    py: Python<'_>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Option<Py<PyAny>>> {
+    if kwargs.is_some_and(|k| !k.is_empty()) || !(2..=3).contains(&args.len()) {
+        return Ok(None);
+    }
+    let observable = any_dispatch_mode_active(py)
+        || crate::functional::any_live()
+        || crate::functional::tls().active()
+        || !subclass_dispatch_targets(py, args, kwargs).is_empty();
+    if observable {
+        return Ok(None);
+    }
+    let input = args.get_item(0)?;
+    let weight = args.get_item(1)?;
+    let bias = if args.len() == 3 { Some(args.get_item(2)?) } else { None };
+    let bias = bias.filter(|b| !b.is_none());
+    let (Ok(input_t), Ok(weight_t)) = (input.extract::<PyTensorBase>(), weight.extract::<PyTensorBase>()) else {
+        return Ok(None);
+    };
+    let (input_rank, weight_rank) = (input_t.tensor()?.rank(), weight_t.tensor()?.rank());
+    if input_rank == 0 || weight_rank == 0 {
+        return Ok(None);
+    }
+    if bias.is_some() && input_rank != 2 {
+        return Ok(None);
+    }
+    let emit = |op: &str, operands: Vec<Bound<'_, PyAny>>| -> PyResult<Py<PyAny>> {
+        let mut items: Vec<Bound<'_, PyAny>> = Vec::with_capacity(operands.len() + 1);
+        items.push(PyString::new(py, op).into_any());
+        items.extend(operands);
+        aten_dispatch_entry(&PyTuple::new(py, items)?, None)
+    };
+    let weight_t = emit("aten.t.default", vec![weight])?.into_bound(py);
+    let out = match bias {
+        Some(bias) => emit("aten.addmm.default", vec![bias, input, weight_t])?,
+        None => emit("aten.matmul.default", vec![input, weight_t])?,
+    };
+    LINEAR_UNOBSERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(out))
 }
 
 /// Hand an armed op to `torch._C._shim_cia_dispatch(phase, op, observable,
@@ -31301,6 +31378,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shim_return_type, m)?)?;
     m.add_function(wrap_pyfunction!(disarm_cia, m)?)?;
     m.add_function(wrap_pyfunction!(set_cia_hook, m)?)?;
+    m.add_function(wrap_pyfunction!(shim_linear_unobserved_count, m)?)?;
     m.add_function(wrap_pyfunction!(armed_cia, m)?)?;
     Ok(())
 }
