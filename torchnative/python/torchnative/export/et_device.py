@@ -58,6 +58,8 @@ program's method counters (`delegate_calls`, `operator_calls`) are read after
 every call and kept on the report, so "ran in the XNNPACK delegate" is a count.
 """
 
+import contextlib
+import threading
 import warnings
 
 __all__ = [
@@ -246,6 +248,35 @@ def _graph_report(ep):
     return delegated, left
 
 
+_PROVENANCE = {"lock": threading.Lock(), "users": 0}
+
+
+@contextlib.contextmanager
+def _shared_provenance():
+    """While lowering, a node's provenance chain is shared, not deep-copied (issue #443).
+
+    torch.fx gives every node a pass creates a `NodeSource` holding a deep copy
+    of its origin's whole chain (`meta["from_node"]`), and exir's passes each
+    rebuild every node, so the chains grow by one link per pass and are copied
+    again by the next: 101 of 651 samples of the Flip4's lowering. A
+    `NodeSource` is never changed after it is made (exir only reads the chain,
+    for debug handles), so the copy is replaced by the object itself for the
+    duration; the emitted program is byte for byte the same."""
+    from torch.fx.traceback import NodeSource
+
+    with _PROVENANCE["lock"]:
+        _PROVENANCE["users"] += 1
+        if _PROVENANCE["users"] == 1:
+            NodeSource.__deepcopy__ = lambda self, memo: self
+    try:
+        yield
+    finally:
+        with _PROVENANCE["lock"]:
+            _PROVENANCE["users"] -= 1
+            if _PROVENANCE["users"] == 0:
+                del NodeSource.__deepcopy__
+
+
 def _edge_config():
     """XNNPACK's own edge configuration (issue #443).
 
@@ -408,9 +439,10 @@ def _lower(model, forward, leaves, spec, tensor_pos, consts, max_seq_len):
     # Read before lowering, which runs its own passes over the program.
     metas = _guards(ep, leaves, tensor_pos)
     reshaped = {}
-    edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
-                                            partitioner=[XnnpackPartitioner()],
-                                            compile_config=_edge_config())
+    with _shared_provenance():
+        edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
+                                                partitioner=[XnnpackPartitioner()],
+                                                compile_config=_edge_config())
     delegated, left = _graph_report(edge.exported_program())
     if delegated == 0:
         raise ExecuTorchUnsupported(
@@ -521,9 +553,10 @@ def _lower_cache(model, forward, max_cache_len):
         ep = _export(model, (attention, rope), wrapped, (), sample, strict=False,
                                  dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}})
     reshaped = {}
-    edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
-                                            partitioner=[XnnpackPartitioner()],
-                                            compile_config=_edge_config())
+    with _shared_provenance():
+        edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
+                                                partitioner=[XnnpackPartitioner()],
+                                                compile_config=_edge_config())
     lowered = edge.exported_program()
     delegated, left = _graph_report(lowered)
     if delegated == 0:

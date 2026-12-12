@@ -254,8 +254,13 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
   - *XNNPACK's edge configuration.* exir's default runs every node again to check operator dtypes
     after each pass of each delegate (20% of the samples). The lowering now passes the backend's
     own `get_xnnpack_edge_compile_config()`, which turns that off.
+  - *Provenance shared.* torch.fx gives each node a pass creates a `NodeSource` with a deep copy
+    of its origin's chain, and exir's passes rebuild every node, so the chains grow by a link per
+    pass and are copied again by the next (15% of the samples). While lowering, the copy is the
+    object itself (`et_device._shared_provenance`); a `NodeSource` is not changed after it is
+    made.
   - *Byte for byte.* All but the shapes pass leave the emitted program's sha256 unchanged (host:
-    `2874c7b7...` before and after the first two, `5497582c...` before and after the last two).
+    `2874c7b7...` before and after the first two, `5497582c...` before and after the last three).
   - *Result.*
 
     | state | first call | generate #2 | VmHWM | delegates | ops outside |
@@ -265,8 +270,13 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
     | and the shapes pass | 259 s | 24.5 tokens/s | 2311 MB | 34 | 233 |
     | and the cached hint call | 237 s | 24.5 tokens/s | 2311 MB | 34 | 233 |
     | and XNNPACK's edge configuration | 197.5 s | 24.4 tokens/s | 2300 MB | 34 | 233 |
+    | and the provenance shared | 185.8 s | 23.9 tokens/s | 2300 MB | 34 | 233 |
 
     Single runs, the phone idle (load under 1.0).
+  - *Where the 186 s go now* (sampler, before the provenance change): XNNPACK's preprocess runs
+    17 passes over each delegate and each rebuilds every node (41%); `run_decompositions` (23%);
+    inside both, `linear` on fake tensors is decomposed in Python by the shim's
+    CompositeImplicitAutograd body every time (21%).
   - *Left outside the delegate:* the KV write (`index_put`, 60), the cache-length bookkeeping
     (`select_copy`, `copy`, `add.Scalar`, 90), the positions (`arange`, `add.Tensor`, 65), and
     the mask and embedding at the head.
