@@ -7,8 +7,10 @@
     python scripts/vendor/fetch_upstream.py --check
         only say whether the trees match; exit 1 if one does not
     python scripts/vendor/fetch_upstream.py --only exir
-        only exir's passes (the Python tree every wheel carries); `--only runtime` is
-        the seven trees a build with the `executorch` cargo feature compiles
+        what every build needs: exir's passes (the Python tree every wheel carries) and
+        the three flatbuffers schemas torch_c's serializer embeds (et_pte.rs
+        `include_str!`). `--only runtime` is the seven trees a build with the
+        `executorch` cargo feature compiles
 
 No upstream source is in this repository (AGENTS.md section 15.3, issue #498). The owner,
 2026-12-13, on fetching at build time: "내려받는 거는 괜찮지. 그럼 빌드 캐시잖아, 그거는.
@@ -143,6 +145,40 @@ def flatc(root):
     return exe
 
 
+# What torch_c embeds in every build, with or without the `executorch` feature
+# (et_pte.rs `include_str!`): upstream's schema files, byte for byte. `--only exir`
+# writes just these into the executorch tree; a full fetch writes the whole tree.
+SCHEMAS = ("schema/scalar_type.fbs", "schema/program.fbs", "backends/xnnpack/serialization/schema.fbs")
+
+
+def schema_problems():
+    entries, problems = VE.read_manifest(VE.DEST, VE.COMMIT)
+    if entries is None or problems:
+        return problems or ["no manifest"]
+    out = []
+    for rel in SCHEMAS:
+        path = VE.DEST / rel
+        if rel not in entries:
+            out.append(f"manifest does not list {rel}")
+        elif not path.is_file():
+            out.append(f"missing: {rel}")
+        elif hashlib.sha256(path.read_bytes()).hexdigest() != entries[rel][1]:
+            out.append(f"modified: {rel}")
+    return out
+
+
+def write_schemas(et):
+    entries, _ = VE.read_manifest(VE.DEST, VE.COMMIT)
+    for rel in SCHEMAS:
+        data = (et / rel).read_bytes()
+        got = hashlib.sha256(data).hexdigest()
+        if got != entries[rel][1]:
+            raise Failed(f"{rel} at {VE.TAG} has sha256 {got}, not the manifest's {entries[rel][1]}")
+        (VE.DEST / rel).parent.mkdir(parents=True, exist_ok=True)
+        (VE.DEST / rel).write_bytes(data)
+    print(f"fetch_upstream: wrote the {len(SCHEMAS)} schema files torch_c embeds", flush=True)
+
+
 PYYAML = "pyyaml==6.0.3"  # .github/scripts/gate-requirements.txt pins the same
 
 
@@ -180,6 +216,10 @@ def matches(only=None):
         problems = VX.check()
         if problems:
             bad.append(("exir", problems[0]))
+    if only == "exir":
+        problems = schema_problems()
+        if problems:
+            bad.append(("schemas", problems[0]))
     return bad
 
 
@@ -196,10 +236,11 @@ def main():
     ap.add_argument("--check", action="store_true", help="only report; exit 1 if a tree does not match")
     ap.add_argument("--only", choices=["exir", "runtime"], help="one group of trees instead of all")
     args = ap.parse_args()
-    what = {None: "every upstream tree", "exir": "the exir tree", "runtime": "every runtime tree"}[args.only]
+    what = {None: "every upstream tree", "exir": "the exir tree and the embedded schemas",
+            "runtime": "every runtime tree"}[args.only]
     bad = matches(args.only)
     if not bad:
-        print(f"fetch_upstream: {what} matches its manifest; nothing to do")
+        print(f"fetch_upstream: {what}: the manifests match; nothing to do")
         return 0
     if args.check:
         for name, why in bad:
@@ -210,7 +251,7 @@ def main():
         root.mkdir(parents=True, exist_ok=True)
         et = checkout(root, "executorch", ET_URL, VE.COMMIT)
         names = {n for n, _ in bad}
-        runtime = names - {"exir"}
+        runtime = names - {"exir", "schemas"}
         if runtime:
             # Only the trees that do not match are written, so cargo rebuilds only what changed.
             cmd = [sys.executable, HERE / "vendor_executorch.py"]
@@ -227,6 +268,8 @@ def main():
         if "exir" in names:
             print(run([sys.executable, HERE / "vendor_exir.py", "--source", et], env=yaml_env(root)).strip(),
                   flush=True)
+        if "schemas" in names:
+            write_schemas(et)
         changed = tracked_manifests_changed()
         if changed:
             raise Failed("the generated trees do not match the tracked manifests, so this is not the pinned "
@@ -237,7 +280,7 @@ def main():
     except (Failed, VE.Refusal, VX.Refusal) as e:
         print(f"fetch_upstream: refusing: {e}", file=sys.stderr)
         return 2
-    print(f"fetch_upstream: {what} is generated and matches its manifest")
+    print(f"fetch_upstream: generated {what}; the manifests match")
     return 0
 
 
