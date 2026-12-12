@@ -18389,6 +18389,7 @@ def _install_behaviour(module, dispatch, transcribed, checker_source) -> None:
     _install_generator_streams(module)
     _install_default_generator(module)
     _install_mps_backend(module)
+    _install_event(module)
     _install_backend_flag_toggles(module)
     _install_functionality_to_backend_keys(module)
     _install_dispatch_key_set(module)
@@ -24263,6 +24264,109 @@ def _install_mps_backend(module) -> None:
     _mps_get_default_generator.__qualname__ = "_mps_get_default_generator"
     _mps_get_default_generator.__module__ = "torch._C"
     module._mps_get_default_generator = _mps_get_default_generator
+
+
+def _install_event(module) -> None:
+    """`torch.Event` on `mps` and `cpu` (SPEC S3.5, issue #146).
+
+    transformers 5.18 defers its stop check on `mps` by one step
+    (`generation/utils.py`, `StopCheck`): two slots of a host bool, a host
+    token buffer and `torch.Event(device=input_ids.device, blocking=True)`,
+    filled with `copy_(..., non_blocking=True)`, then `record()`, then
+    `synchronize()` on the other slot's event before reading it. With every
+    `Event` method a placeholder, each `generate` on mps under 5.18 stopped at
+    `Event.record`.
+
+    **mps.** There is one Metal queue per device here and it runs in order, so
+    an event needs no marker of its own: `record()` notes that there is work
+    to wait for, `synchronize()` drains the queue (`_shim_metal_synchronize`,
+    candle's `wait_until_completed`), which covers everything committed before
+    the record, and `wait()` is satisfied by the queue's order. `query()` after
+    a `record()` drains too and then answers True: a correct answer, reached
+    by blocking where upstream would poll. Draining instead of tracking a
+    marker is an agent proposal, not confirmed.
+
+    **cpu.** Upstream constructs a cpu event and answers `query()`, but
+    `record()` raises `cpu backend doesn't support events.`; so does this.
+
+    **Refused by name:** every other device, and `elapsed_time()` with
+    `enable_timing=True` (no timing is kept). Without it, upstream's own
+    ValueError.
+    """
+    Event = module.Event
+
+    def _kind(dev):
+        kind = getattr(dev, "type", None)
+        if kind is None:
+            kind = str(dev).split(":")[0]
+        return kind
+
+    def __init__(self, device=None, *, enable_timing=False, blocking=False, interprocess=False):
+        if device is None:
+            device = "mps" if module._mps_is_available() else "cpu"
+        if not isinstance(device, module.device):
+            device = module.device(device)
+        self._shim_device = device
+        self._shim_timing = bool(enable_timing)
+        self._shim_blocking = bool(blocking)
+        self._shim_recorded = False
+
+    def _refuse(self, what):
+        raise NotImplementedError(
+            f"not implemented in torch._C shim: Event.{what} on "
+            f"{self._shim_device.type!s}: events are built for mps (one in-order "
+            "Metal queue) and answered for cpu as upstream does; this device has no "
+            "queue to record on here"
+        )
+
+    def _device(self):
+        return self._shim_device
+
+    def record(self, stream=None):
+        kind = self._shim_device.type
+        if kind == "cpu":
+            raise RuntimeError("cpu backend doesn't support events.")
+        if kind != "mps":
+            _refuse(self, "record")
+        self._shim_recorded = True
+
+    def synchronize(self):
+        kind = self._shim_device.type
+        if kind not in ("mps", "cpu"):
+            _refuse(self, "synchronize")
+        if self._shim_recorded:
+            module._shim_metal_synchronize()
+
+    def query(self):
+        kind = self._shim_device.type
+        if kind not in ("mps", "cpu"):
+            _refuse(self, "query")
+        if self._shim_recorded:
+            module._shim_metal_synchronize()
+        return True
+
+    def wait(self, stream=None):
+        kind = self._shim_device.type
+        if kind not in ("mps", "cpu"):
+            _refuse(self, "wait")
+
+    def elapsed_time(self, end_event):
+        if not (self._shim_timing and getattr(end_event, "_shim_timing", False)):
+            raise ValueError("Both events must be created with argument 'enable_timing=True'.")
+        raise NotImplementedError(
+            "not implemented in torch._C shim: Event.elapsed_time: no timing is "
+            "kept for events here"
+        )
+
+    def __repr__(self):
+        d = self._shim_device
+        return (f"torch.Event device_type={d.type}, device_index="
+                f"{0 if d.index is None else d.index}, event_flag=0, event_id={id(self)}")
+
+    for fn in (__init__, record, synchronize, query, wait, elapsed_time, __repr__):
+        fn.__qualname__ = f"Event.{fn.__name__}"
+        setattr(Event, fn.__name__, fn)
+    Event.device = property(_device)
 
 
 def _install_generator_streams(module) -> None:
