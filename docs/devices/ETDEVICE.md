@@ -183,9 +183,9 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
   - *Found:* one constant feeding two nodes of one delegate subgraph makes exir's later
     fake-tensor run of that delegate fail (`lifted_tensor_6` is not a buffer), so each use gets
     its own constant.
-  - *Not removed:* reshapes with a symbolic length (242 `view_copy`), `torch.matmul`'s rank-4
-    broadcast `expand_copy` (124, query-sized), the KV write (`index_put`, 60) and the per-layer
-    cache bookkeeping. Option E (the cache write in the delegate, a newly vendored kernel) is on
+  - *Not removed:* the KV write (`index_put`, 60) and the per-layer cache bookkeeping. The
+    reshapes with a symbolic length (242 `view_copy`) and `torch.matmul`'s rank-4 broadcast
+    `expand_copy` (124) were on this list until step 6 below. Option E (the cache write in the delegate, a newly vendored kernel) is on
     hold (leader, 2026-12-11).
   - *D, a static decode program: measured, not built* (leader's choice D1 on 2026-12-11, among
     agent proposals). Probe: the cache program exported with a static length of 1 (the prompt fed
@@ -231,6 +231,45 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
     the interpreter starts, plus one large allocation after the frees, returned all of it in a
     probe (1632 to 81 MB); alone, in a full run, it changed nothing (3725 MB). It is an
     environment variable of the app or launcher, not something torchnative can set.
+- **First-call time and partial delegation (issue #443 step 6).** Agent's analysis and fixes,
+  from a stack sampler on the Flip4 (0.25 s, main thread) and cProfile on the host, 2026-12-12.
+  Same task as step 5; both generates gave the reference's 32 ids in every row.
+  - *Graph text nobody reads.* Two XNNPACK passes built `print_readable()` of each delegate's graph
+    as the argument of a `logger.debug`, four times per delegate. Under the shim on Android that
+    text's code path also retries an import that fails (`torch.distributed`) for every node: 22%
+    of the samples, and 1 s on the host. The calls are now behind `isEnabledFor(DEBUG)`.
+  - *One sort per partition.* exir called `legalize_graph` after each partition: a copy of every
+    node of the whole graph and a recompile, 215 times (20% of the samples).
+    `legalize_graph_in_place` computes the same order with the same queue and moves the nodes; the
+    module is recompiled once.
+  - *Shapes the delegate takes* (`et_device._delegable_shapes`, a pass before the partitioner). A
+    `view_copy` whose result has exactly one symbolic dimension gets that one as -1 and the others
+    as integers (XNNPACK's reshape takes one inferred dimension; the partitioner refuses a
+    symbolic one). An `expand_copy` to the shape its input already has is removed, compared
+    without evaluating a symbol. Delegates 213 to 34 (one per layer boundary, cut by the KV
+    write), ops on portable kernels 594 to 233. The report's `reshaped` counts both.
+  - *The hint call is cached.* A fake-tensor call with symbolic inputs ran its kernel on the hints
+    every time; it now goes through the fake-tensor cache like a call without symbols (143,601
+    hits, 477 misses in this lowering).
+  - *XNNPACK's edge configuration.* exir's default runs every node again to check operator dtypes
+    after each pass of each delegate (20% of the samples). The lowering now passes the backend's
+    own `get_xnnpack_edge_compile_config()`, which turns that off.
+  - *Byte for byte.* All but the shapes pass leave the emitted program's sha256 unchanged (host:
+    `2874c7b7...` before and after the first two, `5497582c...` before and after the last two).
+  - *Result.*
+
+    | state | first call | generate #2 | VmHWM | delegates | ops outside |
+    |---|---|---|---|---|---|
+    | step 5 | 523 s | 17.5 tokens/s | 2520 MB | 213 | 594 |
+    | graph text and sort | 262 s | 19.2 tokens/s | 2340 MB | 213 | 594 |
+    | and the shapes pass | 259 s | 24.5 tokens/s | 2311 MB | 34 | 233 |
+    | and the cached hint call | 237 s | 24.5 tokens/s | 2311 MB | 34 | 233 |
+    | and XNNPACK's edge configuration | 197.5 s | 24.4 tokens/s | 2300 MB | 34 | 233 |
+
+    Single runs, the phone idle (load under 1.0).
+  - *Left outside the delegate:* the KV write (`index_put`, 60), the cache-length bookkeeping
+    (`select_copy`, `copy`, `add.Scalar`, 90), the positions (`arange`, `add.Tensor`, 65), and
+    the mask and embedding at the head.
   - *Device rerun harness.* `scripts/devices/etnpu_stages.py` measures the stages of the Flip4
     table of 2026-11-30 (issue #443, comment 7264281338): seconds, RSS before, at its peak and
     after, and MemAvailable per stage, both generates against the reference ids, and the report's
