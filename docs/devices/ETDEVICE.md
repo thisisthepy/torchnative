@@ -21,6 +21,10 @@ What was missing when this note was written is the step that joins them; it is n
 되게 구현하면 되고 삼성 엑시노스도 지원이 되거든요. 다시 확인해." (owner, 2026-11-08, relayed 2026-11-14);
 delegate order XNNPACK, Vulkan, Qualcomm HTP, Samsung/MediaTek ("그래 그 순서로 진행하자", owner,
 2026-11-08); no offline or CI per-model `.pte` pipeline (owner, 2026-11-07).
+"앱 내 캐시는 좋지. JIT 컴파일은 적극적으로 지원하는게 좋을거같은데? 규정을 좀 더 구체적으로 바꾸도록 해."
+(owner, 2026-12-14): a program lowered on the device may be kept in the app's own cache directory
+and loaded by a later process; where a program may and may not exist, and the cache's rules, are
+SPEC S5.5 and S5.22. Not built yet.
 
 **How exir reaches the device** (owner, 2026-11-21, asked by the leader: "Rust로 재구현"; option (c)):
 the serializer step is re-implemented in Rust, and only exir's passes are vendored. No executorch
@@ -375,7 +379,9 @@ one run with the phone not alone and says roughly where things stand, not a rank
   builds `torch._C` with `executorch-qnn` and builds the adaptor into `torchnative/_qnn`;
   `scripts/wheel/build.py` refuses that file in any other wheel. Not exercised by a publish dry
   run yet.
-- **Not done.** Compiling on the phone takes four minutes; a context
-  binary kept between runs would remove it and is not built. The extension re-enables the GIL on
+- **Not done.** Compiling on the phone takes four minutes. There is no separate context binary
+  to keep: lowering runs with `online_prepare` off, so the delegate blob inside the program is
+  the HTP context, and what a later process needs is the lowered program itself. Keeping it in
+  the app's cache is allowed since 2026-12-14 (SPEC S5.22) and is not built. The extension re-enables the GIL on
   the free-threaded interpreter (it does not declare support). The path without a cache
   (`use_cache=False`) is XNNPACK only. Other chipsets are untested.
