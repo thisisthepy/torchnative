@@ -24,6 +24,9 @@ abi3 = ["pyo3/abi3-py313"]
 # `_et_runtime_info()` says why; `build.rs` sets `cfg(torch_c_executorch)` on
 # exactly the same condition.
 executorch = ["dep:executorch_rt"]
+# The Qualcomm (QNN) back end beside XNNPACK (issue #21): aarch64-linux-android
+# only, and it needs TORCHNATIVE_QNN_HEADERS (`../executorch_rt/Cargo.toml`).
+executorch-qnn = ["executorch", "executorch_rt?/qnn"]
 
 [dependencies]
 # `abi3-py313` is ABI3.md §7's recommendation, and the floor is exactly 3.13:
