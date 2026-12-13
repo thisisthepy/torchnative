@@ -395,8 +395,11 @@ one run with the phone not alone and says roughly where things stand, not a rank
   the calling thread and are not explained.
 - **The wheel.** The cp315t Android wheel's job in `publish-pypi.yml` fetches the Qualcomm trees,
   builds `torch._C` with `executorch-qnn` and builds the adaptor into `torchnative/_qnn`;
-  `scripts/wheel/build.py` refuses that file in any other wheel. Not exercised by a publish dry
-  run yet.
+  `scripts/wheel/build.py` refuses that file in any other wheel. A publish dry run on develop
+  (fork run 49113776374, 2026-12-13) built it: the wheel holds
+  `torch/_C.cpython-315t-aarch64-linux-android.so` (18.1 MB) and the adaptor under
+  `torchnative/_qnn` (3.38 MB), no Qualcomm library and no `.pte`. That wheel has not been
+  installed on a phone; the phone runs above used a locally built extension.
 - **Not done.** Compiling on the phone takes four minutes; a context
   binary kept between runs would remove it and is not built. The extension re-enables the GIL on
   the free-threaded interpreter (it does not declare support). The path without a cache
