@@ -264,6 +264,17 @@ def main():
         et = checkout(root, "executorch", ET_URL, VE.COMMIT)
         names = {n for n, _ in bad}
         runtime = names - {"exir", "schemas"}
+        # torch_c embeds the schema files, and cargo rebuilds on their mtime. A build
+        # after `--only exir` followed by a full fetch (install_shim.sh, then tests/run.sh
+        # on a host without the executorch feature) would rebuild torch_c over the same
+        # bytes, and run.sh then finds the installed artefact stale (fork CI run
+        # 49049746538, Windows). Where the bytes are unchanged, so is the mtime.
+        kept = {}
+        for rel in SCHEMAS:
+            path = VE.DEST / rel
+            if path.is_file():
+                st = path.stat()
+                kept[rel] = (hashlib.sha256(path.read_bytes()).hexdigest(), st.st_atime_ns, st.st_mtime_ns)
         if runtime:
             # Only the trees that do not match are written, so cargo rebuilds only what changed.
             cmd = [sys.executable, HERE / "vendor_executorch.py"]
@@ -282,6 +293,10 @@ def main():
                   flush=True)
         if "schemas" in names:
             write_schemas(et)
+        for rel, (digest, atime, mtime) in kept.items():
+            path = VE.DEST / rel
+            if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+                os.utime(path, ns=(atime, mtime))
         changed = tracked_manifests_changed()
         if changed:
             raise Failed("the generated trees do not match the tracked manifests, so this is not the pinned "
