@@ -61,6 +61,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -134,9 +135,30 @@ def checkout(root, name, url, commit):
     run(["git", "-C", d, "config", "core.eol", "lf"])
     (d / ".git" / "info").mkdir(exist_ok=True)
     (d / ".git" / "info" / "attributes").write_text("* -text\n", encoding="utf-8", newline="\n")
-    run(["git", "-C", d, "fetch", "-q", "--depth", "1", url, commit])
+    fetch_with_retries(["git", "-C", d, "fetch", "-q", "--depth", "1", url, commit])
     run(["git", "-C", d, "checkout", "-q", "FETCH_HEAD"])
     return d
+
+
+# Seconds waited before the second, third and fourth try of a fetch.
+FETCH_WAITS = (5, 20, 60)
+
+
+def fetch_with_retries(cmd, waits=FETCH_WAITS, sleep=time.sleep, run=None):
+    """`run(cmd)`, tried again after each wait when it fails. A fetch from a host that answers
+    403 or drops the connection for a moment failed a whole CI job on the first try (fork run
+    49124009978: "The requested URL returned error: 403" from github.com); what is fetched is
+    pinned by commit, so a later try gives the same bytes or fails the same way."""
+    run = run or globals()["run"]
+    for wait in (*waits, None):
+        try:
+            return run(cmd)
+        except Failed as exc:
+            if wait is None:
+                raise
+            print(f"fetch_upstream: a fetch failed, trying again in {wait} s: "
+                  f"{str(exc).strip().splitlines()[-1][:200]}", flush=True)
+            sleep(wait)
 
 
 def flatc(root):
