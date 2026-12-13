@@ -197,5 +197,24 @@ def _main():
     return 1 if failures else 0
 
 
+def test_the_published_android_wheel_links_the_back_end_and_carries_the_adaptor():
+    """Issue #21: the free-threaded Android wheel is the one the phone runs. Its job fetches the
+    Qualcomm trees, builds torch._C with executorch-qnn and builds the adaptor into the package;
+    the wheel builder refuses that adaptor in any other wheel."""
+    workflow = (REPO / ".github/workflows/publish-pypi.yml").read_text()
+    for needle in ("fetch_upstream.py --only qnn",
+                   "--no-default-features --features executorch-qnn",
+                   "scripts/vendor/build_qnn_adaptor.py",
+                   "PyQnnManagerAdaptor.cpython-315t-aarch64-linux-android.so"):
+        assert needle in workflow, f"publish-pypi.yml no longer has {needle!r}"
+    assert "--no-default-features --features executorch ;;" not in workflow, \
+        "the Android free-threaded wheel is built without the Qualcomm back end again"
+    build = (REPO / "scripts/wheel/build.py").read_text()
+    assert "holds a Qualcomm adaptor that this wheel must not carry" in build
+    assert 'args.abi == "ft" and args.target == "android-arm64-v8a"' in build
+    print("ok   qnn_vendor: publish-pypi.yml fetches, links and builds the Qualcomm parts for the "
+          "cp315t Android wheel; build.py refuses the adaptor elsewhere")
+
+
 if __name__ == "__main__":
     raise SystemExit(_main())

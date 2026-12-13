@@ -344,9 +344,15 @@ not alone: the numbers say that it works and roughly where it stands, they are n
   | process RSS after generate #2 | 737 MB | 2022 MB |
   | device memory high water during the run | 3828 MB | 2286 MB |
 
-- **Not done.** The whole graph is on the HTP and a token still costs 42 ms: where that goes
-  (the cache write is a ScatterNd over the whole 512-long cache per layer, and the logits cross
-  the boundary in float32) is not measured. Compiling on the phone takes four minutes; a context
+- **Where a token's time goes, first cut.** The first 8 layers alone, 32 new tokens, same phone,
+  one run: at a 512-long cache the HTP takes 0.45 s and XNNPACK 0.48 s; at a 64-long cache
+  0.28 s and 0.34 s. So about 40% of a token at 512 scales with the cache length on both back
+  ends, and the HTP's lead is 18% once it does not. The rest is not split further yet.
+- **The wheel.** The cp315t Android wheel's job in `publish-pypi.yml` fetches the Qualcomm trees,
+  builds `torch._C` with `executorch-qnn` and builds the adaptor into `torchnative/_qnn`;
+  `scripts/wheel/build.py` refuses that file in any other wheel. Not exercised by a publish dry
+  run yet.
+- **Not done.** Compiling on the phone takes four minutes; a context
   binary kept between runs would remove it and is not built. The extension re-enables the GIL on
   the free-threaded interpreter (it does not declare support). The path without a cache
   (`use_cache=False`) is XNNPACK only. Other chipsets are untested.
