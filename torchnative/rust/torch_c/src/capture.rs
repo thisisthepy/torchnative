@@ -557,6 +557,9 @@ struct Recorder {
     /// guard and an eager tape never replays) and in what they do with
     /// `node_objects`.
     eager: bool,
+    /// `_capture_begin(inputs, in_place=True)`: in-place ops are recorded, not
+    /// refused. See `PyCaptureTrace::in_place`.
+    in_place: bool,
     poisoned: Option<String>,
 }
 
@@ -752,6 +755,7 @@ impl Recorder {
             unattributed_at: self.unattributed_at,
             storages: self.storages.clone(),
             eager: self.eager,
+            in_place: self.in_place,
             poisoned: self.poisoned.clone(),
         }
     }
@@ -1164,6 +1168,7 @@ impl Recorder {
             unattributed_at: unattributed_writes(),
             storages: HashMap::new(),
             eager,
+            in_place: false,
             poisoned: None,
         }
     }
@@ -1780,7 +1785,7 @@ const DATA_DEPENDENT_SHAPE: &[&str] = &[
     "aten.where.default",
 ];
 
-fn refusal_for(op: &str) -> Option<String> {
+fn refusal_for(op: &str, in_place: bool) -> Option<String> {
     if DATA_DEPENDENT_SHAPE.contains(&op) {
         return Some(format!(
             "{op} produces an output shape that depends on tensor values; a trace whose node output shape is not a function of its inputs cannot be recorded, because a replay with different inputs might produce a different shape."
@@ -1794,7 +1799,7 @@ fn refusal_for(op: &str) -> Option<String> {
              a branch replayed unconditionally"
         ));
     }
-    if is_mutating(op) {
+    if is_mutating(op) && !in_place {
         return Some(format!(
             "{op} writes in place; capture refuses mutation so that aliasing \
              cannot be observed, which is what keeps a trace single-assignment"
@@ -1926,7 +1931,7 @@ fn record_into(
         // the draw. Mutation is not exempted -- it is refused somewhere else,
         // and more precisely, by `poison_on_write_to_recorded_storage`.
         if !rec.eager {
-            if let Some(reason) = refusal_for(op) {
+            if let Some(reason) = refusal_for(op, rec.in_place) {
             rec.poison(reason);
             return;
             }
@@ -2230,6 +2235,23 @@ pub struct PyCaptureTrace {
     /// `UNATTRIBUTED_WRITES` when `const_stamps` was taken (#114, R5).
     pub(crate) unattributed_at: u64,
     pub(crate) outputs: Vec<Ref>,
+    /// A trace recorded with `_capture_begin(inputs, in_place=True)` (issue
+    /// #505): it holds in-place ops (`index_copy_`, `add_`, ...) as ordinary
+    /// nodes, and it is **an ordered script, not a single-assignment graph**.
+    ///
+    /// What makes that sound is what `run` already does: it issues the nodes
+    /// one after another in the recorded order, through the same door, on the
+    /// very objects the references name. An in-place node therefore writes
+    /// where the program wrote (into the caller's input, a constant, or an
+    /// earlier node's result), and a view taken before the write and read
+    /// after it shares the storage it shared when recorded. Nothing here
+    /// reorders, prunes or duplicates nodes.
+    ///
+    /// What it gives up, by name: `backward` (a derivative needs the value a
+    /// node had when it was read, and a later write has replaced it) and the
+    /// constant-freshness check (a forward replay reads its constants live,
+    /// which is what eager does; the check exists for `backward`).
+    pub(crate) in_place: bool,
 }
 
 impl Arg {
@@ -2298,6 +2320,12 @@ impl Env {
 impl PyCaptureTrace {
     fn __len__(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Whether the trace holds in-place ops and replays them in order.
+    #[getter]
+    fn in_place(&self) -> bool {
+        self.in_place
     }
 
     fn __repr__(&self) -> String {
@@ -2454,6 +2482,14 @@ impl PyCaptureTrace {
         grad_outputs: Option<&Bound<'py, PyAny>>,
         wrt_constants: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        if self.in_place {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "torch._C capture: backward() over a trace recorded with in_place=True -- it \
+                 replays in-place writes in order, so the value a node read is no longer \
+                 there when its derivative would need it. Record the region without \
+                 in_place=True to differentiate it",
+            ));
+        }
         // Under `no_grad`, and for upstream's own reason rather than a
         // convenience. A backward runs *outside* the graph: upstream's engine
         // executes with grad mode off unless `create_graph=True`, so the
@@ -2609,7 +2645,9 @@ impl PyCaptureTrace {
             )));
         }
 
-        self.check_constants_are_fresh(py)?;
+        if !self.in_place {
+            self.check_constants_are_fresh(py)?;
+        }
 
         let mut env = Env {
             inputs: Vec::with_capacity(given.len()),
@@ -2725,8 +2763,8 @@ pub fn capture_reason() -> Option<String> {
 /// Begin recording. `inputs` are the tensors the trace is a function *of*;
 /// every other tensor it touches becomes a burned-in constant.
 #[pyfunction]
-#[pyo3(name = "_capture_begin")]
-pub fn capture_begin(py: Python<'_>, inputs: &Bound<'_, PyAny>) -> PyResult<()> {
+#[pyo3(name = "_capture_begin", signature = (inputs, in_place = false))]
+pub fn capture_begin(py: Python<'_>, inputs: &Bound<'_, PyAny>, in_place: bool) -> PyResult<()> {
     if capture_active() {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(
             "torch._C capture: already recording -- nested capture would have to decide \
@@ -2740,6 +2778,7 @@ pub fn capture_begin(py: Python<'_>, inputs: &Bound<'_, PyAny>) -> PyResult<()> 
     })?;
 
     let mut rec = Recorder::empty(false);
+    rec.in_place = in_place;
     for (index, value) in items.iter().enumerate() {
         let tensor = value.cast::<PyTensorBase>().map_err(|_| {
             pyo3::exceptions::PyTypeError::new_err(format!(
@@ -2834,6 +2873,7 @@ pub fn capture_end(py: Python<'_>, outputs: &Bound<'_, PyAny>) -> PyResult<PyCap
         const_stamps,
         unattributed_at,
         outputs: refs,
+        in_place: rec.in_place,
     })
 }
 
@@ -3070,6 +3110,7 @@ pub fn eager_backward<'py>(
         const_stamps: rec.const_stamps,
         unattributed_at: rec.unattributed_at,
         outputs: vec![reference],
+        in_place: false,
     };
     // **A freed graph behind an operand (issue #144).** Walk from `output`
     // over the nodes it depends on and look at the constants they read. A
@@ -3420,9 +3461,19 @@ mod tests {
     fn every_refusal_names_the_op_it_refuses() {
         for op in ["aten.add_.Tensor", "aten._local_scalar_dense.default", "aten.multinomial.default"]
         {
-            let reason = refusal_for(op).expect(op);
+            let reason = refusal_for(op, false).expect(op);
             assert!(reason.contains(op), "{reason}");
         }
-        assert!(refusal_for("aten.add.Tensor").is_none());
+        assert!(refusal_for("aten.add.Tensor", false).is_none());
+    }
+
+    #[test]
+    fn an_in_place_recording_takes_writes_and_still_refuses_the_rest() {
+        assert!(refusal_for("aten.add_.Tensor", true).is_none());
+        assert!(refusal_for("aten.index_copy_.default", true).is_none());
+        for op in ["aten._local_scalar_dense.default", "aten.multinomial.default", "aten.nonzero.default"] {
+            let reason = refusal_for(op, true).expect(op);
+            assert!(reason.contains(op), "{reason}");
+        }
     }
 }

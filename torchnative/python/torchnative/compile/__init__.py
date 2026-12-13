@@ -27,6 +27,7 @@ __all__ = [
     "SkipRecord",
     "attach_to_module",
     "compile",
+    "replay_stats",
 ]
 
 _shim_initialized = False
@@ -327,6 +328,87 @@ def _eager_backend(gm, example_inputs):
     return gm.forward
 
 
+#: What `backend="replay"` did, per compiled graph (issue #505): `captured` and
+#: `refused` count graphs, `replayed` and `eager` count calls, and `reasons`
+#: holds each refusal's own words. Read by `replay_stats()`.
+_REPLAY_STATS = {"captured": 0, "refused": 0, "replayed": 0, "eager": 0, "reasons": []}
+
+
+def replay_stats(reset=False):
+    """A copy of `backend="replay"`'s counters; `reset=True` zeroes them after."""
+    out = {k: (list(v) if isinstance(v, list) else v) for k, v in _REPLAY_STATS.items()}
+    if reset:
+        _REPLAY_STATS.update(captured=0, refused=0, replayed=0, eager=0, reasons=[])
+    return out
+
+
+def _replay_backend(gm, example_inputs):
+    """Run the captured graph from Rust, with no Python between its operators.
+
+    The first call runs the graph as `backend="eager"` does, with the shim's
+    recorder open (`torch._C._capture_begin(inputs, in_place=True)`); every
+    later call replays that record (`CaptureTrace.replay`), which issues the
+    same operators in the same order through the same door, in-place writes
+    included (a `StaticCache` update writes into the caller's cache tensors, as
+    the graph does). Dynamo's guards decide that this graph is the one to run;
+    the record's own guards (shape, dtype and device of every input) are
+    checked before the first operator of every replay.
+
+    Nothing is approximated. A graph the recorder refuses (a value read onto
+    the host, random numbers, a data-dependent shape, a non-tensor input or
+    output) runs eagerly for good, and the reason is kept in `replay_stats()`.
+    """
+    import torch
+
+    C = torch._C
+    state = {"trace": None, "refused": None, "many": False}
+
+    def refuse(reason):
+        state["refused"] = reason
+        _REPLAY_STATS["refused"] += 1
+        _REPLAY_STATS["reasons"].append(reason)
+
+    def run(*args):
+        trace = state["trace"]
+        if trace is not None:
+            out = trace.replay(args)
+            _REPLAY_STATS["replayed"] += 1
+            return tuple(out) if state["many"] else out[0]
+        if state["refused"] is not None:
+            _REPLAY_STATS["eager"] += 1
+            return gm.forward(*args)
+        if not all(isinstance(a, torch.Tensor) for a in args):
+            refuse("a graph input is not a tensor, and a record's inputs are tensors")
+            _REPLAY_STATS["eager"] += 1
+            return gm.forward(*args)
+        if len({id(a) for a in args}) != len(args):
+            refuse("one tensor is passed as two graph inputs, which a record cannot tell apart")
+            _REPLAY_STATS["eager"] += 1
+            return gm.forward(*args)
+        C._capture_begin(list(args), in_place=True)
+        try:
+            out = gm.forward(*args)
+        except BaseException:
+            C._capture_abandon()
+            raise
+        many = isinstance(out, (tuple, list))
+        flat = list(out) if many else [out]
+        if not all(isinstance(o, torch.Tensor) for o in flat):
+            C._capture_abandon()
+            refuse("a graph output is not a tensor")
+            return out
+        try:
+            state["trace"] = C._capture_end(flat)
+        except NotImplementedError as exc:
+            refuse(str(exc))
+            return out
+        state["many"] = many
+        _REPLAY_STATS["captured"] += 1
+        return out
+
+    return run
+
+
 #: Backend names that torchnative cannot honour, with the reason (#274). Each
 #: used to map to `_eager_backend`, so the graph ran eagerly on the host under a
 #: name that said otherwise.
@@ -344,12 +426,15 @@ def _resolve_backend(backend):
     """Turn a `backend=` argument into a compiler function, or refuse by name.
 
     `None` and `"eager"` run the graph eagerly, which is upstream's meaning of
-    `"eager"`. A name in `_REFUSED_BACKENDS` refuses. Any other string resolves
+    `"eager"`. `"replay"` is torchnative's own: the graph replayed from Rust
+    (`_replay_backend`, issue #505). A name in `_REFUSED_BACKENDS` refuses. Any other string resolves
     through upstream's `lookup_backend`, as `torch.compile` does, so an unknown
     name raises upstream's `InvalidBackend`. A callable is used as given.
     """
     if backend is None or backend == "eager":
         return _eager_backend
+    if backend == "replay":
+        return _replay_backend
     if isinstance(backend, str):
         why = _REFUSED_BACKENDS.get(backend)
         if why is not None:
