@@ -562,6 +562,16 @@ def run_dict_relational_clone_tests():
     assert r_nta.check({"t1": t1, "t2": t1}) is False
     # Verify state reset
     assert r_nta.check({"t1": t1, "t2": t2}) is True
+    # The reset follows the guards that took state, not a walk of the tree (issue #505):
+    # a clone shares the guard objects and resets them after its own evaluation, the
+    # verbose path resets too, and a failed evaluation leaves nothing behind.
+    c_nta = r_nta.clone_manager(lambda m: True)
+    assert c_nta.check({"t1": t1, "t2": t2}) is True
+    assert c_nta.check({"t1": t1, "t2": t2}) is True
+    assert r_nta.check({"t1": t1, "t2": t2}) is True
+    assert r_nta.check_verbose({"t1": t1, "t2": t2}).result is True
+    assert r_nta.check_verbose({"t1": t1, "t2": t1}).result is False
+    assert r_nta.check_verbose({"t1": t1, "t2": t2}).result is True
 
     # 4. install_storage_overlapping_guard and compute_overlapping_tensors
     base_t = torch.randn(10)

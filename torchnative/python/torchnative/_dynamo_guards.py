@@ -11,6 +11,7 @@ torch at module import time).
 
 import enum
 import sys
+import threading
 import types
 import weakref
 
@@ -82,9 +83,26 @@ class LeafGuard:
         return GuardDebugInfo(False, self._vcp, 0, self._user_stack)
 
 
+#: The relational guards that took state during the root evaluation running on
+#: this thread (issue #505). A root used to walk its whole tree after every
+#: evaluation to find them (2,400 managers for one SmolLM2-135M decode graph,
+#: for a handful of such guards); now each one says so when it takes state.
+_EVALUATING = threading.local()
+
+
 class RelationalGuard(LeafGuard):
     def reset_state(self):
         pass
+
+    def _took_state(self):
+        """Called by a subclass whenever a check leaves state behind. Inside a
+        root evaluation the guard is reset when that evaluation ends; checked on
+        its own, it is reset at the end of its root's next evaluation."""
+        touched = getattr(_EVALUATING, "touched", None)
+        if touched is not None:
+            touched.append(self)
+        elif self._root is not None:
+            self._root.__dict__.setdefault("_stray", []).append(self)
 
 
 def _eq(a, b, false_on_error=True):
@@ -309,6 +327,7 @@ class OBJECT_ALIASING(RelationalGuard):
     def check_nopybind(self, v):
         if self._first is _SENTINEL:
             self._first = v
+            self._took_state()
             return True
         return self._first is v
 
@@ -326,6 +345,8 @@ class NO_TENSOR_ALIASING(RelationalGuard):
         k = id(v)
         if k in self._seen:
             return False
+        if not self._seen:
+            self._took_state()
         self._seen.add(k)
         return True
 
@@ -340,6 +361,7 @@ class STORAGE_OVERLAPPING(RelationalGuard):
         self._ck.reset()
 
     def check_nopybind(self, v):
+        self._took_state()
         return self._ck.add(self._ov, v)
 
 
@@ -1071,21 +1093,22 @@ class RootGuardManager(GuardManager):
     def attach_compile_id(self, cid):
         self._compile_id = cid
 
-    def _reset_relational(self):
-        def walk(m):
-            for g in m._leaf:
-                if isinstance(g, RelationalGuard):
-                    g.reset_state()
-            for c in m.get_child_managers():
-                walk(c)
-            if isinstance(m, DictGuardManager):
-                for k, v in m._kv.values():
-                    for x in (k, v):
-                        if x is not None:
-                            walk(x)
-        walk(self)
-
     def _eval(self, value, verbose):
+        outer = getattr(_EVALUATING, "touched", None)
+        _EVALUATING.touched = touched = []
+        try:
+            return self._eval_guards(value, verbose)
+        finally:
+            _EVALUATING.touched = outer
+            for g in touched:
+                g.reset_state()
+            stray = self.__dict__.get("_stray")
+            if stray:
+                for g in stray:
+                    g.reset_state()
+                stray.clear()
+
+    def _eval_guards(self, value, verbose):
         td = None
         if "torch" in sys.modules:
             torch_mod = sys.modules["torch"]
@@ -1097,26 +1120,23 @@ class RootGuardManager(GuardManager):
                         td = dtf()
                     except (NotImplementedError, TypeError):
                         td = None
+        if td is not None and hasattr(td, "__enter__"):
+            td.__enter__()
         try:
-            if td is not None and hasattr(td, "__enter__"):
-                td.__enter__()
-            try:
-                if verbose:
-                    r = GuardManager._verbose(self, value)
-                    if r.result:
-                        for g in self._epilogue:
-                            rr = g.check_verbose(value)
-                            if not rr.result:
-                                return rr
-                    return r
-                if not GuardManager._check(self, value):
-                    return False
-                return all(g.check_nopybind(value) for g in self._epilogue)
-            finally:
-                if td is not None and hasattr(td, "__exit__"):
-                    td.__exit__(None, None, None)
+            if verbose:
+                r = GuardManager._verbose(self, value)
+                if r.result:
+                    for g in self._epilogue:
+                        rr = g.check_verbose(value)
+                        if not rr.result:
+                            return rr
+                return r
+            if not GuardManager._check(self, value):
+                return False
+            return all(g.check_nopybind(value) for g in self._epilogue)
         finally:
-            self._reset_relational()
+            if td is not None and hasattr(td, "__exit__"):
+                td.__exit__(None, None, None)
 
     def check(self, value):
         return self._eval(value, False)
