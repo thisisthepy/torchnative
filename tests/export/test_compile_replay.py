@@ -128,6 +128,35 @@ def test_a_replay_hands_back_tensors_and_leaves_promotion_as_it_found_it():
           "an in-place receiver, and promotion is back after it, raised or not")
 
 
+def test_the_replay_profile_names_the_operators_and_is_off_unless_asked():
+    """`torch._C._capture_replay_profile` (#505): where a replay's time goes, by operator."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    w = torch.randn(4, 4)
+    with torch.no_grad():
+        x = torch.randn(2, 4)
+        torch._C._capture_begin([x])
+        out = torch.nn.functional.silu(torch.mm(x, w)) + torch.mm(x, w)
+        trace = torch._C._capture_end([out])
+        torch._C._capture_replay_profile(False)
+        trace.replay([x])
+        assert torch._C._capture_replay_profile() == {}, "the profile recorded while off"
+        try:
+            torch._C._capture_replay_profile(True)
+            trace.replay([x])
+            trace.replay([x])
+            table = torch._C._capture_replay_profile()
+        finally:
+            torch._C._capture_replay_profile(False)
+        assert table["aten.mm.default"][0] == 4 and table["aten.silu.default"][0] == 2, table
+        assert all(calls > 0 and nanoseconds > 0 for calls, nanoseconds in table.values()), table
+        assert torch._C._capture_replay_profile() == {}, "a reading did not empty the table"
+    print(f"ok   compile_replay: the replay profile counts each operator's calls and time ({len(table)} kinds), and is empty while off")
+
+
 def test_without_the_mode_an_in_place_operator_is_still_refused():
     got = _imports()
     if got is None:
