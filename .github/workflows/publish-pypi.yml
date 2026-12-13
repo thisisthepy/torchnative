@@ -328,11 +328,6 @@ jobs:
         with:
           name: vendored-tree
 
-      - name: unpack the vendored tree and install the host shim
-        run: |
-          tar -C torchnative/python -xzf vendored-tree.tgz
-          bash scripts/vendor/install_shim.sh
-
       # The same interpreter setup as test.yml's macOS job: upstream torch
       # first (the oracle every agreement suite asks), then the pinned set the
       # suites import. run.sh refuses to start without them.
@@ -344,6 +339,16 @@ jobs:
 
       # run.sh refuses to start without PYTHON, and dies at 127 if cargo is not
       # on PATH. Both are made explicit here so a failure names the cause.
+      # After the dependencies, and with the same interpreter: on this macOS
+      # host the shim is built with the `executorch` feature, so install_shim.sh
+      # fetches and generates the runtime trees (issue #498), and upstream's
+      # codegen imports torch's torchgen. Run before them it used the runner's
+      # own python3, which has no torch (run 49065372628).
+      - name: unpack the vendored tree and install the host shim
+        run: |
+          tar -C torchnative/python -xzf vendored-tree.tgz
+          PYTHON="$(which python)" bash scripts/vendor/install_shim.sh
+
       - name: gate
         env:
           # The same runner plan as test.yml's macOS job: suites that need the
