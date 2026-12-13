@@ -982,10 +982,15 @@ def test_the_android_build_job_cross_builds_with_and_without_executorch_and_chec
     # The checks run, on the executorch artefact, and nothing swallows them.
     # Both artefacts: the wheel's own link line (feature off) is 16 KB aligned
     # too since issue #352, so it is checked the same way.
+    # Since issue #21 a third: the build with the Qualcomm back end, whose SDK
+    # headers are fetched in the step and whose artefact is checked the same way.
     check = [s for s in steps if "android_so_check.py" in str(s.get("run", ""))]
-    assert len(check) == 2, check
+    assert len(check) == 3, check
     assert any("lib_C.executorch.so" in c["run"] for c in check), check
     assert any("lib_C.off.so" in c["run"] for c in check), check
+    (qnn,) = [c for c in check if "lib_C.qnn.so" in c["run"]]
+    assert "fetch_upstream.py --only qnn" in qnn["run"] and "--features executorch-qnn" in qnn["run"], qnn["run"]
+    assert "TORCHNATIVE_QNN_HEADERS" in qnn["run"], qnn["run"]
     for c in check:
         assert "|| true" not in c["run"] and "set +e" not in c["run"], c["run"]
     assert "llvm-strip" in runs and "stat -c %s" in runs, "the sizes are not printed"

@@ -751,6 +751,25 @@ jobs:
           cargo ndk -t arm64-v8a --platform 21 build --release --features executorch
           cp "$so" "$RUNNER_TEMP/lib_C.executorch.so"
 
+      # Issue #21: the Qualcomm back end beside XNNPACK. Its sources are generated
+      # from the ExecuTorch checkout already in the cache, and the SDK headers
+      # (4.6 MB of the 1.35 GB archive) are read by byte range. Nothing of the
+      # SDK is linked or staged; this only proves the feature builds and links.
+      - name: cross-build _C with the QNN back end
+        working-directory: torchnative/rust/torch_c
+        env:
+          PYO3_CROSS: "1"
+          PYO3_CROSS_PYTHON_VERSION: "3.13"
+        run: |
+          set -eux
+          export PYO3_CROSS_LIB_DIR="$RUNNER_TEMP/tp/aarch64-linux-android/prefix/lib"
+          TORCHNATIVE_QNN_HEADERS="$(python ../../../scripts/vendor/fetch_upstream.py --only qnn | tail -n 1)"
+          export TORCHNATIVE_QNN_HEADERS
+          test -f "$TORCHNATIVE_QNN_HEADERS/include/QNN/QnnInterface.h"
+          cargo ndk -t arm64-v8a --platform 24 build --release --features executorch-qnn
+          cp target/aarch64-linux-android/release/lib_C.so "$RUNNER_TEMP/lib_C.qnn.so"
+          python ../../../.github/scripts/android_so_check.py "$NDK_BIN" "$RUNNER_TEMP/lib_C.qnn.so"
+
       - name: sizes, with and without the feature
         run: |
           set -eu
