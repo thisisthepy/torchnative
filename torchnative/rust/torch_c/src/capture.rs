@@ -3461,9 +3461,19 @@ mod tests {
     fn every_refusal_names_the_op_it_refuses() {
         for op in ["aten.add_.Tensor", "aten._local_scalar_dense.default", "aten.multinomial.default"]
         {
-            let reason = refusal_for(op).expect(op);
+            let reason = refusal_for(op, false).expect(op);
             assert!(reason.contains(op), "{reason}");
         }
-        assert!(refusal_for("aten.add.Tensor").is_none());
+        assert!(refusal_for("aten.add.Tensor", false).is_none());
+    }
+
+    #[test]
+    fn an_in_place_recording_takes_writes_and_still_refuses_the_rest() {
+        assert!(refusal_for("aten.add_.Tensor", true).is_none());
+        assert!(refusal_for("aten.index_copy_.default", true).is_none());
+        for op in ["aten._local_scalar_dense.default", "aten.multinomial.default", "aten.nonzero.default"] {
+            let reason = refusal_for(op, true).expect(op);
+            assert!(reason.contains(op), "{reason}");
+        }
     }
 }
