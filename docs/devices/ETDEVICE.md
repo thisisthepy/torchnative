@@ -355,6 +355,22 @@ one run with the phone not alone and says roughly where things stand, not a rank
   one run: at a 512-long cache the HTP takes 0.45 s and XNNPACK 0.48 s; at a 64-long cache
   0.28 s and 0.34 s. So about 40% of a token at 512 scales with the cache length on both back
   ends, and in that one run the HTP led by 18% once it did not. The rest is not split further yet.
+- **That it ran on the unit, by counters.** One run each, 2026-12-13, three generates of 32 new
+  tokens (36 executions of the method each). The interrupt count is the kernel's, for the compute
+  DSP's link (`glink-native-cdsp` in `/proc/interrupts`), read before and after each generate.
+
+  | | Qualcomm HTP | XNNPACK |
+  |---|---|---|
+  | method executions, delegate calls, portable operator calls | 108, 108 `QnnBackend`, 0 | 96 (one prefill), 3264 `XnnpackBackend`, 30912 |
+  | compute DSP interrupts, generate #1 (compiles), #2, #3 | 513, 72, 72 | 0, 0, 0 |
+  | generate #2 and #3, wall | 1.43 s, 1.47 s | 1.23 s, 1.23 s |
+  | generate #2 and #3, CPU time of the process, all threads | 0.97 s, 1.00 s | 4.59 s, 4.58 s |
+
+  Two interrupts an execution and none without the delegate: the graph runs on the DSP. The CPU
+  column is the second cut of a token's time: of 40 ms an execution on the HTP path, 27 ms are
+  this process computing on the CPU and at most 13 ms are spent waiting for the unit. So the unit
+  is not what holds the rate at XNNPACK's; what the process does around each call is, and it is
+  not split yet (the generate loop in Python, the copy of inputs and logits, the stub).
 - **The wheel.** The cp315t Android wheel's job in `publish-pypi.yml` fetches the Qualcomm trees,
   builds `torch._C` with `executorch-qnn` and builds the adaptor into `torchnative/_qnn`;
   `scripts/wheel/build.py` refuses that file in any other wheel. Not exercised by a publish dry
