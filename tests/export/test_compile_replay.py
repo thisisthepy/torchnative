@@ -203,6 +203,47 @@ def test_the_replay_back_end_replays_and_agrees_with_eager():
     print(f"ok   compile_replay: backend='replay' agrees with eager over 5 cache-writing steps ({stats['replayed']} replayed)")
 
 
+def test_a_length_dynamo_left_symbolic_gets_one_record_per_value():
+    """A module called at two sequence lengths gets its length as an integer graph input
+    (Dynamo's automatic dynamic shapes). The replay back end used to refuse such a graph for
+    good ("a graph input is not a tensor"), so a prompt of another length than the first ran
+    eagerly ever after (#505). It keeps one record per value now: each length is captured
+    once, replayed after, and equal to eager; nothing is refused."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, C = got
+    import torch.nn as nn
+
+    class Positional(nn.Module):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(0)
+            self.lin = nn.Linear(4, 4)
+
+        def forward(self, x):
+            length = x.shape[1]
+            pos = torch.arange(length).unsqueeze(-1).to(x.dtype)
+            return self.lin(x) + pos, length
+
+    eager, compiled = Positional(), Positional()
+    C.replay_stats(reset=True)
+    C.attach_to_module(compiled, backend="replay")
+    with torch.no_grad():
+        for length in (6, 6, 3, 3, 5, 5, 3, 6, 5):
+            x = torch.randn(1, length, 4)
+            (want, want_len), (have, have_len) = eager(x), compiled(x)
+            assert have_len == want_len == length, (length, have_len)
+            assert torch.equal(have, want), (length, have, want)
+    stats = C.replay_stats()
+    assert stats["refused"] == 0 and stats["eager"] == 0, stats
+    assert stats["integer_records"] >= 2, f"no graph took its length as an integer input: {stats}"
+    assert stats["replayed"] >= 4, stats
+    print(f"ok   compile_replay: a symbolic length gets a record per value "
+          f"({stats['integer_records']} integer records, {stats['replayed']} replayed, none refused)")
+
+
 def test_a_graph_the_recorder_refuses_runs_eagerly_and_says_why():
     """The back end itself, handed a graph whose shape depends on data (`nonzero`):
     the recorder refuses it by name, every call runs the graph as it is, and the
@@ -228,13 +269,34 @@ def test_a_graph_the_recorder_refuses_runs_eagerly_and_says_why():
     assert stats["captured"] == 0 and stats["replayed"] == 0, stats
     assert stats["refused"] == 1 and stats["eager"] == 2, stats
     assert "aten.nonzero.default" in stats["reasons"][0], stats["reasons"]
-    # A non-tensor input is refused before the recorder opens.
+    # An input that is neither a tensor nor an int is refused before the recorder opens.
     C.replay_stats(reset=True)
     run = C._replay_backend(type("G", (), {"forward": staticmethod(lambda x, n: x * n)}), None)
     with torch.no_grad():
-        assert torch.equal(run(torch.ones(2), 3), torch.full((2,), 3.0))
-    assert "not a tensor" in C.replay_stats()["reasons"][0]
+        assert torch.equal(run(torch.ones(2), 3.0), torch.full((2,), 3.0))
+        assert torch.equal(run(torch.ones(2), 3.0), torch.full((2,), 3.0))
+    stats = C.replay_stats()
+    assert "neither a tensor nor an int" in stats["reasons"][0], stats
+    assert stats["refused"] == 1 and stats["eager"] == 2 and stats["captured"] == 0, stats
     assert torch._C._capture_active() is False
+    # An int is a size: one record per value, and a value is never answered by another's record.
+    C.replay_stats(reset=True)
+    run = C._replay_backend(type("G", (), {"forward": staticmethod(lambda x, n: x * n)}), None)
+    with torch.no_grad():
+        for n in (3, 4, 3, 4, 3):
+            assert torch.equal(run(torch.ones(2), n), torch.full((2,), float(n))), n
+    stats = C.replay_stats()
+    assert stats["integer_records"] == 2 and stats["captured"] == 2 and stats["replayed"] == 3, stats
+    assert stats["refused"] == 0 and stats["eager"] == 0, stats
+    # Past the bound the further values run eagerly and say so once; the held ones still replay.
+    C.replay_stats(reset=True)
+    run = C._replay_backend(type("G", (), {"forward": staticmethod(lambda x, n: x * n)}), None)
+    with torch.no_grad():
+        for n in list(range(C._REPLAY_INT_RECORDS + 3)) + [0, 1]:
+            assert torch.equal(run(torch.ones(2), n), torch.full((2,), float(n))), n
+    stats = C.replay_stats()
+    assert stats["captured"] == C._REPLAY_INT_RECORDS and stats["eager"] == 3 and stats["replayed"] == 2, stats
+    assert sum("combinations of integer graph inputs" in r for r in stats["reasons"]) == 1, stats["reasons"]
     print("ok   compile_replay: a graph the recorder refuses runs eagerly, and replay_stats() carries the recorder's reason")
 
 

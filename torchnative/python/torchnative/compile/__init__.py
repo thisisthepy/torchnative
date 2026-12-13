@@ -331,15 +331,33 @@ def _eager_backend(gm, example_inputs):
 #: What `backend="replay"` did, per compiled graph (issue #505): `captured` and
 #: `refused` count graphs, `replayed` and `eager` count calls, and `reasons`
 #: holds each refusal's own words. Read by `replay_stats()`.
-_REPLAY_STATS = {"captured": 0, "refused": 0, "replayed": 0, "eager": 0, "reasons": []}
+_REPLAY_STATS = {"captured": 0, "refused": 0, "replayed": 0, "eager": 0, "integer_records": 0, "reasons": []}
 
 
 def replay_stats(reset=False):
     """A copy of `backend="replay"`'s counters; `reset=True` zeroes them after."""
     out = {k: (list(v) if isinstance(v, list) else v) for k, v in _REPLAY_STATS.items()}
     if reset:
-        _REPLAY_STATS.update(captured=0, refused=0, replayed=0, eager=0, reasons=[])
+        _REPLAY_STATS.update(captured=0, refused=0, replayed=0, eager=0, integer_records=0, reasons=[])
     return out
+
+
+#: Records one graph keeps for different integer inputs (prompt lengths, mostly).
+_REPLAY_INT_RECORDS = 16
+
+
+class _Record:
+    """A record whose graph also returns integers: they are put back where they were."""
+
+    __slots__ = ("trace", "many", "numbers", "width")
+
+    def __init__(self, trace, many, numbers, width):
+        self.trace, self.many, self.numbers, self.width = trace, many, numbers, width
+
+    def replay(self, tensors):
+        produced = iter(self.trace.replay(tensors))
+        out = [self.numbers[i] if i in self.numbers else next(produced) for i in range(self.width)]
+        return tuple(out) if self.many else out[0]
 
 
 def _replay_backend(gm, example_inputs):
@@ -355,13 +373,22 @@ def _replay_backend(gm, example_inputs):
     checked before the first operator of every replay.
 
     Nothing is approximated. A graph the recorder refuses (a value read onto
-    the host, random numbers, a data-dependent shape, a non-tensor input or
-    output) runs eagerly for good, and the reason is kept in `replay_stats()`.
+    the host, random numbers, a data-dependent shape, an input that is neither
+    a tensor nor an int, a non-tensor output) runs eagerly for good, and the
+    reason is kept in `replay_stats()`.
+
+    An integer graph input is a size Dynamo left symbolic: a module called at
+    sequence length 128 and then 5 gets its length as an input. The record
+    holds the number it was made with, so there is one record per combination
+    of integers (at most `_REPLAY_INT_RECORDS`; further combinations run
+    eagerly and say so).
     """
     import torch
 
     C = torch._C
-    state = {"trace": None, "refused": None, "many": False}
+    # One record per combination of integer graph inputs: `()` for a graph whose
+    # inputs are all tensors, which is the only key such a graph ever has.
+    state = {"records": {}, "refused": None, "plain": None, "full": False}
 
     def refuse(reason):
         state["refused"] = reason
@@ -369,23 +396,48 @@ def _replay_backend(gm, example_inputs):
         _REPLAY_STATS["reasons"].append(reason)
 
     def run(*args):
-        trace = state["trace"]
-        if trace is not None:
-            out = trace.replay(args)
+        plain = state["plain"]
+        if plain is not None:
+            # Every input a tensor (known from the first call): nothing to sort.
+            out = plain[0].replay(args)
             _REPLAY_STATS["replayed"] += 1
-            return tuple(out) if state["many"] else out[0]
+            return tuple(out) if plain[1] else out[0]
         if state["refused"] is not None:
             _REPLAY_STATS["eager"] += 1
             return gm.forward(*args)
+        # An integer input is a size Dynamo left symbolic (a sequence length
+        # seen at two values). The recorder writes it into the record as the
+        # number it was, so a record is good for exactly those numbers: one
+        # record per combination, found by the numbers themselves.
+        key, tensors = (), args
         if not all(isinstance(a, torch.Tensor) for a in args):
-            refuse("a graph input is not a tensor, and a record's inputs are tensors")
-            _REPLAY_STATS["eager"] += 1
-            return gm.forward(*args)
-        if len({id(a) for a in args}) != len(args):
+            if not all(isinstance(a, torch.Tensor) or type(a) is int for a in args):
+                refuse("a graph input is neither a tensor nor an int, and a record's inputs are tensors")
+                _REPLAY_STATS["eager"] += 1
+                return gm.forward(*args)
+            key = tuple((i, a) for i, a in enumerate(args) if type(a) is int)
+            tensors = tuple(a for a in args if type(a) is not int)
+        if key or state["records"]:
+            held = state["records"].get(key)
+            if held is not None:
+                _REPLAY_STATS["replayed"] += 1
+                if type(held) is _Record:
+                    return held.replay(tensors)
+                out = held[0].replay(tensors)
+                return tuple(out) if held[1] else out[0]
+            if len(state["records"]) >= _REPLAY_INT_RECORDS:
+                if not state["full"]:
+                    state["full"] = True
+                    _REPLAY_STATS["reasons"].append(
+                        f"more than {_REPLAY_INT_RECORDS} combinations of integer graph inputs: "
+                        "the further ones run eagerly")
+                _REPLAY_STATS["eager"] += 1
+                return gm.forward(*args)
+        if len({id(a) for a in tensors}) != len(tensors):
             refuse("one tensor is passed as two graph inputs, which a record cannot tell apart")
             _REPLAY_STATS["eager"] += 1
             return gm.forward(*args)
-        C._capture_begin(list(args), in_place=True)
+        C._capture_begin(list(tensors), in_place=True)
         try:
             out = gm.forward(*args)
         except BaseException:
@@ -393,16 +445,27 @@ def _replay_backend(gm, example_inputs):
             raise
         many = isinstance(out, (tuple, list))
         flat = list(out) if many else [out]
-        if not all(isinstance(o, torch.Tensor) for o in flat):
+        if not all(isinstance(o, torch.Tensor) or type(o) is int for o in flat):
             C._capture_abandon()
-            refuse("a graph output is not a tensor")
+            refuse("a graph output is neither a tensor nor an int")
             return out
         try:
-            state["trace"] = C._capture_end(flat)
+            trace = C._capture_end([o for o in flat if type(o) is not int])
         except NotImplementedError as exc:
             refuse(str(exc))
             return out
-        state["many"] = many
+        # An integer output is a size: a function of the input shapes, which the
+        # record's guards pin, and of the integer inputs, which are its key. (A
+        # number read out of a tensor's data is a host read, and the recorder
+        # has refused that above.) So it is the same number on every replay.
+        numbers = {i: o for i, o in enumerate(flat) if type(o) is int}
+        record = _Record(trace, many, numbers, len(flat)) if numbers else (trace, many)
+        if key == () and not numbers:
+            state["plain"] = record
+        else:
+            state["records"][key] = record
+            if key:
+                _REPLAY_STATS["integer_records"] += 1
         _REPLAY_STATS["captured"] += 1
         return out
 
