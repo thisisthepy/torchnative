@@ -371,6 +371,28 @@ one run with the phone not alone and says roughly where things stand, not a rank
   this process computing on the CPU and at most 13 ms are spent waiting for the unit. So the unit
   is not what holds the rate at XNNPACK's; what the process does around each call is, and it is
   not split yet (the generate loop in Python, the copy of inputs and logits, the stub).
+- **The held buffers are shared with the unit (issue #520).** Split of a warm generate on the
+  HTP path, before this: 36 executions took 1.28 s of the generate's 1.48 s, and 0.73 s of that
+  was CPU time of the calling thread; the generate loop in Python around them took 0.2 s.
+  Upstream gives each buffer the delegate holds one heap block, used as both graph input and
+  graph output, so every execute copied all 90 to the DSP and back. `vendor_qnn.py` now gives a
+  held buffer two rpcmem blocks registered with the context and swaps their handles after each
+  call (its second patch; the compiler spec's `shared_buffer`, off with
+  `TORCHNATIVE_QNN_SHARED_BUFFER=0`). It needs `libcdsprpc.so`, a public vendor library an app
+  names in `<uses-native-library>`; without it the buffers stay heap blocks. The held buffers
+  take twice their size.
+
+  | same phone, 2026-12-13, 32 new tokens | shared (default) | `=0` | XNNPACK |
+  |---|---|---|---|
+  | ids equal to the reference, every generate | 9 of 9 | 6 of 6 | 6 of 6 |
+  | warm generates, tok/s | 26.09, 25.50, 23.20, 23.33, 26.73, 26.80 | 23.90, 23.57, 24.38, 24.33 | 22.57, 22.54, 21.84, 21.85 |
+  | CPU time inside the 36 executions | 0.43 to 0.48 s | 0.59 to 0.61 s | 5.1 to 5.3 s |
+  | registrations refused | 0 | n/a | n/a |
+
+  Not a ranking yet: three rounds were planned and the phone's connection dropped in the third;
+  within a round the shared run came first, on a phone at load under 1, and the other two
+  started at load 6 to 10 left by the run before. About 12 ms of CPU time an execute remain on
+  the calling thread and are not explained.
 - **The wheel.** The cp315t Android wheel's job in `publish-pypi.yml` fetches the Qualcomm trees,
   builds `torch._C` with `executorch-qnn` and builds the adaptor into `torchnative/_qnn`;
   `scripts/wheel/build.py` refuses that file in any other wheel. Not exercised by a publish dry
