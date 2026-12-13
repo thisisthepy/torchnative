@@ -1,0 +1,212 @@
+"""`backend="replay"`: the captured graph replayed from Rust, in-place writes included (#505).
+
+`torchnative.compile(model, backend="replay")` runs a captured graph once with the
+shim's recorder open and replays that record on every later call
+(`CaptureTrace.replay`): the same operators, in the same order, through the same
+door, with no Python between them. A decode step writes its key/value cache in
+place, so the recorder gains a mode that records in-place operators instead of
+refusing them: `torch._C._capture_begin(inputs, in_place=True)`. Such a trace is
+an ordered script: it refuses `backward`, and it reads its constants live.
+
+Nullifications this file is meant to catch:
+
+* replaying an in-place trace on copies of its inputs, or dropping the in-place
+  node, turns `test_an_in_place_trace_writes_where_the_program_wrote` red;
+* accepting in-place operators without `in_place=True` turns
+  `test_without_the_mode_an_in_place_operator_is_still_refused` red;
+* a back end that never replays (always `gm.forward`) turns
+  `test_the_replay_back_end_replays_and_agrees_with_eager` red on its counters;
+* swallowing the recorder's refusal, or replaying a refused graph, turns
+  `test_a_graph_the_recorder_refuses_runs_eagerly_and_says_why` red.
+"""
+
+import os
+import pathlib
+import sys
+
+_TESTS_DIR = pathlib.Path(__file__).resolve().parents[1]
+_SUPPORT_DIR = _TESTS_DIR / "_support"
+if str(_SUPPORT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_DIR))
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_VENDOR_DIR = str(_REPO_ROOT / "torchnative" / "python")
+if _VENDOR_DIR not in sys.path:
+    sys.path.insert(0, _VENDOR_DIR)
+os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+
+import _skip  # noqa: E402
+
+
+def _imports():
+    if not os.path.isfile(os.path.join(_VENDOR_DIR, "torch", "__init__.py")):
+        return None
+    import torch
+
+    assert hasattr(torch._C, "_aten_implemented"), "upstream torch, not the shim"
+    import torchnative.compile as C
+
+    return torch, C
+
+
+def _step(torch, cache, x, pos, w):
+    """A decode-shaped region: read the cache, write one slot in place, read it again."""
+    before = cache.sum()
+    view = cache[:, 1:3]
+    cache.index_copy_(1, pos, x)
+    cache.add_(1.0)
+    return torch.mm(view.reshape(2, -1), w) + before
+
+
+def test_an_in_place_trace_writes_where_the_program_wrote():
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(0)
+    w = torch.randn(8, 3)
+    x, pos = torch.randn(2, 1, 4), torch.tensor([2])
+    cache = torch.zeros(2, 4, 4)
+    with torch.no_grad():
+        torch._C._capture_begin([cache, x, pos], in_place=True)
+        out = _step(torch, cache, x, pos, w)
+        trace = torch._C._capture_end([out])
+        assert trace.in_place is True
+        # The same program on fresh tensors, eagerly and replayed.
+        x2, pos2 = torch.randn(2, 1, 4), torch.tensor([2])
+        eager_cache, replay_cache = torch.ones(2, 4, 4), torch.ones(2, 4, 4)
+        want = _step(torch, eager_cache, x2, pos2, w)
+        (have,) = trace.replay([replay_cache, x2, pos2])
+    assert torch.equal(have, want), (have, want)
+    assert torch.equal(replay_cache, eager_cache), "the replay did not write into the cache it was given"
+    assert not torch.equal(replay_cache, torch.ones(2, 4, 4))
+    print("ok   compile_replay: an in-place trace writes into the tensors it is given, and a view taken before the write sees it")
+
+
+def test_without_the_mode_an_in_place_operator_is_still_refused():
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    cache, x, pos = torch.zeros(2, 4, 4), torch.ones(2, 1, 4), torch.tensor([1])
+    with torch.no_grad():
+        torch._C._capture_begin([cache, x, pos])
+        out = _step(torch, cache, x, pos, torch.ones(8, 3))
+        try:
+            torch._C._capture_end([out])
+        except NotImplementedError as exc:
+            assert "writes in place" in str(exc), exc
+        else:
+            raise AssertionError("an in-place operator was recorded without in_place=True")
+    print("ok   compile_replay: without in_place=True the recorder still refuses a write by name")
+
+
+def test_an_in_place_trace_refuses_backward_by_name():
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    a = torch.ones(3)
+    with torch.no_grad():
+        torch._C._capture_begin([a], in_place=True)
+        out = a.add_(1.0) * 2
+        trace = torch._C._capture_end([out])
+    try:
+        trace.backward([torch.ones(3)])
+    except NotImplementedError as exc:
+        assert "in_place=True" in str(exc), exc
+    else:
+        raise AssertionError("backward over an in-place trace did not refuse")
+    print("ok   compile_replay: an in-place trace refuses backward by name")
+
+
+def test_the_replay_back_end_replays_and_agrees_with_eager():
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, C = got
+    import torch.nn as nn
+
+    class Cached(nn.Module):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(0)
+            self.lin = nn.Linear(4, 4)
+            self.register_buffer("cache", torch.zeros(1, 6, 4))
+
+        def forward(self, x, pos):
+            h = self.lin(x)
+            self.cache.index_copy_(1, pos, h)
+            return torch.nn.functional.silu(self.cache).sum(1) + h[:, 0]
+
+    eager, compiled = Cached(), Cached()
+    C.replay_stats(reset=True)
+    C.attach_to_module(compiled, backend="replay")
+    with torch.no_grad():
+        for step in range(5):
+            x, pos = torch.randn(1, 1, 4), torch.tensor([step])
+            want, have = eager(x, pos), compiled(x, pos)
+            assert torch.equal(have, want), (step, have, want)
+            assert torch.equal(compiled.cache, eager.cache), step
+    stats = C.replay_stats()
+    assert stats["captured"] >= 1 and stats["refused"] == 0, stats
+    assert stats["replayed"] >= 3, stats
+    assert stats["eager"] == 0, stats
+    print(f"ok   compile_replay: backend='replay' agrees with eager over 5 cache-writing steps ({stats['replayed']} replayed)")
+
+
+def test_a_graph_the_recorder_refuses_runs_eagerly_and_says_why():
+    """The back end itself, handed a graph whose shape depends on data (`nonzero`):
+    the recorder refuses it by name, every call runs the graph as it is, and the
+    reason is kept."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, C = got
+
+    class Graph:
+        @staticmethod
+        def forward(x):
+            return torch.nonzero(x).sum() + x.sum()
+
+    C.replay_stats(reset=True)
+    run = C._replay_backend(Graph, None)
+    with torch.no_grad():
+        for _ in range(3):
+            x = torch.tensor([0.0, 2.0, 0.0, 5.0])
+            assert torch.equal(run(x), Graph.forward(x))
+    stats = C.replay_stats()
+    assert stats["captured"] == 0 and stats["replayed"] == 0, stats
+    assert stats["refused"] == 1 and stats["eager"] == 2, stats
+    assert "aten.nonzero.default" in stats["reasons"][0], stats["reasons"]
+    # A non-tensor input is refused before the recorder opens.
+    C.replay_stats(reset=True)
+    run = C._replay_backend(type("G", (), {"forward": staticmethod(lambda x, n: x * n)}), None)
+    with torch.no_grad():
+        assert torch.equal(run(torch.ones(2), 3), torch.full((2,), 3.0))
+    assert "not a tensor" in C.replay_stats()["reasons"][0]
+    assert torch._C._capture_active() is False
+    print("ok   compile_replay: a graph the recorder refuses runs eagerly, and replay_stats() carries the recorder's reason")
+
+
+if __name__ == "__main__":
+    failures = 0
+    for name, fn in sorted(list(globals().items())):
+        if not name.startswith("test_") or not callable(fn):
+            continue
+        _skip._state["current"] = name
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            failures += 1
+            print(f"FAIL {name}: {type(exc).__name__}: {exc}")
+        else:
+            if name in _skip._state["skipped"]:
+                print(f"SKIP test_compile_replay: {name} -- {_skip._state['skipped'][name]}")
+        _skip._state["current"] = None
+    raise SystemExit(1 if failures else 0)
