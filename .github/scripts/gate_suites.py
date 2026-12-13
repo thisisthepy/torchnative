@@ -236,6 +236,7 @@ SUITES = {
     "distributed/test_vfl.py": BOTH,
     "distributed/test_wireparity.py": BOTH,
     "export/test_compile_backend.py": BOTH,
+    "export/test_compile_replay.py": BOTH,
     "export/test_compile_dynamic.py": BOTH,
     "export/test_compile_nopep523.py": BOTH,
     "export/test_compile_refuse.py": BOTH,
