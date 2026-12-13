@@ -27,6 +27,7 @@ none symbolic; `et_device` exports the KV cache step for one token.
 """
 
 import contextlib
+import os
 import ctypes
 import importlib
 
@@ -111,7 +112,9 @@ def _specs():
     utils = _module("utils.utils")
     found, _ = chipset()
     options = utils.generate_htp_compiler_spec(use_fp16=True)
-    return utils.generate_qnn_executorch_compiler_spec(soc_model=found, backend_options=options)
+    shared = os.environ.get("TORCHNATIVE_QNN_SHARED_BUFFER", "1") not in ("", "0")
+    return utils.generate_qnn_executorch_compiler_spec(soc_model=found, backend_options=options,
+                                                       shared_buffer=shared)
 
 
 @contextlib.contextmanager

@@ -191,6 +191,31 @@ def test_a_generated_tree_matches_its_manifest_and_its_build_description():
     print("ok   qnn_vendor: the tree on disk matches its manifest; its build description is one build.rs reads")
 
 
+def test_the_held_buffers_are_shared_with_the_unit_and_freed():
+    """Issue #520: a held buffer is two rpcmem blocks swapped after each execute, not one heap
+    block copied to the DSP and back; every patch says why it is there."""
+    import vendor_qnn as VQ
+
+    for rel, old, new, why in VQ.PATCHES:
+        assert old != new and len(why) > 20, f"the patch of {rel} gives no reason"
+    manager = TREE / (QNN + "runtime/QnnManager.cpp")
+    backend = TREE / (QNN + "runtime/QnnExecuTorchBackend.cpp")
+    if not manager.is_file():
+        _skip.skip("   (skipped: the tree is not generated here; fetch_upstream.py --only qnn makes it)")
+        return
+    text = manager.read_text(encoding="utf-8")
+    assert text.count("tn_pool.AllocMem(tensor_wrapper->GetBytes(), 4096)") == 2, "not two blocks a buffer"
+    assert text.count("tn_hold(this, ") == 2 and "GetSharedBufferManager().FreeMem(block)" in text
+    assert text.count("tn_pool.GetInitialize()") == 1, "the fallback without libcdsprpc.so is gone"
+    assert text.count("tensor_wrapper->AllocateDataBuffer();") >= 1, "upstream's heap block is the fallback"
+    swap = backend.read_text(encoding="utf-8")
+    assert "t->SetMemHandle(found->second->GetMemHandle());" in swap
+    assert swap.index("Fail to execute graph") < swap.index("found->second->SetMemHandle(written);")
+    spec = (REPO / "torchnative/python/torchnative/export/et_qnn.py").read_text(encoding="utf-8")
+    assert "shared_buffer=shared" in spec and "TORCHNATIVE_QNN_SHARED_BUFFER" in spec
+    print("ok   qnn_vendor: a held buffer is two shared blocks, swapped after a call and freed in Destroy")
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_qnn_vendor")
