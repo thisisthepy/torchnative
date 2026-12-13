@@ -11,6 +11,9 @@
         the three flatbuffers schemas torch_c's serializer embeds (et_pte.rs
         `include_str!`). `--only runtime` is the seven trees a build with the
         `executorch` cargo feature compiles
+    python scripts/vendor/fetch_upstream.py --only qnn
+        the Qualcomm AI Runtime headers (`include/QNN`) a build of the QNN back end
+        compiles against (issue #21); prints the directory. Not part of the default set
 
 No upstream source is in this repository (AGENTS.md section 15.3, issue #498). The owner,
 2026-12-13, on fetching at build time: "내려받는 거는 괜찮지. 그럼 빌드 캐시잖아, 그거는.
@@ -30,6 +33,12 @@ beside each change; the runtime trees are upstream's files unchanged.
 Where things go, all git-ignored:
     <caches>/upstream/<name>-<commit12>/   the shallow checkouts (one commit each)
     <caches>/upstream/flatc-24.3.25/       flatc from flatbuffers' own release, sha256-pinned
+    <caches>/upstream/qnn-headers-<version>/include/QNN/
+                                           168 headers of the Qualcomm AI Runtime SDK, read out
+                                           of Qualcomm's archive by byte range (about 2 MB of its
+                                           1.35 GB), pinned by one sha256 over the set. No SDK
+                                           library is fetched: those are found on the device or in
+                                           the app (owner 2026-11-13, route (a))
 `<caches>` is TORCHNATIVE_CACHES, else .caches of this checkout, else .caches of the main
 checkout when this one is a worktree.
 
@@ -43,6 +52,7 @@ What generating needs:
 
 import argparse
 import hashlib
+import io
 import os
 import pathlib
 import platform
@@ -185,6 +195,130 @@ def write_schemas(et):
     print(f"fetch_upstream: wrote the {len(SCHEMAS)} schema files torch_c embeds", flush=True)
 
 
+# The SDK version ExecuTorch v1.4.1 builds its Qualcomm back end against
+# (backends/qualcomm/scripts/qnn_config.sh), from the URL its own
+# download_qnn_sdk.py uses.
+QNN_VERSION = "2.37.0.250724"
+QNN_URL = ("https://softwarecenter.qualcomm.com/api/download/software/sdks/"
+           f"Qualcomm_AI_Runtime_Community/All/{QNN_VERSION}/v{QNN_VERSION}.zip")
+QNN_PREFIX = f"qairt/{QNN_VERSION}/include/QNN/"
+QNN_HEADER_COUNT = 168
+# sha256 over the sorted lines "<path under include/QNN>\t<sha256 of the file>".
+QNN_HEADERS_SHA256 = "ac7c1c1ff16b8e4f6faf274d282b99205047ab70637bc3fc0f80ffce6cc06575"
+
+
+class RangedFile(io.RawIOBase):
+    """A read-only file over HTTP byte ranges, so zipfile can read a few members of a
+    large remote archive without the archive. Blocks are kept, so the central directory
+    and a run of neighbouring members cost a handful of requests."""
+
+    BLOCK = 1 << 20
+
+    def __init__(self, url):
+        self.url, self.pos, self.blocks, self.fetched = url, 0, {}, 0
+        # The size is in the answer to a one-byte range. A server that ignores the
+        # range would send all 1.35 GB, so --max-filesize stops that.
+        done = subprocess.run(["curl", "-sSL", "--retry", "3", "--max-filesize", "65536", "-r", "0-0",
+                               "-o", os.devnull, "-D", "-", url], capture_output=True, text=True)
+        total = ""
+        for line in done.stdout.splitlines():
+            if line.lower().startswith("content-range:"):
+                total = line.rpartition("/")[2].strip()
+        if done.returncode != 0 or not total.isdigit():
+            raise Failed(f"{url} did not answer a byte range (curl exit {done.returncode}: "
+                         f"{done.stderr.strip()[-300:]}); cannot read the headers out of the archive "
+                         "without all of it. TORCHNATIVE_QNN_SDK_ZIP can name the archive on disk")
+        self.size = int(total)
+
+    def _block(self, n):
+        if n not in self.blocks:
+            first = n * self.BLOCK
+            last = min(first + self.BLOCK, self.size) - 1
+            # curl, not urllib, for the reason flatc() gives.
+            done = subprocess.run(["curl", "-fsSL", "--retry", "3", "-r", f"{first}-{last}", self.url],
+                                  capture_output=True)
+            if done.returncode != 0 or len(done.stdout) != last - first + 1:
+                raise Failed(f"bytes {first}-{last} of {self.url}: curl exit {done.returncode}, "
+                             f"{len(done.stdout)} bytes: {done.stderr.decode(errors='replace').strip()[-300:]}")
+            self.blocks[n] = done.stdout
+            self.fetched += len(done.stdout)
+        return self.blocks[n]
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=0):
+        self.pos = {0: 0, 1: self.pos, 2: self.size}[whence] + offset
+        return self.pos
+
+    def read(self, n=-1):
+        end = self.size if n is None or n < 0 else min(self.pos + n, self.size)
+        out = bytearray()
+        while self.pos < end:
+            block, at = divmod(self.pos, self.BLOCK)
+            piece = self._block(block)[at:at + end - self.pos]
+            if not piece:
+                break
+            out += piece
+            self.pos += len(piece)
+        return bytes(out)
+
+
+def qnn_headers_digest(d):
+    base = d / "include" / "QNN"
+    files = sorted(p for p in base.rglob("*") if p.is_file()) if base.is_dir() else []
+    lines = sorted(f"{p.relative_to(base).as_posix()}\t{hashlib.sha256(p.read_bytes()).hexdigest()}" for p in files)
+    return len(files), hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def qnn_headers(root):
+    """`<root>/qnn-headers-<version>`, holding `include/QNN` exactly as pinned.
+
+    Read from TORCHNATIVE_QNN_SDK_ZIP when that names the SDK archive on disk, else from
+    Qualcomm's server by byte range. Either way the result must be the pinned set.
+    """
+    d = root / f"qnn-headers-{QNN_VERSION}"
+    if qnn_headers_digest(d) == (QNN_HEADER_COUNT, QNN_HEADERS_SHA256):
+        return d
+    if d.exists():
+        shutil.rmtree(d)
+    local = os.environ.get("TORCHNATIVE_QNN_SDK_ZIP")
+    if local:
+        print(f"fetch_upstream: reading the QNN headers from {local}", flush=True)
+        source = open(local, "rb")
+    else:
+        print(f"fetch_upstream: fetching the QNN headers of {QNN_URL} by byte range", flush=True)
+        source = RangedFile(QNN_URL)
+    tmp = root / f"qnn-headers-{QNN_VERSION}.partial"
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    with source, zipfile.ZipFile(source) as z:
+        members = sorted((i for i in z.infolist() if i.filename.startswith(QNN_PREFIX) and not i.is_dir()),
+                         key=lambda i: i.header_offset)
+        for info in members:
+            rel = pathlib.PurePosixPath(info.filename[len(QNN_PREFIX):])
+            if rel.is_absolute() or ".." in rel.parts:
+                raise Failed(f"the QNN archive names a header outside include/QNN: {info.filename}")
+            out = tmp / "include" / "QNN" / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(z.read(info))
+    got = qnn_headers_digest(tmp)
+    if got != (QNN_HEADER_COUNT, QNN_HEADERS_SHA256):
+        shutil.rmtree(tmp)
+        raise Failed(f"the QNN headers are not the pinned set: {got[0]} files with digest {got[1]}, "
+                     f"pinned {QNN_HEADER_COUNT} files with digest {QNN_HEADERS_SHA256}")
+    tmp.rename(d)
+    if not local:
+        print(f"fetch_upstream: read {source.fetched} of {source.size} bytes of the archive", flush=True)
+    return d
+
+
 PYYAML = "pyyaml==6.0.3"  # .github/scripts/gate-requirements.txt pins the same
 
 
@@ -246,8 +380,24 @@ def tracked_manifests_changed():
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="only report; exit 1 if a tree does not match")
-    ap.add_argument("--only", choices=["exir", "runtime"], help="one group of trees instead of all")
+    ap.add_argument("--only", choices=["exir", "runtime", "qnn"], help="one group of trees instead of all")
     args = ap.parse_args()
+    if args.only == "qnn":
+        root = caches() / "upstream"
+        if args.check:
+            d = root / f"qnn-headers-{QNN_VERSION}"
+            if qnn_headers_digest(d) == (QNN_HEADER_COUNT, QNN_HEADERS_SHA256):
+                print(f"fetch_upstream: the QNN headers match their pin: {d}")
+                return 0
+            print(f"fetch_upstream: the QNN headers in {d} do not match their pin", file=sys.stderr)
+            return 1
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            print(qnn_headers(root))
+        except (Failed, OSError, zipfile.BadZipFile) as e:
+            print(f"fetch_upstream: refusing: {e}", file=sys.stderr)
+            return 2
+        return 0
     what = {None: "every upstream tree", "exir": "the exir tree and the embedded schemas",
             "runtime": "every runtime tree"}[args.only]
     bad = matches(args.only)
