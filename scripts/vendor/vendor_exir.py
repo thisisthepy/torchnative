@@ -3,7 +3,7 @@
 
     python scripts/vendor/vendor_exir.py --source ET_CHECKOUT
         write torchnative/python/torchnative/_vendor/executorch/ from an
-        ExecuTorch checkout at the pinned commit (needs `ruamel.yaml` in the
+        ExecuTorch checkout at the pinned commit (needs `ruamel.yaml` or `yaml` in the
         running interpreter, to turn edge.yaml into edge.json)
     python scripts/vendor/vendor_exir.py --check
         verify the tree on disk against its MANIFEST.tsv (no checkout needed):
@@ -695,13 +695,20 @@ def apply_patches(rel, text):
 
 
 def edge_json(src):
+    """edge.yaml as JSON. exir loads it with ruamel.yaml's safe loader (YAML 1.2); where ruamel
+    is absent PyYAML's safe loader (YAML 1.1) is used, and MANIFEST.tsv's sha256 of edge.json is
+    what says the two read this file alike (`--check`, fetch_upstream.py)."""
+    text = (src / "exir/dialects/edge/edge.yaml").read_text(encoding="utf-8")
     try:
         from ruamel.yaml import YAML
-    except ImportError as exc:
-        raise Refusal("vendor_exir: refusing: ruamel.yaml is not importable in this interpreter; "
-                      "edge.json is edge.yaml as exir's ruamel safe loader reads it, so the vendor "
-                      "step needs it (the wheel does not)") from exc
-    data = YAML(typ="safe").load((src / "exir/dialects/edge/edge.yaml").read_text(encoding="utf-8"))
+        data = YAML(typ="safe").load(text)
+    except ImportError:
+        try:
+            import yaml
+        except ImportError as exc:
+            raise Refusal("vendor_exir: refusing: neither ruamel.yaml nor yaml (PyYAML) is importable in "
+                          "this interpreter; edge.json is made from edge.yaml with one of them") from exc
+        data = yaml.safe_load(text)
     return (json.dumps(data, indent=1, ensure_ascii=True) + "\n").encode()
 
 

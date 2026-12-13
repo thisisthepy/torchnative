@@ -22,7 +22,8 @@ import subprocess
 import sys
 
 REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
-BENCH_ONLY = ("onnxruntime", "ai_edge_litert", "ai_edge_torch", "litert_torch", "tflite_runtime")
+BENCH_ONLY = ("onnxruntime", "ai_edge_litert", "ai_edge_torch", "litert_torch", "tflite_runtime",
+              "llama_cpp", "onnxruntime_genai")
 REQ = "tests/bench/requirements-competitors.txt"
 _IMPORT = re.compile(r"^\s*(?:import|from)\s+(" + "|".join(BENCH_ONLY) + r")\b", re.M)
 
@@ -82,7 +83,8 @@ def test_requirements_competitors_pins_every_line_with_exact_equals():
     bad = _unpinned(text.splitlines())
     assert not bad, f"{REQ}: lines not pinned with ==: {bad}"
     names = {l.split("==")[0].lower() for l in lines}
-    for need in ("torch", "transformers", "onnxruntime", "ai-edge-litert"):
+    for need in ("torch", "transformers", "onnxruntime", "ai-edge-litert", "llama-cpp-python",
+                 "onnxruntime-genai"):
         assert need in names, f"{REQ} does not pin {need}"
 
 
@@ -144,6 +146,21 @@ def test_the_foreign_cpu_sampler_leaves_this_process_tree_out():
     finally:
         harness.subprocess.run = real
     assert got == 80.0, got
+
+
+def test_a_kv_cached_decode_is_timed_over_the_steps_after_the_first_token():
+    h = _harness()
+    d = h._kv_decode([1000.0, 2000.0, 4000.0], [10.0, 20.0, 30.0], 128)
+    assert d["steps"] == 128 and d["timed_steps"] == 127
+    assert d["comparable_to_kv_cached_decode"] is True
+    assert d["samples_decode_tok_s"] == [127.0, 63.5, 31.75]
+    assert d["median_decode_tok_s"] == 63.5 and d["median_ttft_prompt5_ms"] == 20.0
+
+
+def test_every_kv_cached_competitor_is_a_known_backend():
+    h = _harness()
+    for name in ("onnxruntime-genai-cpu", "litert-kv-cpu", "llamacpp-cpu", "llamacpp-metal"):
+        assert name in h.ALL_BACKENDS, name
 
 
 def _main():

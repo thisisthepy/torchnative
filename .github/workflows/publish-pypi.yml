@@ -809,6 +809,19 @@ jobs:
           TORCHNATIVE_SHIM_FEATURES: none
         run: bash scripts/vendor/install_shim.sh
 
+      # The Android wheel is built with the `executorch` feature, so it compiles
+      # the runtime trees. They are not in the tree (issue #498, AGENTS.md
+      # section 15.3): fetched at their pinned commits and generated here.
+      # Upstream's codegen needs torch's torchgen. (install_shim.sh above already
+      # made exir's passes, which every wheel carries.)
+      - name: fetch and generate the ExecuTorch runtime trees
+        if: matrix.target == 'android-arm64-v8a'
+        run: |
+          set -eux
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_WHEEL_VERSION}"
+          python -m pip install pyyaml==6.0.3
+          python scripts/vendor/fetch_upstream.py --only runtime
+
       - name: build dependencies
         run: python -m pip install --upgrade setuptools wheel packaging build
 

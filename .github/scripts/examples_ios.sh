@@ -63,6 +63,8 @@ suppress_build_script_link_lines=true
 EOF
 rustup target add aarch64-apple-ios-sim
 sh scripts/vendor/vendor_candle.sh
+# exir's passes are fetched and generated at build time (issue #498); the wheel carries them.
+python3 scripts/vendor/fetch_upstream.py --only exir
 export TORCHNATIVE_FT_CARGO_TARGET_DIR="$temp/target-ft"
 (cd torchnative/rust/torch_c && CARGO_TARGET_DIR="$TORCHNATIVE_FT_CARGO_TARGET_DIR" PYO3_CROSS=1 \
     PYO3_CROSS_PYTHON_VERSION=3.15 PYO3_CROSS_LIB_DIR="$prefix/lib" \
