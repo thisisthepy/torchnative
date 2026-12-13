@@ -191,6 +191,36 @@ def test_a_generated_tree_matches_its_manifest_and_its_build_description():
     print("ok   qnn_vendor: the tree on disk matches its manifest; its build description is one build.rs reads")
 
 
+def test_a_fetch_that_fails_is_tried_again_and_a_last_failure_is_raised():
+    """A CI job died on one 403 from github.com (fork run 49124009978)."""
+    import fetch_upstream as FU
+
+    waited, calls = [], []
+
+    def flaky(cmd):
+        calls.append(cmd)
+        if len(calls) < 3:
+            raise FU.Failed("git fetch failed (exit 128):\nfatal: The requested URL returned error: 403")
+        return "fetched"
+
+    assert FU.fetch_with_retries(["git", "fetch"], sleep=waited.append, run=flaky) == "fetched"
+    assert len(calls) == 3 and waited == list(FU.FETCH_WAITS[:2]), (calls, waited)
+
+    waited.clear()
+
+    def dead(cmd):
+        raise FU.Failed("git fetch failed (exit 128):\nfatal: no such host")
+
+    try:
+        FU.fetch_with_retries(["git", "fetch"], sleep=waited.append, run=dead)
+    except FU.Failed as exc:
+        assert "no such host" in str(exc)
+    else:
+        raise AssertionError("a fetch that never succeeds did not raise")
+    assert waited == list(FU.FETCH_WAITS), waited
+    print(f"ok   qnn_vendor: a failed fetch is tried again after {list(FU.FETCH_WAITS)} s, then raised")
+
+
 def test_the_held_buffers_are_shared_with_the_unit_and_freed():
     """Issue #520: a held buffer is two rpcmem blocks swapped after each execute, not one heap
     block copied to the DSP and back; every patch says why it is there."""
