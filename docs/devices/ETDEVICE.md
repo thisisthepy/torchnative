@@ -305,8 +305,9 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
 
 ## 8. The Qualcomm HTP delegate for the KV cache program (issue #21)
 
-Built and run on a Galaxy Z Flip4 (SM-F721N, SM8475, HTP v69), 2026-12-13. One run each, the phone
-not alone: the numbers say that it works and roughly where it stands, they are not a ranking.
+Built and run on a Galaxy Z Flip4 (SM-F721N, SM8475, HTP v69), 2026-12-13. The generate rate is
+the median of three interleaved rounds with the phone used by nothing else; every other row is
+one run with the phone not alone and says roughly where things stand, not a ranking.
 
 - **What runs.** `torch._C` built with the `executorch-qnn` feature links ExecuTorch's `QnnBackend`
   (C++, compiled from the build cache: `fetch_upstream.py --only qnn`). The ahead-of-time half
@@ -335,8 +336,9 @@ not alone: the numbers say that it works and roughly where it stands, they are n
 
   | | Qualcomm HTP (fp16) | XNNPACK (CPU) |
   |---|---|---|
-  | ids equal to the reference, generate #1 and #2 | 32/32, 32/32 | 32/32, 32/32 |
-  | generate #2 | 23.74 tok/s | 22.68 tok/s |
+  | ids equal to the reference, generate #1 and #2, three rounds | 32/32 in all six | 32/32 in all six |
+  | generate #2, median of three rounds | 24.02 tok/s | 24.00 tok/s |
+  | generate #2, the three rounds | 24.04, 21.09, 24.02 | 24.00, 27.51, 22.61 |
   | delegate subgraphs, ops left outside | 1, none | 34, 15 kinds |
   | `to_edge_transform_and_lower` | 219 s | 191 s |
   | `to_executorch` | 29 s | 15 s |
@@ -344,10 +346,15 @@ not alone: the numbers say that it works and roughly where it stands, they are n
   | process RSS after generate #2 | 737 MB | 2022 MB |
   | device memory high water during the run | 3828 MB | 2286 MB |
 
+  At this model size the two are level: the spread between rounds is larger than the difference
+  between the back ends. What the HTP path gives today is a whole graph in one delegate, a program
+  half the size and a third of the process RSS, not a faster token. The first generate, which
+  compiles on the phone, took 224 to 245 s on the HTP and 132 to 178 s on XNNPACK.
+
 - **Where a token's time goes, first cut.** The first 8 layers alone, 32 new tokens, same phone,
   one run: at a 512-long cache the HTP takes 0.45 s and XNNPACK 0.48 s; at a 64-long cache
   0.28 s and 0.34 s. So about 40% of a token at 512 scales with the cache length on both back
-  ends, and the HTP's lead is 18% once it does not. The rest is not split further yet.
+  ends, and in that one run the HTP led by 18% once it did not. The rest is not split further yet.
 - **The wheel.** The cp315t Android wheel's job in `publish-pypi.yml` fetches the Qualcomm trees,
   builds `torch._C` with `executorch-qnn` and builds the adaptor into `torchnative/_qnn`;
   `scripts/wheel/build.py` refuses that file in any other wheel. Not exercised by a publish dry
