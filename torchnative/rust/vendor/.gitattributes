@@ -2,3 +2,5 @@
 # checkout with core.autocrlf would rewrite them to CRLF and `git apply`
 # then refuses every hunk (run 48984032774, gate (windows, MSVC)).
 *.patch -text
+# The manifests pin sha256 of bytes; a checkout must not rewrite their line endings.
+*/MANIFEST.tsv -text

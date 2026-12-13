@@ -241,6 +241,12 @@ gate_phase() {
 sh "$repo_root/scripts/vendor/vendor_candle.sh"
 gate_phase "candle forks"
 
+# Neither are the ExecuTorch runtime, XNNPACK and exir trees (issue #498): fetched
+# at their pinned commits and generated here; a tree that matches its manifest is
+# left alone. The gate checks all of them, so all are made.
+"$PYTHON" "$repo_root/scripts/vendor/fetch_upstream.py"
+gate_phase "upstream trees"
+
 # Unquoted on purpose: empty, or the two words `--features <list>`.
 cargo build --release $shim_features
 gate_phase "cargo build"

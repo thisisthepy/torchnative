@@ -223,6 +223,27 @@ cython_debug/
 /torchnative/rust/vendor/candle-metal-kernels/
 /torchnative/rust/vendor/candle-kernels/
 
+# The ExecuTorch runtime, its XNNPACK backend, their third-party trees and exir's
+# passes: fetched at their pinned commits and generated at build time by
+# scripts/vendor/fetch_upstream.py (issue #498, AGENTS.md section 15.3). Only
+# each tree's MANIFEST.tsv is tracked; it pins every file by sha256.
+/torchnative/rust/vendor/executorch/*
+!/torchnative/rust/vendor/executorch/MANIFEST.tsv
+/torchnative/rust/vendor/flatbuffers/*
+!/torchnative/rust/vendor/flatbuffers/MANIFEST.tsv
+/torchnative/rust/vendor/xnnpack/*
+!/torchnative/rust/vendor/xnnpack/MANIFEST.tsv
+/torchnative/rust/vendor/cpuinfo/*
+!/torchnative/rust/vendor/cpuinfo/MANIFEST.tsv
+/torchnative/rust/vendor/pthreadpool/*
+!/torchnative/rust/vendor/pthreadpool/MANIFEST.tsv
+/torchnative/rust/vendor/fxdiv/*
+!/torchnative/rust/vendor/fxdiv/MANIFEST.tsv
+/torchnative/rust/vendor/fp16/*
+!/torchnative/rust/vendor/fp16/MANIFEST.tsv
+/torchnative/python/torchnative/_vendor/executorch/*
+!/torchnative/python/torchnative/_vendor/executorch/MANIFEST.tsv
+
 # The tree used to land in /vendor. Kept ignored so a checkout made before the
 # move -- a worktree, say -- does not fill `git status` with 2286 files.
 /torchnative/rust/vendor/torch/
