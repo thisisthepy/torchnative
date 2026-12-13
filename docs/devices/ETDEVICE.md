@@ -1,6 +1,6 @@
 # ETDEVICE: ExecuTorch on the device at `.to(device.npu)` (issue #423)
 
-Status: **R5a and R5b built and graded on the macOS arm64 CI gate (fork run 47334091417, 2026-12-04); the device run (R5-D, #21) is missing.** This note records the decisions for step R5 of the Android NPU back end
+Status: **R5a and R5b built and graded on the macOS arm64 CI gate (fork run 47334091417, 2026-12-04); the Qualcomm HTP delegate ran on a Galaxy Z Flip4 on 2026-12-13 (section 8, #21).** This note records the decisions for step R5 of the Android NPU back end
 and the plan that follows from them. Sections 6 and 7 are built (`et_device.py`, tested locally by
 `tests/devices/npu/test_etnpu.py`); a real device (R5-D) is not.
 
@@ -302,3 +302,51 @@ transformers 5.15.1, the same tiny Qwen3 as `test_etnpu.py`.
     cache fields. The script behind that table was a scratch file and is gone; this one runs on the
     host too (no /proc there, so only the high-water mark), checked on 2026-12-11: EXIT=0, 32/32 ids.
 
+
+## 8. The Qualcomm HTP delegate for the KV cache program (issue #21)
+
+Built and run on a Galaxy Z Flip4 (SM-F721N, SM8475, HTP v69), 2026-12-13. One run each, the phone
+not alone: the numbers say that it works and roughly where it stands, they are not a ranking.
+
+- **What runs.** `torch._C` built with the `executorch-qnn` feature links ExecuTorch's `QnnBackend`
+  (C++, compiled from the build cache: `fetch_upstream.py --only qnn`). The ahead-of-time half
+  (partitioner, passes, op builders) is in the generated exir tree, and its pybind11 extension is
+  built per Python version by `scripts/vendor/build_qnn_adaptor.py` into `torchnative/_qnn`. No
+  Qualcomm library is in the repository or the wheel: `libQnnHtp.so`, `libQnnSystem.so`,
+  `libQnnHtpPrepare.so`, the stub and the Hexagon skel come from the app (this phone's vendor
+  partition has SNPE only), and `et_qnn.refusal()` says which one is missing.
+- **Selection.** Where `et_qnn.refusal()` is `None`, `.to(device.npu)` lowers the cache program
+  with the Qualcomm partitioner first and XNNPACK for the rest; when that lowering raises, the
+  XNNPACK program as before, with the reason in `report["qnn_refusal"]`.
+  `TORCHNATIVE_NPU_DELEGATE=qnn|xnnpack` forces either side.
+- **Static shapes.** The HTP takes none that are symbolic, so the program is exported for one
+  token and `_run_cache` calls it once per token, prefill included. The cache length is fixed per
+  program as before (512 first); growing it compiles again.
+- **float16.** A float32 graph is computed in float16 on the HTP (`use_fp16`). The delegable
+  RMSNorm's `h * h` is infinite there past 256 and the hidden state of SmolLM2-135M reaches 19279,
+  so for this back end the mean square is taken of `h / max|h|` and `h` is multiplied as it is
+  (`_HALF_RANGE`). Without it the logits were wrong from four layers on; with it they are within
+  0.11 of the eager model's at 4 and 8 layers.
+- **The cache lives in the delegate.** The partitioner takes the mutated buffers, the lowered
+  program no longer names them, and the delegate owns their memory, which upstream leaves
+  uninitialised. `vendor_qnn.py` zero-fills it (its one patch), and `_lower_cache` refuses a held
+  buffer that does not start as zeros. `info["delegate_held_buffers"]` lists them (90 here).
+- **Result, SmolLM2-135M float32, `etnpu_stages.py`, 32 new tokens, greedy.**
+
+  | | Qualcomm HTP (fp16) | XNNPACK (CPU) |
+  |---|---|---|
+  | ids equal to the reference, generate #1 and #2 | 32/32, 32/32 | 32/32, 32/32 |
+  | generate #2 | 23.74 tok/s | 22.68 tok/s |
+  | delegate subgraphs, ops left outside | 1, none | 34, 15 kinds |
+  | `to_edge_transform_and_lower` | 219 s | 191 s |
+  | `to_executorch` | 29 s | 15 s |
+  | program | 315 MB | 622 MB |
+  | process RSS after generate #2 | 737 MB | 2022 MB |
+  | device memory high water during the run | 3828 MB | 2286 MB |
+
+- **Not done.** The whole graph is on the HTP and a token still costs 42 ms: where that goes
+  (the cache write is a ScatterNd over the whole 512-long cache per layer, and the logits cross
+  the boundary in float32) is not measured. Compiling on the phone takes four minutes; a context
+  binary kept between runs would remove it and is not built. The extension re-enables the GIL on
+  the free-threaded interpreter (it does not declare support). The path without a cache
+  (`use_cache=False`) is XNNPACK only. Other chipsets are untested.
