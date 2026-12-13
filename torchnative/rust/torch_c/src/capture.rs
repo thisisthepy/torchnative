@@ -2688,8 +2688,18 @@ impl PyCaptureTrace {
                 }
                 Some(kwargs)
             };
+            let started = REPLAY_PROFILE
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then(std::time::Instant::now);
             let produced =
                 crate::aten::aten_dispatch(py, &node.op, &args, kwargs.as_ref())?.into_bound(py);
+            if let Some(started) = started {
+                let spent = started.elapsed().as_nanos() as u64;
+                let mut table = REPLAY_PROFILE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+                let row = table.entry(node.op.clone()).or_insert((0, 0));
+                row.0 += 1;
+                row.1 += spent;
+            }
             let slots = match sequence_items(&produced) {
                 Some(items) if node.sequence => items,
                 None if !node.sequence => vec![produced],
@@ -2756,6 +2766,35 @@ impl PyCaptureTrace {
 fn not_recording() -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err("torch._C capture: not recording")
 }
+
+#[pyfunction]
+#[pyo3(name = "_capture_replay_profile")]
+#[pyo3(signature = (enable = None))]
+fn capture_replay_profile<'py>(
+    py: Python<'py>,
+    enable: Option<bool>,
+) -> PyResult<Bound<'py, PyDict>> {
+    if let Some(enable) = enable {
+        REPLAY_PROFILE.store(enable, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut table = REPLAY_PROFILE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let out = PyDict::new(py);
+    for (op, (calls, nanoseconds)) in std::mem::take(&mut *table) {
+        out.set_item(op, (calls, nanoseconds))?;
+    }
+    Ok(out)
+}
+
+/// Where a replay's time goes, by operator (issue #505): while on, `run` times
+/// each node's dispatch. `_capture_replay_profile(True)` turns it on,
+/// `_capture_replay_profile()` returns `{op: (calls, nanoseconds)}` since the
+/// last reading and empties the table. Off, a replay pays one relaxed load a
+/// node. The clock read costs about as much as the smallest operators do, so
+/// the table is for proportions between kinds, not for a sum.
+static REPLAY_PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REPLAY_PROFILE_TABLE: std::sync::Mutex<
+    std::collections::BTreeMap<String, (u64, u64)>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[pyfunction]
 #[pyo3(name = "_capture_active")]
@@ -3423,6 +3462,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCaptureTrace>()?;
     m.add_class::<crate::guard_plan::PyGuardPlan>()?;
     m.add_function(wrap_pyfunction!(capture_active, m)?)?;
+    m.add_function(wrap_pyfunction!(capture_replay_profile, m)?)?;
     m.add_function(wrap_pyfunction!(capture_reason, m)?)?;
     m.add_function(wrap_pyfunction!(capture_begin, m)?)?;
     m.add_function(wrap_pyfunction!(capture_abandon, m)?)?;

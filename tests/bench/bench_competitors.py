@@ -7,6 +7,8 @@ the same `median_*` key names), so the two files can be read side by side.
 Backends (a requested backend that is absent is recorded as {"refused": "<name>: <reason>"}
 and printed as `SKIP <backend>: <reason>`; CPU is never substituted for an accelerator):
   torchnative-cpu, torchnative-mps   the shim, run through bench_llama_cpp's own worker
+  torchnative-cpu-compiled           the same, through torchnative.compile(model, backend="replay")
+                                     and a StaticCache; refused unless every timed decode step was replayed
   onnxruntime-cpu / -coreml / -qnn   upstream torch's dynamo exporter -> ORT session
   litert-cpu / litert-gpu            litert_torch.convert -> .tflite -> ai_edge_litert Interpreter
   onnxruntime-genai-cpu              onnxruntime-genai's model builder -> its Generator (KV cache)
@@ -97,7 +99,7 @@ from typing import Any, Dict, List, Optional
 import bench_llama_cpp as L  # stdlib-only at import time; main() is guarded
 
 ALL_BACKENDS = [
-    "torchnative-cpu", "torchnative-mps",
+    "torchnative-cpu", "torchnative-cpu-compiled", "torchnative-mps",
     "onnxruntime-cpu", "onnxruntime-coreml", "onnxruntime-qnn",
     "litert-cpu", "litert-gpu",
     "onnxruntime-genai-cpu", "litert-kv-cpu",
@@ -863,7 +865,11 @@ def main() -> int:
 
     for b in backends:
         if b.startswith("torchnative"):
-            dev = b.split("-", 1)[1]
+            # `torchnative-cpu-compiled` (issue #505): the same worker and the same
+            # loop, the module attached with `torchnative.compile(model,
+            # backend="replay")` and stepping through a StaticCache.
+            compiled = b.endswith("-compiled")
+            dev = b.split("-")[1]
             if lens != L.PREFILL_LENGTHS or args.decode_tokens != L.DECODE_STEPS:
                 _record_refusal(results, b, f"bench_llama_cpp's worker fixes prompt lengths {L.PREFILL_LENGTHS} "
                                             f"and {L.DECODE_STEPS} decode steps; got {lens} and {args.decode_tokens}")
@@ -876,7 +882,9 @@ def main() -> int:
                 r = L.run_torchnative_task(
                     args.tn_python,
                     {"model": args.model, "format": "f32", "device": dev, "mode": "dense",
-                     "reps": args.repeats, "warmup": 1, "profile": False, "kv_cache": "dynamic"},
+                     "reps": args.repeats, "warmup": 1, "profile": False,
+                     "kv_cache": "static" if compiled else "dynamic",
+                     "compile": "replay" if compiled else None},
                     args.threads, L._DEFAULT_GGUF_VENV)
             except Exception as e:  # noqa: BLE001
                 _record_refusal(results, b, f"worker failed: {e}")
@@ -885,7 +893,21 @@ def main() -> int:
                 _record_refusal(results, b, "worker did not run the shim (torch._C has no _aten_implemented)")
                 continue
             r["foreign_cpu_before"], r["foreign_cpu_after"] = foreign_before, _foreign_cpu()
-            r["kv_cache"] = "dynamic cache (transformers default)"
+            if compiled:
+                stats = r.get("replay_stats_decode_steps") or {}
+                if stats.get("eager") or stats.get("refused") or not stats.get("replayed"):
+                    _record_refusal(results, b, f"the worker did not replay every timed decode step: {stats}")
+                    continue
+                r["kv_cache"] = f"static cache of {L.STATIC_CACHE_LEN}, written in place"
+                for section in ("replay_stats_prefill", "replay_stats_decode_other"):
+                    seen = r.get(section) or {}
+                    if seen.get("eager") or seen.get("refused"):
+                        # The decode number stands (every timed step was replayed);
+                        # calls of this section ran eagerly and the result says so.
+                        print(f"NOTE {b}: {section}: {seen.get('eager')} calls ran eagerly, "
+                              f"not replayed: {seen.get('reasons')}")
+            else:
+                r["kv_cache"] = "dynamic cache (transformers default)"
             toks = r.get("verify", {}).get("tokens_128", [])[:VERIFY_TOKENS]
         else:
             if not os.path.isfile(args.bench_python):

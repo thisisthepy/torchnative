@@ -259,6 +259,9 @@ pub fn apply_env() {
     if let Some(value) = env_usize("TORCHNATIVE_SKINNY_GEMM_THREADS") {
         THREADS_OVERRIDE.store(value, Ordering::Relaxed);
     }
+    if let Some(value) = env_usize("TORCHNATIVE_SKINNY_GEMM_SPIN") {
+        pool::SPIN_LIMIT.store(value.min(u32::MAX as usize) as u32, Ordering::Relaxed);
+    }
     if let Ok(raw) = std::env::var("TORCHNATIVE_SKINNY_GEMM_SIMD") {
         let ceiling = match raw.trim().to_ascii_lowercase().as_str() {
             "baseline" | "portable" => 1,
@@ -464,7 +467,7 @@ mod pool {
         (*(data as *const F))(tid);
     }
 
-    const SPIN_LIMIT: u32 = 10_000;
+    pub static SPIN_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10_000);
 
     impl Pool {
         /// `workers` threads besides the caller. A thread that cannot be
@@ -495,7 +498,7 @@ mod pool {
                                     gen = g;
                                     break;
                                 }
-                                if spins < SPIN_LIMIT {
+                                if spins < SPIN_LIMIT.load(Ordering::Relaxed) {
                                     spins += 1;
                                     spin_loop();
                                 } else {
