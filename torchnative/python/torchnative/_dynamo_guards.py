@@ -795,6 +795,93 @@ class _OffAcc(TensorPropertyGuardAccessor):
 
 
 # ---------------------------------------------------------------- managers
+#: Bumped whenever any guard tree gains a leaf or an accessor. A root's
+#: flattened plan (`_plan_for`) is valid for the count it was built at.
+_TREE_EDITS = [0]
+
+#: Evaluations a root passes in Python before its tree is flattened: a tree is
+#: still being built while its first checks run, and most are checked once.
+_PLAN_AFTER = 3
+
+
+def _plan_ops(mgr, ops, sets):
+    """`mgr`'s subtree as `torch._C._GuardPlan` operations, in the order `_check` walks it.
+
+    Seven kinds of leaf and three kinds of accessor are spelled out (a pointer
+    comparison or a dictionary lookup each), and so is a dictionary manager's
+    walk over its keyed managers (`_plan_manager`); every other object is
+    handed over as its own bound method, so the plan asks it the question the
+    walk would. The codes are `guard_plan.rs`'s.
+    """
+    for g in mgr._leaf:
+        t = type(g)
+        if t is TYPE_MATCH or t is FAKE_SCRIPT_TYPE_MATCH:
+            ops.append((0, g._t))
+        elif t is ID_MATCH:
+            ops.append((1, g._id))
+        elif t is NONE_MATCH:
+            ops.append((2,))
+        elif t is NOT_NONE:
+            ops.append((3,))
+        elif t is TRUE_MATCH:
+            ops.append((4,))
+        elif t is FALSE_MATCH:
+            ops.append((5,))
+        elif t is EQUALS_MATCH:
+            ops.append((6, g._v, g.check_nopybind))
+        elif t is DICT_CONTAINS and type(g._c) is bool:
+            ops.append((7, g._k, g._c, g.check_nopybind))
+        elif t is TENSOR_MATCH and g._fast_arguments() is not None:
+            ops.append((8, id(g._pt)) + g._fast_arguments())
+        elif t is DIMENSION_DYNAMIC_MARKING_GUARD and g._all_absent:
+            ops.append((9,))
+        elif t is NO_TENSOR_ALIASING:
+            ops.append((10, sets.setdefault(id(g), len(sets))))
+        else:
+            ops.append((11, g.check_nopybind))
+    for a in mgr._acc:
+        t = type(a)
+        if t is DictGetItemGuardAccessor:
+            ops.append((20, a._key))
+        elif t is GetGenericDictGuardAccessor:
+            ops.append((21,))
+        elif t is GetAttrGuardAccessor and type(a._key) is str:
+            ops.append((22, a._key))
+        else:
+            ops.append((29, a.get))
+        _plan_manager(a._mgr, ops, sets)
+        ops.append((30,))
+
+
+def _plan_manager(mgr, ops, sets):
+    """One manager and what is below it: a plain one, a dictionary one, or itself to ask."""
+    t = type(mgr)
+    if t is GuardManager:
+        _plan_ops(mgr, ops, sets)
+    elif t is DictGuardManager:
+        # `DictGuardManager._check`: the shape, then (unless empty) its own
+        # leaves and accessors, then the keyed managers in index order.
+        ops.append((32, id(mgr._expected_type), mgr._size))
+        if mgr._size == 0:
+            return
+        _plan_ops(mgr, ops, sets)
+        if mgr._kv:
+            ops.append((33,))
+            for i in sorted(mgr._kv):
+                km, vm = mgr._kv[i]
+                if km is not None:
+                    ops.append((34, i))
+                    _plan_manager(km, ops, sets)
+                    ops.append((30,))
+                if vm is not None:
+                    ops.append((35, i))
+                    _plan_manager(vm, ops, sets)
+                    ops.append((30,))
+            ops.append((36,))
+    else:
+        ops.append((31, mgr._check))
+
+
 class GuardManager:
     def __init__(self, root, source, example_value=None):
         self._root = root if root is not None else self
@@ -863,6 +950,7 @@ class GuardManager:
                 return a.get_guard_manager()
         a = cls(self._root, key, source, ev, en)
         self._acc.append(a)
+        _TREE_EDITS[0] += 1
         return a.get_guard_manager()
 
     # Accessor creators
@@ -950,6 +1038,7 @@ class GuardManager:
     # Leaf guards
     def _add(self, g):
         self._leaf.append(g)
+        _TREE_EDITS[0] += 1
 
     def add_lambda_guard(self, fn, vcp, us):
         self._add(LAMBDA_GUARD(self._root, fn, vcp, us))
@@ -1097,6 +1186,7 @@ class GuardManager:
         return self._verbose(value)
 
     def _clone_into(self, cloned_root, to, filt):
+        _TREE_EDITS[0] += 1
         for g in self._leaf:
             to._leaf.append(g)
         for a in self._acc:
@@ -1133,6 +1223,34 @@ class RootGuardManager(GuardManager):
 
     def attach_compile_id(self, cid):
         self._compile_id = cid
+
+    def _plan_for(self):
+        """This root's tree as one `torch._C._GuardPlan` walk (issue #505), or `None`.
+
+        Built once the root has passed `_PLAN_AFTER` evaluations in Python, and
+        again after any tree gains a guard. `None` on a shim without the class,
+        and for good on a tree the builder cannot list.
+        """
+        d = self.__dict__
+        held = d.get("_plan")
+        if held is not None:
+            if held[0] == _TREE_EDITS[0]:
+                return held[1]
+            d["_plan"] = None
+            d["_plan_passes"] = 0
+            return None
+        if d.get("_plan_passes", 0) < _PLAN_AFTER or d.get("_plan_off"):
+            return None
+        try:
+            cls = sys.modules["torch"]._C._GuardPlan
+            ops, sets = [], {}
+            _plan_ops(self, ops, sets)
+            plan = cls(ops, len(sets))
+        except Exception:
+            d["_plan_off"] = True
+            return None
+        d["_plan"] = (_TREE_EDITS[0], plan)
+        return plan
 
     def _eval(self, value, verbose):
         outer = getattr(_EVALUATING, "touched", None)
@@ -1172,8 +1290,22 @@ class RootGuardManager(GuardManager):
                         if not rr.result:
                             return rr
                 return r
+            plan = self._plan_for()
+            if plan is not None:
+                if plan.check(value):
+                    return all(g.check_nopybind(value) for g in self._epilogue)
+                # Not established by the plan: the walk below decides and counts
+                # the failure. A relational guard the plan called has taken
+                # state; the walk has to meet it as new.
+                touched = getattr(_EVALUATING, "touched", None)
+                if touched:
+                    for g in touched:
+                        g.reset_state()
+                    del touched[:]
             if not GuardManager._check(self, value):
                 return False
+            if plan is None:
+                self._plan_passes = self.__dict__.get("_plan_passes", 0) + 1
             return all(g.check_nopybind(value) for g in self._epilogue)
         finally:
             if td is not None and hasattr(td, "__exit__"):
@@ -1215,12 +1347,14 @@ class DictGuardManager(GuardManager):
         e = self._idx(index)
         if e[0] is None:
             e[0] = _make_manager(self._root, source, ev, en)
+            _TREE_EDITS[0] += 1
         return e[0]
 
     def get_value_manager(self, index, source, ev, en):
         e = self._idx(index)
         if e[1] is None:
             e[1] = _make_manager(self._root, source, ev, en)
+            _TREE_EDITS[0] += 1
         return e[1]
 
     def get_key_value_managers(self):
