@@ -14268,6 +14268,9 @@ def _install_cia(module, dispatch) -> None:
         if phase == "door":
             if pre_dispatch_mode() or preserved(op_key) or below_autograd():
                 return no_cia
+            # aten.rs `call_cia_body` answers this case and the `backend` one
+            # below itself and does not call; the lines stay so the rule reads
+            # whole in one place.
             if op_key in native and not observable:
                 return no_cia
             if fake_mode_alone(args, kwargs):

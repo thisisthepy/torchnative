@@ -2156,6 +2156,54 @@ def test_disarming_the_body_takes_linear_away():
     assert got["rearmed"]["fast"] == 1, got["rearmed"]
 
 
+_DOOR_PROBE = r"""
+import json, sys
+import torch
+assert hasattr(torch._C, "_aten_implemented"), "this probe runs on the shim only"  # AGENTS.md 15.2
+from torch.utils._python_dispatch import TorchDispatchMode
+
+real, calls = torch._C._shim_cia_dispatch, []
+
+def counting(phase, op_key, observable, /, *args, **kwargs):
+    calls.append([phase, op_key, bool(observable)])
+    return real(phase, op_key, observable, *args, **kwargs)
+
+torch._C._shim_set_cia_hook(counting, torch._C._shim_no_cia)
+x, w = torch.randn(1, 3, 8), torch.randn(8, 8)
+want = torch.matmul(x, w)
+out = {"native": "aten.matmul.default" in torch._C._aten_all_implemented(),
+       "armed": "aten.matmul.default" in torch._C._shim_armed_cia(),
+       "eager": list(calls)}
+
+class Log(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        return func(*args, **(kwargs or {}))
+
+del calls[:]
+with Log():
+    got = torch.matmul(x, w)
+out["watched"] = [c for c in calls if c[1] == "aten.matmul.default" and c[0] == "door"]
+out["equal"] = bool(torch.equal(want, got))
+torch._C._shim_set_cia_hook(real, torch._C._shim_no_cia)
+print(json.dumps({"out": out}))
+"""
+
+
+def test_an_unobserved_op_with_a_kernel_does_not_call_the_hook():
+    """Issue #505. An eager `matmul` that nothing observes is not decomposed, and the door
+    says so without calling `_shim_cia_dispatch` (2.4 microseconds a call when it did). With a
+    mode on the stack the hook is asked as before."""
+    if not _have_shim():
+        _skip.skip("vendored tree not built")
+        return
+    got = _run(_DOOR_PROBE, True)["out"]
+    assert got["native"] is True and got["armed"] is True, got
+    assert got["eager"] == [], got["eager"]
+    assert got["watched"] and got["watched"][0][2] is True, got["watched"]
+    assert got["equal"] is True, got
+    print("ok   cia_frame: an eager matmul does not call the hook; under a mode it does")
+
+
 if __name__ == "__main__":
     sys.exit(1 if _skip.run_tests(
         [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)],
