@@ -2252,9 +2252,21 @@ pub struct PyCaptureTrace {
     /// constant-freshness check (a forward replay reads its constants live,
     /// which is what eager does; the check exists for `backward`).
     pub(crate) in_place: bool,
+    /// `release_after()[i]`: the nodes whose results no node after `i` reads
+    /// and the trace does not return. Filled on the first replay.
+    pub(crate) release_after: std::sync::OnceLock<Vec<Vec<usize>>>,
 }
 
 impl Arg {
+    /// Every node index this argument refers to, into `seen`.
+    fn node_refs(&self, seen: &mut Vec<usize>) {
+        match self {
+            Arg::Value(Ref::Node { node, .. }) => seen.push(*node),
+            Arg::Value(_) | Arg::Literal(_) => {}
+            Arg::List(items) | Arg::Tuple(items) => items.iter().for_each(|a| a.node_refs(seen)),
+        }
+    }
+
     pub(crate) fn to_python<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(match self {
             Arg::Value(reference) => PyCaptureValue::of(*reference).into_bound_py_any(py)?,
@@ -2464,7 +2476,7 @@ impl PyCaptureTrace {
         // the caller's own object and `promote_now` leaves it as it is.
         let env = {
             let _deferred = crate::tensor::DeferPromotion::begin();
-            self.run(py, inputs)?
+            self.run_releasing(py, inputs, true)?
         };
         let mut out = Vec::with_capacity(self.outputs.len());
         for reference in &self.outputs {
@@ -2631,7 +2643,59 @@ impl PyCaptureTrace {
         Ok(())
     }
 
+    /// Every node's results, kept: what `backward` reads.
     pub(crate) fn run<'py>(&self, py: Python<'py>, inputs: &Bound<'py, PyAny>) -> PyResult<Env> {
+        self.run_releasing(py, inputs, false)
+    }
+
+    /// For each node, the nodes whose results can be let go once it has run:
+    /// those no later node names and the trace does not return.
+    fn release_after(&self) -> &Vec<Vec<usize>> {
+        self.release_after.get_or_init(|| {
+            // The last node that reads each node's results; itself if none does.
+            let mut last: Vec<usize> = (0..self.nodes.len()).collect();
+            let mut seen: Vec<usize> = Vec::new();
+            for (index, node) in self.nodes.iter().enumerate() {
+                seen.clear();
+                node.args.iter().for_each(|a| a.node_refs(&mut seen));
+                node.kwargs.iter().for_each(|(_, a)| a.node_refs(&mut seen));
+                for &read in &seen {
+                    if read < last.len() {
+                        last[read] = last[read].max(index);
+                    }
+                }
+            }
+            let mut returned = vec![false; self.nodes.len()];
+            for reference in &self.outputs {
+                if let Ref::Node { node, .. } = reference {
+                    if let Some(flag) = returned.get_mut(*node) {
+                        *flag = true;
+                    }
+                }
+            }
+            let mut after: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
+            for (node, &at) in last.iter().enumerate() {
+                if !returned[node] {
+                    after[at].push(node);
+                }
+            }
+            after
+        })
+    }
+
+    /// The nodes in recorded order. With `release`, a node's results are
+    /// dropped after the last node that reads them, as the eager program drops
+    /// its temporaries: held to the end, a 512-token prefill of SmolLM2-135M
+    /// kept every one of 2109 results alive, so each op wrote into memory the
+    /// process had not touched yet (#505). The returned `Env` then holds only
+    /// what the trace returns; reading anything else from it is the
+    /// "not produced" error.
+    fn run_releasing<'py>(
+        &self,
+        py: Python<'py>,
+        inputs: &Bound<'py, PyAny>,
+        release: bool,
+    ) -> PyResult<Env> {
         if is_active() {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "torch._C capture: cannot replay a trace while recording -- the replay's \
@@ -2675,7 +2739,9 @@ impl PyCaptureTrace {
             env.inputs.push(value.clone().unbind());
         }
 
-        for node in &self.nodes {
+        let release_after = release.then(|| self.release_after());
+        let (mut held, mut held_peak) = (0usize, 0usize);
+        for (index, node) in self.nodes.iter().enumerate() {
             let args: PyResult<Vec<_>> = node.args.iter().map(|a| a.materialise(py, &env)).collect();
             let args = PyTuple::new(py, args?)?;
             // No dictionary for a node recorded without keywords (most of them).
@@ -2725,6 +2791,21 @@ impl PyCaptureTrace {
                 )));
             }
             env.nodes.push(slots.into_iter().map(|s| s.unbind()).collect());
+            // The arguments first: they hold the last references to what is
+            // released below.
+            drop(args);
+            drop(kwargs);
+            held += 1;
+            held_peak = held_peak.max(held);
+            if let Some(after) = release_after {
+                for &done in &after[index] {
+                    drop(std::mem::take(&mut env.nodes[done]));
+                }
+                held -= after[index].len();
+            }
+        }
+        if release {
+            REPLAY_HELD_PEAK.store(held_peak, std::sync::atomic::Ordering::Relaxed);
         }
 
         Ok(env)
@@ -2783,6 +2864,17 @@ fn capture_replay_profile<'py>(
         out.set_item(op, (calls, nanoseconds))?;
     }
     Ok(out)
+}
+
+/// The most node results the last `replay` on any thread held at once
+/// (`torch._C._capture_replay_held_peak()`, issue #505): what shows that a
+/// result is let go after its last reader instead of at the end of the call.
+static REPLAY_HELD_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[pyfunction]
+#[pyo3(name = "_capture_replay_held_peak")]
+fn capture_replay_held_peak() -> usize {
+    REPLAY_HELD_PEAK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Where a replay's time goes, by operator (issue #505): while on, `run` times
@@ -2927,6 +3019,7 @@ pub fn capture_end(py: Python<'_>, outputs: &Bound<'_, PyAny>) -> PyResult<PyCap
         unattributed_at,
         outputs: refs,
         in_place: rec.in_place,
+        release_after: std::sync::OnceLock::new(),
     })
 }
 
@@ -3164,6 +3257,7 @@ pub fn eager_backward<'py>(
         unattributed_at: rec.unattributed_at,
         outputs: vec![reference],
         in_place: false,
+        release_after: std::sync::OnceLock::new(),
     };
     // **A freed graph behind an operand (issue #144).** Walk from `output`
     // over the nodes it depends on and look at the constants they read. A
@@ -3463,6 +3557,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::guard_plan::PyGuardPlan>()?;
     m.add_function(wrap_pyfunction!(capture_active, m)?)?;
     m.add_function(wrap_pyfunction!(capture_replay_profile, m)?)?;
+    m.add_function(wrap_pyfunction!(capture_replay_held_peak, m)?)?;
     m.add_function(wrap_pyfunction!(capture_reason, m)?)?;
     m.add_function(wrap_pyfunction!(capture_begin, m)?)?;
     m.add_function(wrap_pyfunction!(capture_abandon, m)?)?;

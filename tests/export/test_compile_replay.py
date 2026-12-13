@@ -157,6 +157,46 @@ def test_the_replay_profile_names_the_operators_and_is_off_unless_asked():
     print(f"ok   compile_replay: the replay profile counts each operator's calls and time ({len(table)} kinds), and is empty while off")
 
 
+def test_a_replay_lets_a_result_go_after_its_last_reader():
+    """Issue #505. A replay used to hold every node's result until it returned, so a long
+    call (a 512-token prefill: 2109 results) wrote each one into memory it had not touched.
+    A chain of 50 adds now holds two at a time, a result read again at the end is still
+    there when it is read, and `backward` (which reads them all) still keeps them."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(0)
+    with torch.no_grad():
+        x = torch.randn(4, 4)
+        torch._C._capture_begin([x])
+        early = x * 3.0
+        y = early
+        for _ in range(50):
+            y = y + 1.0
+        out = y - early                       # `early` is read again 51 nodes later
+        trace = torch._C._capture_end([out])
+        (got,) = trace.replay([x])
+        assert torch.equal(got, out), "the replay's value changed"
+        peak = torch._C._capture_replay_held_peak()
+        assert len(trace) == 52 and peak <= 3, (len(trace), peak)
+        x2 = torch.randn(4, 4)
+        (again,) = trace.replay([x2])
+        y2 = x2 * 3.0
+        want = y2
+        for _ in range(50):
+            want = want + 1.0
+        assert torch.equal(again, want - y2), "a second replay on new input disagrees with eager"
+    a = torch.randn(3, 3, requires_grad=True)
+    torch._C._capture_begin([a])
+    loss = ((a * 2.0) + 1.0).sum()
+    trace = torch._C._capture_end([loss])
+    grads = trace.backward([a])
+    assert grads, "backward over a trace returned nothing"
+    print(f"ok   compile_replay: a replay of 52 nodes holds {peak} results at most; backward still reads all")
+
+
 def test_without_the_mode_an_in_place_operator_is_still_refused():
     got = _imports()
     if got is None:
