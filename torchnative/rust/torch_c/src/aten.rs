@@ -1860,6 +1860,14 @@ fn linear_unobserved(
     Ok(Some(out))
 }
 
+/// Is `op` one of `_aten_all_implemented()`: the set bootstrap.py's
+/// `_install_cia` calls `native`.
+fn has_native_kernel(op: &str) -> bool {
+    static NATIVE: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    NATIVE.get_or_init(|| all_implemented().into_iter().collect()).contains(op)
+}
+
 /// Hand an armed op to `torch._C._shim_cia_dispatch(phase, op, observable,
 /// *args, **kwargs)`. `observable` says whether anything below this point
 /// could see the ops a body emits (a dispatch mode, a functional tensor, a
@@ -1898,6 +1906,15 @@ fn call_cia_body(
         || crate::functional::any_live()
         || crate::functional::tls().active()
         || !subclass_dispatch_targets(py, args, kwargs).is_empty();
+    // The hook's own answers for an op with a native kernel, given here
+    // without the call. At the door it is not decomposed when nothing can
+    // observe it, whatever the hook's other conditions say (they only add
+    // reasons to decline); at the backend it never is, its kernel runs. Every
+    // eager `matmul` came through the hook twice to be told so, 2.4
+    // microseconds a call (#505).
+    if has_native_kernel(op) && (phase == "backend" || (phase == "door" && !observable)) {
+        return Ok(None);
+    }
     let mut items: Vec<Bound<'_, PyAny>> = Vec::with_capacity(args.len() + 3);
     items.push(PyString::new(py, phase).into_any());
     items.push(PyString::new(py, op).into_any());
