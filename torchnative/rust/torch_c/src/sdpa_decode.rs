@@ -105,9 +105,19 @@ const LANES: usize = 8;
 
 /// Multiply-adds (`2 * rows * kv_len * head_dim`) from which a call is split
 /// across the pool. SmolLM2-135M at batch 4 against 74 keys is 340 thousand;
-/// one sequence against a 20-key cache is 23 thousand. Not measured; the
-/// environment variable exists so the bench can sweep it without a rebuild.
-pub const DEFAULT_THREAD_MADDS: usize = 1 << 16;
+/// one sequence against a 70-key cache is 81 thousand, against 910 keys a
+/// million.
+///
+/// Measured inside a decode step, not in a loop of this call alone (issue
+/// #505, Apple M1, 4 workers): in a loop the pool's workers are still spinning
+/// when the next call arrives and a split wins from 74 thousand up (20.8
+/// against 24.3 microseconds); between two attention calls of a real step
+/// there are about 70 other operators, the workers have gone to sleep, and the
+/// same 81-thousand call cost about 53 microseconds split against about 10 on
+/// one thread (9.4% against 1.8% of the step). The hand-off to sleeping
+/// workers is about 40 microseconds, which the split repays from about a
+/// million multiply-adds (167 against 96 microseconds at 1.2 million).
+pub const DEFAULT_THREAD_MADDS: usize = 1 << 20;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static THREAD_MADDS: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_MADDS);
