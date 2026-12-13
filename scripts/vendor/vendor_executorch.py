@@ -937,6 +937,13 @@ def build_groups_bytes(desc):
     return (json.dumps(desc, indent=1) + "\n").encode()
 
 
+def lf(data):
+    """A generated C or C++ file with LF line endings. flatc.exe, torchgen and
+    XNNPACK's scripts write in text mode, so on Windows the same file comes out
+    with CRLF (fork CI run 49044268803); the manifests pin the LF bytes."""
+    return data.replace(b"\r\n", b"\n")
+
+
 def select(src, tracked, generated):
     """Return {rel: (bytes, group, upstream)} for the whole tree."""
     ns = build_variables(src)
@@ -973,7 +980,7 @@ def select(src, tracked, generated):
                 raise Refusal(f"vendor_executorch: {rel} ({group}) is not tracked at {TAG}")
             tree[rel] = ((src / rel).read_bytes(), group, rel)
     for rel, (data, upstream) in generated.items():
-        tree[rel] = (data, "generated", upstream)
+        tree[rel] = (lf(data), "generated", upstream)
 
     seeds = HEADER_SEEDS + sorted(t for t in tracked if t.startswith(XNN_RUNTIME) and t.endswith(".h")
                                   and "/test/" not in t)
@@ -1673,7 +1680,7 @@ def select_xnnpack(src, tracked, work):
                 raise Refusal(f"vendor_executorch: {rel} (group {g['name']}) is not tracked in XNNPACK")
             kind = "microkernels" if (rel in prod or g["name"] == "microkernels-prod/tables") else "sources"
             tree[rel] = ((src / rel).read_bytes(), kind, rel)
-    tree[GEN_BUILD_ID] = ((work / "build_identifier.c").read_bytes(), "generated",
+    tree[GEN_BUILD_ID] = (lf((work / "build_identifier.c").read_bytes()), "generated",
                           "generated: python scripts/generate-build-identifier.py over the sorted "
                           "PROD_MICROKERNEL_SRCS (CMakeLists.txt's custom command)")
     inputs = ["CMakeLists.txt", "tools/update-microkernels.py", "scripts/generate-build-identifier.py"]

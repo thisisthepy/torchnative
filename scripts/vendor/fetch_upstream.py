@@ -113,8 +113,14 @@ def checkout(root, name, url, commit):
     d.mkdir(parents=True)
     print(f"fetch_upstream: fetching {url} at {commit[:12]}", flush=True)
     run(["git", "init", "-q", d])
-    # autocrlf off: the manifests are sha256 of upstream's bytes, on Windows too.
+    # The manifests are sha256 of upstream's bytes, on Windows too. autocrlf off is
+    # not enough: flatbuffers and executorch carry a .gitattributes with `text=auto`,
+    # which checks out CRLF where the native ending is CRLF (fork CI run
+    # 49044268803). info/attributes outranks a tracked .gitattributes.
     run(["git", "-C", d, "config", "core.autocrlf", "false"])
+    run(["git", "-C", d, "config", "core.eol", "lf"])
+    (d / ".git" / "info").mkdir(exist_ok=True)
+    (d / ".git" / "info" / "attributes").write_text("* -text\n", encoding="utf-8", newline="\n")
     run(["git", "-C", d, "fetch", "-q", "--depth", "1", url, commit])
     run(["git", "-C", d, "checkout", "-q", "FETCH_HEAD"])
     return d
