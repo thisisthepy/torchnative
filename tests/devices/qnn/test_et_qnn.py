@@ -191,6 +191,98 @@ def test_the_environment_variable_forces_either_side_and_refuses_anything_else()
     print("ok   et_qnn: TORCHNATIVE_NPU_DELEGATE=xnnpack skips, =qnn makes a refusal an error, others are refused")
 
 
+def test_held_buffers_are_read_from_the_qualcomm_delegates_with_whether_they_start_as_zeros():
+    """The Qualcomm partitioner moves mutated buffers into its delegate, which owns their memory
+    at run time; that memory can only start as zeros, so a buffer that does not is named."""
+    from types import SimpleNamespace as NS
+
+    def module(backend, mutated, constants, state=None):
+        inner = NS(constants=constants, state_dict=state or {},
+                   graph_signature=NS(buffers_to_mutate=mutated))
+        return NS(backend_id=backend, original_module=inner)
+
+    graph_module = NS(
+        lowered_module_0=module(et_qnn.DELEGATE, {"out0": "keys", "out1": "length"},
+                                {"keys": torch.zeros(1, 2, 4, 4)}, {"length": torch.tensor([3])}),
+        lowered_module_1=module("XnnpackBackend", {"out0": "other"}, {"other": torch.ones(2)}),
+        lowered_module_2=module(et_qnn.DELEGATE, {"out0": "gone"}, {}),
+    )
+    nodes = [NS(op="get_attr", name=f"lowered_module_{i}", target=f"lowered_module_{i}") for i in range(3)]
+    nodes.append(NS(op="call_function", name="lowered_module_like", target=None))
+    held = et_qnn.held_buffers(NS(graph=NS(nodes=nodes), graph_module=graph_module))
+    assert held == {"keys": True, "length": False, "gone": False}, held
+    print("ok   et_qnn: held_buffers names the Qualcomm delegates' mutated buffers; zeros True, "
+          "a non-zero start and a missing value False, another back end's not listed")
+
+
+def test_the_half_range_rmsnorm_equals_the_plain_one_and_survives_float16():
+    """The Qualcomm HTP computes a float32 graph in float16, where the plain form's h * h is
+    infinite past |h| = 256; a decoder's hidden state reaches 19279 (SmolLM2-135M). The form
+    traced for that back end must be the same function in float32, and must still be right
+    when every operation is done in float16."""
+    from types import SimpleNamespace as NS
+
+    torch.manual_seed(0)
+    width, eps = 64, 1e-5
+    mod = NS(weight=torch.rand(width) + 0.5)
+    forward = et_device._delegable_rmsnorm_forward(mod, eps)
+    ordinary = torch.randn(1, 3, width)
+    massive = torch.randn(1, 3, width)
+    massive[0, 0, 5] = 19279.0
+    massive[0, 1, 7] = -40000.0
+    tiny = torch.randn(1, 3, width) * 1e-6
+    for name, h in (("ordinary", ordinary), ("massive", massive), ("tiny", tiny)):
+        plain = forward(h)
+        et_device._HALF_RANGE[0] = True
+        try:
+            ranged = forward(h)
+        finally:
+            et_device._HALF_RANGE[0] = False
+        assert torch.allclose(ranged, plain, rtol=2e-5, atol=1e-6), (name, float((ranged - plain).abs().max()))
+
+    # Every operation in float16, as the HTP does: the half-range form written out.
+    def in_half(h, ranged):
+        h = h.to(torch.float16)
+        w = mod.weight.to(torch.float16)
+        if ranged:
+            peak = h.abs().amax(dim=-1, keepdim=True).clamp_min(et_device._HALF_PEAK_FLOOR)
+            y = h / peak
+            var = (y * y).mean(-1, keepdim=True)
+            e = torch.tensor(eps ** 0.5, dtype=torch.float16) / peak
+            return (w * (h * (torch.rsqrt(var + e * e) / peak))).float()
+        var = (h * h).mean(-1, keepdim=True)
+        return (w * (h * torch.rsqrt(var + torch.tensor(eps, dtype=torch.float16)))).float()
+
+    want = forward(massive)
+    lost = in_half(massive, ranged=False)
+    kept = in_half(massive, ranged=True)
+    assert float((lost[0, 0] - want[0, 0]).abs().max()) > 1.0, "the plain form no longer overflows; this test's premise is gone"
+    assert torch.isfinite(kept).all()
+    assert torch.allclose(kept, want, rtol=5e-3, atol=5e-3), float((kept - want).abs().max())
+    print("ok   et_qnn: the half-range RMSNorm equals the plain one in float32 (ordinary, massive, tiny) "
+          "and stays within 5e-3 in float16 where the plain one is lost")
+
+
+def test_cartesian_prod_is_itertools_product_as_the_index_put_builder_needs():
+    """ExecuTorch's Qualcomm builder for index_put enumerates the axes an index leaves whole with
+    torch.cartesian_prod; the shim had no such function (found on the phone, 2026-12-13)."""
+    import itertools
+
+    a, b, c = torch.arange(2), torch.arange(3), torch.tensor([7, 9])
+    got = torch.cartesian_prod(a, b, c)
+    assert got.dtype == torch.int64 and tuple(got.shape) == (12, 3), (got.dtype, tuple(got.shape))
+    assert got.tolist() == [list(p) for p in itertools.product(a.tolist(), b.tolist(), c.tolist())]
+    one = torch.cartesian_prod(b)
+    assert one.tolist() == [0, 1, 2], one.tolist()
+    try:
+        torch.cartesian_prod(torch.zeros(2, 2), b)
+    except RuntimeError as exc:
+        assert "Expect a 1D vector, but got shape [2, 2]" in str(exc), str(exc)
+    else:
+        raise AssertionError("a 2-D tensor was accepted")
+    print("ok   et_qnn: torch.cartesian_prod equals itertools.product, returns one tensor as it is, refuses 2-D")
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
     failures = _skip.run_tests(tests, suite="test_et_qnn")

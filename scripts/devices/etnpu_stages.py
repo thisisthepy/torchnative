@@ -166,7 +166,10 @@ def main(argv):
         s = time.perf_counter() - t
         ids = out[0, inputs["input_ids"].shape[1]:].tolist()
         gens.append({"call": call, "seconds": round(s, 2), "tok_s": round(len(ids) / s, 2),
-                     "new_tokens": len(ids), "agrees": ids == ref["ids"]})
+                     "new_tokens": len(ids), "agrees": ids == ref["ids"],
+                     # The ids themselves only when they differ: where they part says whether
+                     # it is drift (a late token) or a defect (the first one).
+                     **({} if ids == ref["ids"] else {"ids": ids})})
         print("GENERATE", gens[-1], flush=True)
     SAMPLER.stop()
 

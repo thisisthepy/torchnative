@@ -62,6 +62,22 @@ TITLE = f"# ExecuTorch {VE.TAG} ({VE.COMMIT}) Qualcomm back end for torchnative,
 #                 CMAKE_SYSTEM_PROCESSOR matches x86_64|AMD64, else target
 #   windows/      runtime/CMakeLists.txt, the WIN32 arm of qnn_pal
 #   direct_mode/  the Hexagon DSP build
+# What this tree changes in upstream's sources: (file, upstream text, our text, why). Each
+# must match exactly once, or generation refuses. The files stay in the build cache; the
+# change lives here (owner decision 2026-12-13: fetched upstream is a build cache, the
+# repository holds our patches).
+PATCHES = (
+    (QNN + "aot/wrappers/TensorWrapper.cpp",
+     "  char* static_data_buffer = new (std::nothrow) char[bytes_]; // NOLINT\n",
+     "  // torchnative: zero-filled, see scripts/vendor/vendor_qnn.py PATCHES.\n"
+     "  char* static_data_buffer = new (std::nothrow) char[bytes_](); // NOLINT\n",
+     "QnnManager::AllocateTensor gives each mutable buffer the delegate took this memory and "
+     "nothing ever writes its initial data: the buffer is not an argument of the delegate call. "
+     "A KV cache read before it is written (every position past the current one, under the "
+     "mask) must not be NaN or infinite, and torchnative only hands the delegate buffers that "
+     "start as zeros (et_device._lower_cache), so zero-filling is their initial data."),
+)
+
 NOT_FOR_ARM_ANDROID = ("/host/", "/windows/", "/direct_mode/")
 
 README = f"""# The Qualcomm (QNN) back end of ExecuTorch (torchnative build cache)
@@ -135,6 +151,13 @@ def select(src, tracked, generated_header):
     for group, files in groups.items():
         for rel in files:
             tree[rel] = ((src / rel).read_bytes(), group, rel)
+    for rel, old, new, _why in PATCHES:
+        data, group, origin = tree[rel]
+        text = data.decode("utf-8")
+        if text.count(old) != 1:
+            raise VE.Refusal(f"vendor_qnn: the patch of {rel} matches {text.count(old)} times at "
+                             f"{VE.TAG}, not once; upstream changed, re-derive the patch")
+        tree[rel] = (text.replace(old, new).encode("utf-8"), group, origin)
     tree[GENERATED] = (VE.lf(generated_header), "generated", SCHEMA)
     tree[SCHEMA] = ((src / SCHEMA).read_bytes(), "inputs", SCHEMA)
 

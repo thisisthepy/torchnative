@@ -108,6 +108,30 @@ def test_a_static_export_of_a_module_that_index_copies_into_a_buffer_succeeds():
     print(f"ok   meta_index_put: a static export of an index_copy_ into a buffer succeeds and runs ({targets})")
 
 
+def test_the_decomposed_index_put_holds_its_indices_as_a_list():
+    """Upstream's parser hands `Tensor?[] indices` on as a list whatever the caller wrote, and
+    `_index_copy`'s decomposition writes a tuple. A back end's builder may test for the list
+    (ExecuTorch's Qualcomm one does)."""
+
+    class Cache(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("keys", torch.zeros(1, 2, 8, 4))
+
+        def forward(self, states, position):
+            self.keys.index_copy_(2, position, states)
+            return self.keys.sum(dim=2)
+
+    with torch.no_grad():
+        ep = torch.export.export(Cache().eval(), (torch.ones(1, 2, 1, 4), torch.tensor([3])), strict=False)
+    nodes = [n for n in ep.run_decompositions().graph.nodes
+             if n.op == "call_function" and "index_put" in str(n.target)]
+    assert nodes, "the decomposition no longer goes through index_put; this test needs another route"
+    for node in nodes:
+        assert isinstance(node.args[1], list), (str(node.target), type(node.args[1]).__name__)
+    print(f"ok   meta_index_put: {len(nodes)} decomposed index_put node(s) hold a list of indices")
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
     failures = _skip.run_tests(tests, suite="test_meta_index_put")

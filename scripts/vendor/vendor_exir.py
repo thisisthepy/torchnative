@@ -297,6 +297,21 @@ PATCHES = [
      "        self.per_block_dq = torch.ops.torchao.dequantize_affine.default\n",
      "        self.per_block_dq = None  # torchnative: no torchao, so no node has this target\n",
      1),
+    # The new node is `view_copy`, and upstream computes its value with
+    # `Tensor.reshape`, a view. When the argument's value is a constant fake
+    # tensor, the fake mode runs the real operator and converts the result,
+    # and converting a real *view* asks the shim for its creation meta, which
+    # the shim does not record for it (Galaxy Z Flip4, 2026-12-13: "Expected
+    # meta != nullptr"). The node's own operator gives the same shape and
+    # dtype and no view.
+    ("backends/qualcomm/_passes/expand_broadcast_tensor_shape.py",
+     '                            reshape_node.meta["val"] = reshape_node.meta["val"].reshape(\n'
+     "                                new_rank\n"
+     "                            )\n",
+     '                            reshape_node.meta["val"] = torch.ops.aten.view_copy.default(\n'
+     '                                reshape_node.meta["val"], new_rank\n'
+     "                            )\n",
+     1),
     # torchao's attribute-name helper, copied into _torchnative.py.
     *[(f"backends/qualcomm/_passes/{name}.py",
        "from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix\n",

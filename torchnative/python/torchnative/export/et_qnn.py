@@ -164,3 +164,25 @@ def delegates(lowered):
             backend = getattr(lowered.graph_module, node.target).backend_id
             counts[backend] = counts.get(backend, 0) + 1
     return counts
+
+
+def held_buffers(lowered):
+    """{buffer name: whether it starts as zeros} for the mutated buffers the Qualcomm delegates of
+    a lowered exported program took. The partitioner moves a mutated buffer into its delegate
+    (`tag_mutated_buffer`), the lowered program then no longer names it, and at run time the
+    delegate owns its memory and nothing writes initial data there (QnnManager::AllocateTensor)."""
+    import torch
+
+    held = {}
+    for node in lowered.graph.nodes:
+        if node.op != "get_attr" or not node.name.startswith("lowered_module"):
+            continue
+        module = getattr(lowered.graph_module, node.target)
+        if module.backend_id != DELEGATE:
+            continue
+        inner = module.original_module
+        start = {**inner.constants, **inner.state_dict}
+        for name in set(inner.graph_signature.buffers_to_mutate.values()):
+            value = start.get(name)
+            held[name] = value is not None and not bool(torch.any(value != 0))
+    return held

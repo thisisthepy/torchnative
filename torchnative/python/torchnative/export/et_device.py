@@ -561,7 +561,11 @@ def _lower_cache(model, forward, max_cache_len, qnn=False):
     with torch.no_grad():
         attention, rope = {}, {}
         if qnn:
-            ep = _export(model, (attention, rope), wrapped, (), sample, strict=False)
+            _HALF_RANGE[0] = True
+            try:
+                ep = _export(model, (attention, rope), wrapped, (), sample, strict=False)
+            finally:
+                _HALF_RANGE[0] = False
         else:
             ep = _export(model, (attention, rope), wrapped, (), sample, strict=False,
                          dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}})
@@ -597,12 +601,24 @@ def _lower_cache(model, forward, max_cache_len, qnn=False):
     initialized = [sig.inputs_to_buffers[n.name] for n in lowered.graph.nodes
                    if n.op == "placeholder" and n.meta.get("et_init_buffer")
                    and n.name in sig.inputs_to_buffers]
-    if not initialized or set(initialized) != mutated:
+    # Issue #21: the Qualcomm partitioner takes mutated buffers into its delegate, which then
+    # owns their memory; the lowered program no longer names them. That memory starts as zeros
+    # (scripts/vendor/vendor_qnn.py PATCHES), the only initial data it can be given.
+    held = et_qnn.held_buffers(lowered) if qnn else {}
+    if held and not mutated:
+        nonzero_start = sorted(name for name, zeros in held.items() if not zeros)
+        if nonzero_start:
+            raise ExecuTorchUnsupported(
+                f"nn.Module.to(torchnative.device.npu): the {et_qnn.DELEGATE} delegate holds the "
+                f"KV cache program's mutated buffers, whose memory starts as zeros, and "
+                f"{nonzero_start} do not start as zeros.")
+    elif not initialized or set(initialized) != mutated:
         raise ExecuTorchUnsupported(
             f"nn.Module.to(torchnative.device.npu): the KV cache program's mutated buffers "
             f"{sorted(mutated)} are not all serialised with initial data (marked: "
-            f"{sorted(initialized)}); an empty mutation set means torch.export recorded none, "
-            f"and the program would not keep the cache between calls.")
+            f"{sorted(initialized)}; held by a delegate: {sorted(held)}); an empty mutation "
+            f"set means torch.export recorded none, and the program would not keep the cache "
+            f"between calls.")
     ep = lowered = sig = node = None  # issue #443: no stage outlives its use
     hand = [edge]
     del edge
@@ -621,6 +637,8 @@ def _lower_cache(model, forward, max_cache_len, qnn=False):
         "left_outside_delegate": left,
         "method_backends": list(meta.get("backends") or []),
         "initialized_buffers": sorted(initialized),
+        # Issue #21: mutated buffers the Qualcomm delegate took; it keeps their memory.
+        "delegate_held_buffers": sorted(held),
         # Issue #21: tokens a call takes (None: 1 to max_cache_len - 1, symbolic)
         # and, for the Qualcomm lowering, the subgraphs each back end took.
         "step_tokens": 1 if qnn else None,
@@ -1031,14 +1049,37 @@ def _delegable_rmsnorm_forward(mod, eps):
     width = int(mod.weight.shape[0])
     inv_width = torch.full((1, width), 1.0 / width, dtype=torch.float32)
     eps_t = torch.tensor([eps], dtype=torch.float32)
+    eps_root_t = torch.tensor([eps ** 0.5], dtype=torch.float32)
 
     def forward(hidden_states):
         dtype = hidden_states.dtype
         h = hidden_states.to(torch.float32)
+        if _HALF_RANGE[0]:
+            # Issue #21: the Qualcomm HTP computes a float32 graph in float16, where `h * h`
+            # is infinite past |h| = 256, and one position of a decoder goes far beyond
+            # (SmolLM2-135M: 19279 after the fourth layer; Galaxy Z Flip4, 2026-12-13, the
+            # logits were wrong from four layers on). Only the mean square is taken of the
+            # vector divided by its largest magnitude, where it lies in [1/H, 1]; `h` itself
+            # is multiplied as it is, because the small elements of such a vector would fall
+            # under float16's smallest normal number once divided:
+            # h * rsqrt(mean(h^2) + eps) == h * rsqrt(mean(y^2) + eps / peak^2) / peak.
+            peak = h.abs().amax(dim=-1, keepdim=True).clamp_min(_HALF_PEAK_FLOOR)
+            y = h / peak
+            var = torch.nn.functional.linear(y * y, inv_width)
+            e = eps_root_t / peak
+            return mod.weight * (h * (torch.rsqrt(var + e * e) / peak)).to(dtype)
         var = torch.nn.functional.linear(h * h, inv_width)
         return mod.weight * (h * torch.rsqrt(var + eps_t)).to(dtype)
 
     return forward
+
+
+#: Set while a program is traced for a back end that computes in float16 (the Qualcomm HTP):
+#: the RMSNorm leaves then trace the form that stays inside float16's range.
+_HALF_RANGE = [False]
+#: Below this magnitude a vector is treated as this large, so that `sqrt(eps) / peak` and
+#: `1 / peak` stay finite in float16.
+_HALF_PEAK_FLOOR = 1e-3
 
 
 def _export(model, stats, *args, **kwargs):
