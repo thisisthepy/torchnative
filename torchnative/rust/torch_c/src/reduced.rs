@@ -125,9 +125,79 @@ unsafe fn widen_f16_into(src: &[f16], dst: *mut f32) {
 /// # Safety
 /// `dst` must be valid for `src.len()` writes of `f32`.
 unsafe fn widen_bf16_into(src: &[bf16], dst: *mut f32) {
-    for (i, v) in src.iter().enumerate() {
+    #[allow(unused_mut)]
+    let mut done = 0;
+    // x86 has no instruction that widens and shifts at once, and the loop
+    // below carries `half`'s NaN branch, which the vectoriser leaves scalar
+    // there (#510: 14 microseconds to widen the keys of one decode call on a
+    // Xeon). AArch64 keeps the plain loop, measured fastest above.
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if is_x86_feature_detected!("avx2") {
+        let bits: &[u16] = src.reinterpret_cast();
+        // SAFETY: AVX2 was just detected; `dst` holds `src.len()` floats.
+        done = widen_bf16_avx2(bits.as_ptr(), bits.len(), dst);
+    }
+    for (i, v) in src.iter().enumerate().skip(done) {
         *dst.add(i) = v.to_f32();
     }
+}
+
+/// `bfloat16 -> float32`, eight a step: zero-extend, quiet a NaN (`half` sets
+/// the top mantissa bit of one), shift 16.
+///
+/// # Safety
+/// The CPU has AVX2; `src` is valid for `n` reads and `dst` for `n` writes.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "avx2")]
+unsafe fn widen_bf16_avx2(src: *const u16, n: usize, dst: *mut f32) -> usize {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let (abs, inf, quiet) = (_mm256_set1_epi32(0x7fff), _mm256_set1_epi32(0x7f80), _mm256_set1_epi32(0x0040));
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = _mm256_cvtepu16_epi32(_mm_loadu_si128(src.add(i) as *const __m128i));
+        let is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(x, abs), inf);
+        let x = _mm256_or_si256(x, _mm256_and_si256(is_nan, quiet));
+        _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_slli_epi32::<16>(x));
+        i += 8;
+    }
+    i
+}
+
+/// `float32 -> bfloat16`, eight a step, round to nearest even, a NaN quieted:
+/// `bf16::from_f32` with its branches as selects (the NEON body's arithmetic).
+///
+/// # Safety
+/// The CPU has AVX2; `src` is valid for `n` reads and `dst` for `n` writes.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "avx2")]
+unsafe fn narrow_bf16_avx2(src: *const f32, n: usize, dst: *mut u16) -> usize {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let one = _mm256_set1_epi32(1);
+    let bias = _mm256_set1_epi32(0x7fff);
+    let abs = _mm256_set1_epi32(0x7fff_ffff);
+    let inf = _mm256_set1_epi32(0x7f80_0000);
+    let quiet = _mm256_set1_epi32(0x0040);
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = _mm256_loadu_si256(src.add(i) as *const __m256i);
+        let hi = _mm256_srli_epi32::<16>(x);
+        let round = _mm256_add_epi32(_mm256_and_si256(hi, one), bias);
+        let normal = _mm256_srli_epi32::<16>(_mm256_add_epi32(x, round));
+        let is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(x, abs), inf);
+        let y = _mm256_blendv_epi8(normal, _mm256_or_si256(hi, quiet), is_nan);
+        // Each lane is below 65536, so the unsigned saturating pack keeps it;
+        // the pack works within each half, hence the permute.
+        let packed = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi32(y, y));
+        _mm_storeu_si128(dst.add(i) as *mut __m128i, _mm256_castsi256_si128(packed));
+        i += 8;
+    }
+    i
 }
 
 /// `float32 -> float16`, round to nearest even.
@@ -185,8 +255,15 @@ unsafe fn narrow_bf16_into(src: &[f32], dst: *mut bf16) {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let d = core::slice::from_raw_parts_mut(dst, src.len());
-        d.convert_from_f32_slice(src);
+        #[allow(unused_mut)]
+        let mut done = 0;
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected; `dst` holds `src.len()` elements.
+            done = narrow_bf16_avx2(src.as_ptr(), src.len(), dst as *mut u16);
+        }
+        let d = core::slice::from_raw_parts_mut(dst.add(done), src.len() - done);
+        d.convert_from_f32_slice(&src[done..]);
     }
 }
 
