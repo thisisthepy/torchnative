@@ -34,6 +34,18 @@ either inside a `try/except ImportError` upstream already wrote, or is changed
 by a `PATCHES` entry, or is replaced by an `AUTHORED` module; `--check` and
 `tests/release/test_exir_vendor.py` hold the tree to that.
 
+Since issue #21 the closure has three more entry modules, the Qualcomm (QNN)
+back end's ahead-of-time half: `backends.qualcomm.partition.qnn_partitioner`,
+`backends.qualcomm.qnn_preprocess` and `backends.qualcomm.utils.utils` (the
+compile-spec helpers). They are Python only; the extension they call,
+`backends/qualcomm/python/PyQnnManagerAdaptor`, is compiled per Python version
+for Android from `torchnative/rust/vendor/executorch_qnn` (vendor_qnn.py) and is
+not in this tree, so off Android these modules are files nothing imports. Cut
+there: upstream's `backends/qualcomm/__init__.py` (it downloads the Qualcomm SDK
+on import and requires py-cpuinfo; an empty package stands in), its `scripts`
+package, and `_passes/seq_mse.py` with the quantizer observers behind it (they
+need torchao, and no quantized graph is lowered here).
+
 How the files are changed, in this order, and nothing else:
 
   rename   every `executorch.exir`, `executorch.backends`,
@@ -82,6 +94,10 @@ ENTRIES = [
     "executorch.exir",
     "executorch.backends.xnnpack.partition.xnnpack_partitioner",
     "executorch.backends.xnnpack.xnnpack_preprocess",
+    # Issue #21: the Qualcomm (QNN) back end's partitioner, preprocess and spec helpers.
+    "executorch.backends.qualcomm.partition.qnn_partitioner",
+    "executorch.backends.qualcomm.qnn_preprocess",
+    "executorch.backends.qualcomm.utils.utils",
 ]
 
 #: Modules the closure stops at (a module and everything under it).
@@ -97,11 +113,18 @@ CUT = (
     "executorch.exir._serialize.generated",
     "executorch.exir._serialize.padding",
     "executorch.exir._serialize.generate_program",
+    # Issue #21 (module docstring): the SDK downloader and the torchao-bound MSE search.
+    "executorch.backends.qualcomm.scripts",
+    "executorch.backends.qualcomm._passes.seq_mse",
 )
 
 #: Data files the vendored modules read (by `importlib.resources`), beside the
 #: closure's `.py` files. edge.yaml is not copied: it becomes edge.json.
-DATA = []
+DATA = [
+    # Issue #21: the schema of the Qualcomm back end's compile options, which
+    # `qc_schema_serialize` hands to the linked flatbuffers parser.
+    "backends/qualcomm/serialization/qc_compiler_spec.fbs",
+]
 
 RENAME = re.compile(r"(?<![\w.])executorch(?=\.(?:exir|backends|extension|devtools)\b)")
 
@@ -249,6 +272,129 @@ PATCHES = [
      "\n"
      "    return etrecord_refused()\n",
      1),
+    # ---------------------------------------------------------------- issue #21
+    # The Qualcomm back end. torchao: not a torchnative dependency. Without it
+    # no torchao operator can be in a graph, so the four places that name
+    # `torchao.quantize_affine` / `dequantize_affine` name nothing.
+    ("backends/qualcomm/builders/node_visitor.py",
+     "        per_block_encoding = {\n"
+     "            exir_ops.edge.torchao.quantize_affine.default,\n"
+     "            exir_ops.edge.torchao.dequantize_affine.default,\n"
+     "        }\n",
+     "        per_block_encoding = set()  # torchnative: no torchao, so no torchao operator\n",
+     1),
+    ("backends/qualcomm/_passes/qnn_pass_manager.py",
+     "        node_visitor.q_ops.add(exir_ops.edge.torchao.quantize_affine.default)\n"
+     "        node_visitor.dq_ops.add(exir_ops.edge.torchao.dequantize_affine.default)\n",
+     "        del node_visitor, exir_ops  # torchnative: no torchao, so no torchao operator to add\n",
+     1),
+    ("backends/qualcomm/partition/utils.py",
+     "        torch.ops.torchao.quantize_affine.default,\n"
+     "        torch.ops.torchao.dequantize_affine.default,\n",
+     "",
+     1),
+    ("backends/qualcomm/_passes/convert_linear_to_conv2d.py",
+     "        self.per_block_dq = torch.ops.torchao.dequantize_affine.default\n",
+     "        self.per_block_dq = None  # torchnative: no torchao, so no node has this target\n",
+     1),
+    # torchao's attribute-name helper, copied into _torchnative.py.
+    *[(f"backends/qualcomm/_passes/{name}.py",
+       "from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix\n",
+       f"from {P}._torchnative import get_new_attr_name_with_prefix\n",
+       1)
+      for name in ("convert_linear_to_conv2d", "decompose_remainder", "decompose_var",
+                   "lift_constant_scalar_operands")],
+    # SeqMSE is cut (CUT): it searches quantization encodings with torchao.
+    ("backends/qualcomm/_passes/__init__.py", "from .seq_mse import SeqMSE\n", "", 1),
+    ("backends/qualcomm/_passes/__init__.py", "    SeqMSE,\n", "", 1),
+    # tabulate again: one report table of `utils.draw_graph`'s sibling.
+    ("backends/qualcomm/utils/utils.py",
+     "from tabulate import tabulate\n",
+     "try:\n"
+     "    from tabulate import tabulate\n"
+     "except ImportError:  # torchnative: tabulate is not a dependency\n"
+     f"    from {P}._torchnative import tabulate\n",
+     1),
+    # `skip_annotation` quantizes a subgraph with torchao: guarded, by name.
+    ("backends/qualcomm/utils/utils.py",
+     "    from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e\n",
+     "    try:\n"
+     "        from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e\n"
+     "    except ImportError as exc:  # torchnative: torchao is not a dependency\n"
+     "        raise ImportError(\"skip_annotation quantizes with torchao, which torchnative does not ship\") from exc\n",
+     1),
+    # `dump_context_from_pte` reads a .pte back; the reader is torchnative's.
+    ("backends/qualcomm/utils/utils.py",
+     f"    from {P}.exir._serialize._program import deserialize_pte_binary\n",
+     f"    from {P}.exir._serialize._program import deserialize_pte_binary  # torchnative's (AUTHORED)\n",
+     1),
+    # The compile options go to flatbuffer and back through flatc upstream
+    # (`_flatc_compile`, `_flatc_decompile`, two temporary directories). Here
+    # both are the flatbuffers parser linked into torch._C, on the same schema
+    # text: `_et_flatc_json_to_binary` is `flatc --binary`, and
+    # `_et_flatc_binary_to_json` is `flatc --json --defaults-json --strict-json
+    # --raw-binary` with the buffer verified first.
+    ("backends/qualcomm/serialization/qc_schema_serialize.py",
+     "import os\nimport tempfile\n\n",
+     "\n",
+     1),
+    ("backends/qualcomm/serialization/qc_schema_serialize.py",
+     f"from {P}.exir._serialize._flatbuffer import _flatc_compile, _flatc_decompile\n",
+     "",
+     1),
+    ("backends/qualcomm/serialization/qc_schema_serialize.py",
+     "def _convert_to_flatbuffer(obj, schema: str):\n"
+     "    obj_json = json.dumps(obj, cls=_DataclassEncoder)\n"
+     "    with tempfile.TemporaryDirectory() as d:\n"
+     "        schema_path = os.path.join(d, f\"{schema}.fbs\")\n"
+     "        with open(schema_path, \"wb\") as schema_file:\n"
+     "            schema_file.write(\n"
+     "                _resources.read_binary(serialization_package, f\"{schema}.fbs\")\n"
+     "            )\n"
+     "        json_path = os.path.join(d, f\"{schema}.json\")\n"
+     "        with open(json_path, \"wb\") as json_file:\n"
+     "            json_file.write(obj_json.encode(\"ascii\"))\n"
+     "\n"
+     "        _flatc_compile(d, schema_path, json_path)\n"
+     "        output_path = os.path.join(d, f\"{schema}.bin\")\n"
+     "        with open(output_path, \"rb\") as output_file:\n"
+     "            return output_file.read()\n"
+     "\n"
+     "\n"
+     "def _convert_to_object(flatbuffers: bytes, obj_type, schema: str):\n"
+     "    with tempfile.TemporaryDirectory() as d:\n"
+     "        json_path = os.path.join(d, f\"{schema}.json\")\n"
+     "        schema_path = os.path.join(d, f\"{schema}.fbs\")\n"
+     "        bin_path = os.path.join(d, f\"{schema}.bin\")\n"
+     "        with open(schema_path, \"wb\") as schema_file:\n"
+     "            schema_file.write(\n"
+     "                _resources.read_binary(serialization_package, f\"{schema}.fbs\")\n"
+     "            )\n"
+     "        with open(bin_path, \"wb\") as bin_file:\n"
+     "            bin_file.write(flatbuffers)\n"
+     "\n"
+     "        _flatc_decompile(d, schema_path, bin_path, [\"--raw-binary\"])\n"
+     "        with open(json_path, \"rb\") as output_file:\n"
+     "            return _json_to_dataclass(json.load(output_file), obj_type)\n",
+     "def _schema_text(schema: str) -> str:\n"
+     "    return _resources.read_binary(serialization_package, f\"{schema}.fbs\").decode(\"utf-8\")\n"
+     "\n"
+     "\n"
+     "def _convert_to_flatbuffer(obj, schema: str):\n"
+     "    # torchnative: the flatbuffers parser linked into torch._C, no flatc and no file.\n"
+     "    import torch\n"
+     "\n"
+     "    obj_json = json.dumps(obj, cls=_DataclassEncoder)\n"
+     "    return bytes(torch._C._et_flatc_json_to_binary(\n"
+     "        _schema_text(schema), obj_json, f\"{schema}.fbs\", f\"{schema}.json\"))\n"
+     "\n"
+     "\n"
+     "def _convert_to_object(flatbuffers: bytes, obj_type, schema: str):\n"
+     "    import torch\n"
+     "\n"
+     "    text = torch._C._et_flatc_binary_to_json(_schema_text(schema), bytes(flatbuffers), f\"{schema}.fbs\")\n"
+     "    return _json_to_dataclass(json.loads(text), obj_type)\n",
+     1),
 ]
 
 PKG_INIT = '''"""Upstream code vendored into torchnative (see each subpackage's README.md)."""
@@ -288,6 +434,25 @@ def tabulate(rows, headers=(), tablefmt=None, **_kwargs):
     if headers:
         lines.insert(1, "  ".join("-" * w for w in width))
     return "\\n".join(lines)
+
+
+def get_new_attr_name_with_prefix(prefix):
+    """torchao 0.18.0 `torchao/quantization/pt2e/utils.py::get_new_attr_name_with_prefix`,
+    copied (issue #21: four passes of the Qualcomm back end name their new constants with it)."""
+    prefix = prefix.replace(".", "_")
+
+    def get_new_attr_name(module):
+        def get_attr_name(i):
+            return prefix + str(i)
+
+        i = 0
+        attr_name = get_attr_name(i)
+        while hasattr(module, attr_name):
+            i += 1
+            attr_name = get_attr_name(i)
+        return attr_name
+
+    return get_new_attr_name
 
 
 def _is_conv_node(n):
@@ -399,6 +564,42 @@ def legalize_graph_in_place(gm):
             node.users.clear()
             node.users.update(dict.fromkeys(users))
     return gm
+'''
+
+QNN_INIT = '''"""The Qualcomm (QNN) back end's ahead-of-time half (issue #21).
+
+Written by scripts/vendor/vendor_exir.py in place of upstream's
+`backends/qualcomm/__init__.py`, which downloads the Qualcomm AI Runtime SDK when
+it is imported and requires py-cpuinfo. Nothing is downloaded here: the Qualcomm
+libraries (libQnnHtp.so and the others) are found where the application put
+them, and a build without them says so when the back end is asked for.
+"""
+'''
+
+QNN_PYTHON_INIT = '''"""The package upstream's CMake builds `PyQnnManagerAdaptor` into (issue #21).
+
+Here it holds one module of that name, written by scripts/vendor/vendor_exir.py,
+which stands for the extension installed in `torchnative._qnn`.
+"""
+'''
+
+QNN_ADAPTOR = '''"""`PyQnnManagerAdaptor`, the Qualcomm back end's pybind11 extension (issue #21).
+
+Written by scripts/vendor/vendor_exir.py. Upstream builds the extension into this
+package; torchnative builds it for Android, once per Python version
+(scripts/vendor/build_qnn_adaptor.py), and installs it in `torchnative._qnn`, so
+that this generated tree holds no binary. Importing this module gives that
+extension itself: every `import ...python.PyQnnManagerAdaptor as PyQnnManager` of
+the tree binds the extension module. Where the extension is not installed (every
+platform but Android) the import raises ImportError, which
+`torchnative.export.et_qnn.refusal` reports as the reason.
+"""
+
+import sys
+
+from torchnative._qnn import PyQnnManagerAdaptor as _extension
+
+sys.modules[__name__] = _extension
 '''
 
 SERIALIZE_INIT = f'''"""exir's `_serialize` package, as torchnative vendors it (issue #423, R5-V).
@@ -722,6 +923,9 @@ def build(src):
         "exir/_serialize/__init__.py": SERIALIZE_INIT,
         "exir/_serialize/_program.py": SERIALIZE_PROGRAM,
         "exir/_serialize/_serialize.py": SERIALIZE_SERIALIZE,
+        "backends/qualcomm/__init__.py": QNN_INIT,
+        "backends/qualcomm/python/__init__.py": QNN_PYTHON_INIT,
+        "backends/qualcomm/python/PyQnnManagerAdaptor.py": QNN_ADAPTOR,
     }
     out = {}
     patched_paths = {p[0] for p in PATCHES}

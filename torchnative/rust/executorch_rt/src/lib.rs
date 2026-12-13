@@ -230,6 +230,16 @@ mod ffi {
             out_len: *mut usize,
             error: *mut *mut c_char,
         ) -> i32;
+        pub fn tn_et_flatc_binary_to_json(
+            schema: *const c_char,
+            schema_len: usize,
+            schema_name: *const c_char,
+            data: *const u8,
+            data_len: usize,
+            out: *mut *mut u8,
+            out_len: *mut usize,
+            error: *mut *mut c_char,
+        ) -> i32;
         pub fn tn_et_flatc_free(ptr: *mut std::ffi::c_void);
     }
 }
@@ -1000,4 +1010,55 @@ pub fn flatc_json_to_binary(schema: &str, json: &str, schema_name: &str, json_na
     }
     let code = if status == 0 { FLATC_ERROR } else { status };
     Err(local(code, during(), message))
+}
+
+/// `flatc --json --defaults-json --strict-json --raw-binary SCHEMA -- DATA`,
+/// in process (issue #21; `shim/tn_et_flatc.cpp`): the JSON text of a
+/// flatbuffer of `schema`'s root type, as exir's `_flatc_decompile` reads it.
+/// Unlike flatc's `--raw-binary` the bytes are verified against the schema
+/// first. A refusal is an [`Error`] with code [`FLATC_ERROR`].
+pub fn flatc_binary_to_json(schema: &str, data: &[u8], schema_name: &str) -> Result<String, Error> {
+    let during = || format!("flatc --json --strict-json --defaults-json {schema_name} (linked parser)");
+    let Ok(schema_c) = CString::new(schema_name) else {
+        return Err(local(FLATC_ERROR, during(), "a file name holds a NUL byte".to_string()));
+    };
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let mut out_len: usize = 0;
+    let mut error: *mut c_char = std::ptr::null_mut();
+    // SAFETY: the schema text and the bytes are valid for their lengths for
+    // the whole call; the name is NUL-terminated; the shim writes the three
+    // out-pointers and keeps no argument after it returns.
+    let status = unsafe {
+        ffi::tn_et_flatc_binary_to_json(
+            schema.as_ptr().cast(),
+            schema.len(),
+            schema_c.as_ptr(),
+            data.as_ptr(),
+            data.len(),
+            &mut out,
+            &mut out_len,
+            &mut error,
+        )
+    };
+    let text = if status == 0 && !out.is_null() {
+        // SAFETY: on success `out` holds `out_len` bytes from malloc, ours until freed.
+        Some(String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(out, out_len) }).into_owned())
+    } else {
+        None
+    };
+    let message = if error.is_null() {
+        format!("the flatbuffers shim returned status 0x{status:x} without a message")
+    } else {
+        // SAFETY: NUL-terminated, from malloc, ours until freed.
+        unsafe { CStr::from_ptr(error) }.to_string_lossy().into_owned()
+    };
+    // SAFETY: both pointers are null or malloc'd by the shim, and not used after this.
+    unsafe {
+        ffi::tn_et_flatc_free(out.cast());
+        ffi::tn_et_flatc_free(error.cast());
+    }
+    match text {
+        Some(text) => Ok(text),
+        None => Err(local(if status == 0 { FLATC_ERROR } else { status }, during(), message)),
+    }
 }
