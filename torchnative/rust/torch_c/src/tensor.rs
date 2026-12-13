@@ -4208,7 +4208,7 @@ impl PyTensorBase {
     /// representation, another layout, or a real mismatch. The caller then
     /// runs the attribute-by-attribute comparison, which is the one that
     /// decides and the one that words the failure.
-    fn _guard_same(
+    pub(crate) fn _guard_same(
         &self,
         py: Python<'_>,
         dtype: &Bound<'_, PyAny>,

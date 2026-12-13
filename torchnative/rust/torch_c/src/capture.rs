@@ -3421,6 +3421,7 @@ fn eager_missing(py: Python<'_>, output: &Bound<'_, PyAny>, generic: &str) -> Py
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCaptureValue>()?;
     m.add_class::<PyCaptureTrace>()?;
+    m.add_class::<crate::guard_plan::PyGuardPlan>()?;
     m.add_function(wrap_pyfunction!(capture_active, m)?)?;
     m.add_function(wrap_pyfunction!(capture_reason, m)?)?;
     m.add_function(wrap_pyfunction!(capture_begin, m)?)?;
