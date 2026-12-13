@@ -84,6 +84,50 @@ def test_an_in_place_trace_writes_where_the_program_wrote():
     print("ok   compile_replay: an in-place trace writes into the tensors it is given, and a view taken before the write sees it")
 
 
+def test_a_replay_hands_back_tensors_and_leaves_promotion_as_it_found_it():
+    """Issue #505: while a replay issues its nodes their results stay `TensorBase` (no
+    `Tensor.__new__` per result); what it hands back must be `torch.Tensor` all the same,
+    whether an output is a node's result, an input or an in-place receiver, and an operator
+    called after the replay, or after a replay that raised, must return `torch.Tensor` again."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(0)
+    w = torch.randn(4, 4)
+    with torch.no_grad():
+        x, cache = torch.randn(2, 4), torch.zeros(2, 4)
+        torch._C._capture_begin([x, cache], in_place=True)
+        mid = torch.mm(x, w)
+        cache.add_(mid)
+        out = torch.nn.functional.silu(mid) * 2.0
+        trace = torch._C._capture_end([out, mid, x, cache])
+        x2, cache2 = torch.randn(2, 4), torch.zeros(2, 4)
+        got_out, got_mid, got_x, got_cache = trace.replay([x2, cache2])
+        for name, value in (("node result", got_out), ("intermediate", got_mid),
+                            ("input", got_x), ("in-place receiver", got_cache)):
+            assert type(value) is torch.Tensor, (name, type(value))
+        assert got_x is x2 and got_cache is cache2
+        assert torch.equal(got_mid, torch.mm(x2, w))
+        assert torch.equal(got_out, torch.nn.functional.silu(torch.mm(x2, w)) * 2.0)
+        assert torch.equal(cache2, torch.mm(x2, w))
+        assert type(got_mid + 1) is torch.Tensor, "an operator after the replay returned a bare TensorBase"
+        try:
+            trace.replay([torch.randn(3, 4), torch.zeros(3, 4)])  # the guard refuses the shape
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("a replay with another shape was accepted")
+        try:
+            trace.replay([x2, torch.zeros(2, 5)])
+        except RuntimeError:
+            pass
+        assert type(torch.mm(x2, w)) is torch.Tensor, "promotion stayed deferred after a replay that raised"
+    print("ok   compile_replay: a replay returns torch.Tensor for a node result, an intermediate, an input and "
+          "an in-place receiver, and promotion is back after it, raised or not")
+
+
 def test_without_the_mode_an_in_place_operator_is_still_refused():
     got = _imports()
     if got is None:
