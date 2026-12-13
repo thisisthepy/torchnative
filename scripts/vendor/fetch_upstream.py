@@ -12,8 +12,10 @@
         `include_str!`). `--only runtime` is the seven trees a build with the
         `executorch` cargo feature compiles
     python scripts/vendor/fetch_upstream.py --only qnn
-        the Qualcomm AI Runtime headers (`include/QNN`) a build of the QNN back end
-        compiles against (issue #21); prints the directory. Not part of the default set
+        what a build of the QNN back end needs beyond the runtime trees (issue #21): the
+        Qualcomm AI Runtime headers (`include/QNN`) and the back end's own source tree,
+        torchnative/rust/vendor/executorch_qnn/ (vendor_qnn.py). Prints the headers'
+        directory last. Not part of the default set
 
 No upstream source is in this repository (AGENTS.md section 15.3, issue #498). The owner,
 2026-12-13, on fetching at build time: "내려받는 거는 괜찮지. 그럼 빌드 캐시잖아, 그거는.
@@ -67,6 +69,7 @@ sys.path.insert(0, str(HERE))
 
 import vendor_executorch as VE  # noqa: E402
 import vendor_exir as VX  # noqa: E402
+import vendor_qnn as VQ  # noqa: E402
 
 ET_URL = "https://github.com/pytorch/executorch"
 FB_URL = "https://github.com/google/flatbuffers"
@@ -386,15 +389,33 @@ def main():
         root = caches() / "upstream"
         if args.check:
             d = root / f"qnn-headers-{QNN_VERSION}"
+            bad = VQ.check()
+            if bad:
+                print(f"fetch_upstream: executorch_qnn does not match its manifest: {bad[0]}", file=sys.stderr)
+                return 1
             if qnn_headers_digest(d) == (QNN_HEADER_COUNT, QNN_HEADERS_SHA256):
-                print(f"fetch_upstream: the QNN headers match their pin: {d}")
+                print(f"fetch_upstream: the QNN tree matches its manifest and the QNN headers their pin: {d}")
                 return 0
             print(f"fetch_upstream: the QNN headers in {d} do not match their pin", file=sys.stderr)
             return 1
         try:
             root.mkdir(parents=True, exist_ok=True)
+            if VQ.check():
+                # The back end includes the core tree's headers, so that one comes first.
+                if any(name == "executorch" for name, _ in matches("runtime")):
+                    raise Failed("torchnative/rust/vendor/executorch does not match its manifest; run "
+                                 "fetch_upstream.py (or --only runtime) first: the QNN tree is checked against it")
+                et = checkout(root, "executorch", ET_URL, VE.COMMIT)
+                made = run([sys.executable, HERE / "vendor_qnn.py", "--source", et,
+                            "--flatc", os.environ.get("TORCHNATIVE_FLATC") or flatc(root)]).strip()
+                print(made, flush=True)
+                changed = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--",
+                                          str(VQ.DEST / VE.MANIFEST)], capture_output=True, text=True).stdout.strip()
+                if changed.startswith(("M", " M")) or VQ.check():
+                    raise Failed("the generated QNN tree does not match its tracked manifest, so this is "
+                                 f"not the pinned content: {changed or VQ.check()[:3]}")
             print(qnn_headers(root))
-        except (Failed, OSError, zipfile.BadZipFile) as e:
+        except (Failed, VE.Refusal, OSError, zipfile.BadZipFile) as e:
             print(f"fetch_upstream: refusing: {e}", file=sys.stderr)
             return 2
         return 0

@@ -241,6 +241,8 @@ cython_debug/
 !/torchnative/rust/vendor/fxdiv/MANIFEST.tsv
 /torchnative/rust/vendor/fp16/*
 !/torchnative/rust/vendor/fp16/MANIFEST.tsv
+/torchnative/rust/vendor/executorch_qnn/*
+!/torchnative/rust/vendor/executorch_qnn/MANIFEST.tsv
 /torchnative/python/torchnative/_vendor/executorch/*
 !/torchnative/python/torchnative/_vendor/executorch/MANIFEST.tsv
 
