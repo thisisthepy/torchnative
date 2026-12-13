@@ -4437,6 +4437,44 @@ fn meta_table(
             let receiver = tensor_receiver(op, args, kwargs)?;
             Ok(receiver.into_any().unbind())
         }
+        // `aten::index_put_` and `index_put` (issue #21). Upstream's meta
+        // registrations (`torch/_meta_registrations.py`: `meta_index_put_`
+        // returns `self`, `meta_index_put` returns `empty_like(self)`) read
+        // neither the indices nor the values, so neither does this. A
+        // static-shape `torch.export` of a module that writes into a buffer
+        // reaches it: transformers' `StaticCache.update` calls `index_copy_`,
+        // which upstream decomposes to `index_put_`, and with concrete shapes
+        // the fake tensor mode runs the kernel on meta tensors (with a
+        // symbolic dimension it never did, which is why the KV cache program
+        // of `.to(device.npu)` exported before this arm existed).
+        "aten.index_put_.default" => {
+            let receiver = tensor_receiver(op, args, kwargs)?;
+            Ok(receiver.into_any().unbind())
+        }
+        "aten.index_put.default" => {
+            let input = tensor_arg(op, args, kwargs, 0, "self")?;
+            meta_result(py, input.dims().to_vec(), input.tag())
+        }
+        // `aten::_safe_softmax(self, dim, dtype=None)` (issue #21): the input's
+        // shape, in `dtype` when one is given. The Qualcomm partitioner asks
+        // exir to keep this operator undecomposed, and exir then runs it on
+        // fake tensors through its `EDGE_DO_NOT_DECOMP` twin, which lands
+        // here. The dimension is checked and a non-floating result refused
+        // with the dense kernel's words (`safe_softmax_default`).
+        "aten._safe_softmax.default" => {
+            let input = tensor_arg(op, args, kwargs, 0, "self")?;
+            let dim_raw = dim_arg(args, kwargs, 1, "dim")?.ok_or_else(|| missing(op, "dim"))?;
+            let tag = dtype_arg(args, kwargs, 2, "dtype")?.unwrap_or_else(|| input.tag());
+            if !tag.is_floating_point() {
+                return Err(not_implemented(format!(
+                    "\"softmax_lastdim_kernel_impl\" not implemented for '{}'",
+                    scalar_type_name(tag)
+                )));
+            }
+            let dims = input.dims().to_vec();
+            normalise_dim(op, dim_raw, dims.len())?;
+            meta_result(py, dims, tag)
+        }
         // `aten::as_strided_`: a layout change and nothing else, so the meta
         // arm is the dense kernel itself. `restride_in_place` matches
         // `Repr::Meta` and bounds the layout by the meta storage's

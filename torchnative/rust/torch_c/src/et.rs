@@ -308,6 +308,21 @@ mod enabled {
         }
     }
 
+    /// `torch._C._et_flatc_binary_to_json(schema_text, data, schema_name="schema.fbs") -> str`
+    /// (issue #21): the JSON `flatc --json --defaults-json --strict-json
+    /// --raw-binary` writes for a flatbuffer of the schema's root type, which
+    /// is exir's `_flatc_decompile`, computed in process. The Qualcomm back
+    /// end reads its compile options back this way
+    /// (`qc_schema_serialize.flatbuffer_to_option`). The bytes are verified
+    /// against the schema first; a buffer that is not one raises
+    /// `torch._C.EtFlatcError`.
+    #[pyfunction]
+    #[pyo3(name = "_et_flatc_binary_to_json", signature = (schema_text, data, schema_name = "schema.fbs"))]
+    fn et_flatc_binary_to_json(py: Python<'_>, schema_text: &str, data: &[u8], schema_name: &str) -> PyResult<String> {
+        let (schema, bytes, sn) = (schema_text.to_owned(), data.to_vec(), schema_name.to_owned());
+        py.detach(move || rt::flatc_binary_to_json(&schema, &bytes, &sn)).map_err(|e| runtime_err(py, e))
+    }
+
     /// `torch._C._et_serialize_xnnpack(xnnpack_graph, constant_data) -> bytes`
     /// (issue #423, step R5-S1; owner 2026-11-21, "Rust로 재구현"): what
     /// `backends/xnnpack/serialization/xnnpack_graph_serialize.py::serialize_xnnpack_binary`
@@ -745,6 +760,7 @@ mod enabled {
         m.add_function(wrap_pyfunction!(et_load, m)?)?;
         m.add_function(wrap_pyfunction!(et_serialize_pte_load, m)?)?;
         m.add_function(wrap_pyfunction!(et_flatc_json_to_binary, m)?)?;
+        m.add_function(wrap_pyfunction!(et_flatc_binary_to_json, m)?)?;
         m.add_function(wrap_pyfunction!(et_serialize_xnnpack, m)?)?;
         Ok(())
     }

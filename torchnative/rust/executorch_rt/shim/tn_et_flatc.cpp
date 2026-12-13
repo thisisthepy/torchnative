@@ -52,6 +52,7 @@
 #include <string>
 
 #include "flatbuffers/idl.h"
+#include "flatbuffers/reflection.h"
 #include "flatbuffers/util.h"
 
 namespace {
@@ -147,7 +148,89 @@ int32_t convert(const char* schema, size_t schema_len, const char* schema_name,
   return 0;
 }
 
+/* `flatc --json --defaults-json --strict-json --raw-binary SCHEMA -- BIN`
+ * (issue #21): what exir's `_flatc_decompile` runs, and what the Qualcomm back
+ * end's option reader (`qc_schema_serialize.flatbuffer_to_option`) asks for.
+ * flatc's --raw-binary reads the buffer without checking it; here it is
+ * verified against the schema's root table first, so a truncated or foreign
+ * buffer is a message and never a read out of bounds. */
+int32_t convert_back(const char* schema, size_t schema_len, const char* schema_name,
+                     const uint8_t* data, size_t data_len, uint8_t** out, size_t* out_len,
+                     char** error) {
+  const std::string schema_file = name_or(schema_name, "schema.fbs");
+  const std::string schema_text(schema, schema_len);
+  if (schema_text.size() != std::strlen(schema_text.c_str())) {
+    return fail(error, "input file appears to be binary: " + schema_file);
+  }
+
+  std::lock_guard<std::mutex> lock(g_flatc_mutex);
+  NoFiles no_files;
+
+  flatbuffers::IDLOptions opts;
+  opts.strict_json = true;
+  opts.output_default_scalars_in_json = true;
+  flatbuffers::Parser parser(opts);
+  if (!parser.Parse(schema_text.c_str(), nullptr, schema_file.c_str())) {
+    return fail(error, parser.error_);
+  }
+  if (parser.root_struct_def_ == nullptr) {
+    return fail(error, "no root type set to parse binary: " + schema_file);
+  }
+  // reflection's Verify reads the root offset before it checks anything.
+  if (data_len < sizeof(flatbuffers::uoffset_t) + sizeof(flatbuffers::soffset_t)) {
+    return fail(error, "the " + std::to_string(data_len) + " bytes are not a valid buffer of " +
+                           schema_file + "'s root type: too short to hold a root table");
+  }
+  parser.Serialize();
+  const reflection::Schema* described = reflection::GetSchema(parser.builder_.GetBufferPointer());
+  const reflection::Object* root = described != nullptr ? described->root_table() : nullptr;
+  if (root == nullptr || !flatbuffers::Verify(*described, *root, data, data_len)) {
+    return fail(error, "the " + std::to_string(data_len) + " bytes are not a valid buffer of " +
+                           schema_file + "'s root type");
+  }
+  std::string text;
+  const char* refused = flatbuffers::GenText(parser, data, &text);
+  if (refused != nullptr) {
+    return fail(error, refused);
+  }
+  uint8_t* bytes = static_cast<uint8_t*>(std::malloc(text.size() + 1));
+  if (bytes == nullptr) {
+    return fail(error, "out of memory copying " + std::to_string(text.size()) + " bytes of JSON");
+  }
+  std::memcpy(bytes, text.data(), text.size());
+  bytes[text.size()] = 0;
+  *out = bytes;
+  *out_len = text.size();
+  return 0;
+}
+
 }  // namespace
+
+extern "C" int32_t tn_et_flatc_binary_to_json(const char* schema, size_t schema_len,
+                                              const char* schema_name, const uint8_t* data,
+                                              size_t data_len, uint8_t** out, size_t* out_len,
+                                              char** error) {
+  if (out == nullptr || out_len == nullptr || error == nullptr) {
+    return TN_ET_STATUS_FLATC_ERROR;
+  }
+  *out = nullptr;
+  *out_len = 0;
+  *error = nullptr;
+  if ((schema == nullptr && schema_len != 0) || (data == nullptr && data_len != 0)) {
+    return fail(error, "tn_et_flatc_binary_to_json: null input with a non-zero length");
+  }
+  static const uint8_t kNone = 0;
+  try {
+    return convert_back(schema != nullptr ? schema : "", schema_len, schema_name,
+                        data != nullptr ? data : &kNone, data_len, out, out_len, error);
+  } catch (const std::bad_alloc&) {
+    return fail(error, "out of memory inside the flatbuffers text generator");
+  } catch (const std::exception& e) {
+    return fail(error, std::string("the flatbuffers text generator threw: ") + e.what());
+  } catch (...) {
+    return fail(error, "the flatbuffers text generator threw a non-standard exception");
+  }
+}
 
 extern "C" int32_t tn_et_flatc_json_to_binary(const char* schema, size_t schema_len,
                                               const char* schema_name, const char* json,

@@ -18,7 +18,12 @@ only exir's passes are vendored, no executorch Python package in the wheel).
   executorch; it fails naming file and line.
 * `test_every_third_party_import_is_guarded`: an import of ruamel, tabulate,
   torchao, numpy or flatbuffers outside a `try` that catches ImportError would
-  make the wheel need that package; it fails naming file and line.
+  make the wheel need that package; it fails naming file and line. One
+  exception, counted: numpy under `backends/qualcomm/` (issue #21). The
+  Qualcomm lowering hands its tensors to `PyQnnManagerAdaptor` as numpy
+  arrays, so numpy is a requirement of that path and of nothing else;
+  `torchnative.export.et_qnn.refusal` names it when it is missing, and no
+  module outside that directory may import one inside it at module level.
 * `test_the_wheel_takes_the_tree_and_its_data`: pyproject's package list and
   package data must cover `torchnative._vendor.executorch` and its `edge.json`.
 
@@ -40,6 +45,7 @@ import vendor_exir  # noqa: E402
 
 TREE = vendor_exir.DEST
 THIRD_PARTY = ("ruamel", "tabulate", "torchao", "numpy", "flatbuffers")
+QUALCOMM = "backends/qualcomm/"
 
 
 def _modules():
@@ -104,21 +110,40 @@ def test_no_vendored_module_imports_executorch():
 
 
 def test_every_third_party_import_is_guarded():
-    bad, guarded = [], 0
+    bad, guarded, qualcomm_numpy = [], 0, 0
     for path in _modules():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node, name in _imports(tree):
             if name.split(".")[0] not in THIRD_PARTY:
                 continue
+            rel = path.relative_to(TREE).as_posix()
             if _guarded(tree, node):
                 guarded += 1
+            elif name.split(".")[0] == "numpy" and rel.startswith(QUALCOMM):
+                qualcomm_numpy += 1
             else:
-                bad.append(f"{path.relative_to(TREE)}:{node.lineno} {name}")
+                bad.append(f"{rel}:{node.lineno} {name}")
     assert not bad, "\n".join(bad)
+    assert qualcomm_numpy > 0, "the Qualcomm tree no longer imports numpy; drop the exception"
+    # Nothing outside the Qualcomm directory imports it when it is imported
+    # itself, so that numpy stays a requirement of that path alone.
+    reach = []
+    for path in _modules():
+        rel = path.relative_to(TREE).as_posix()
+        if rel.startswith(QUALCOMM):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            for name in ([a.name for a in node.names] if isinstance(node, ast.Import) else
+                         [node.module or ""] if isinstance(node, ast.ImportFrom) else []):
+                if ".backends.qualcomm" in name:
+                    reach.append(f"{rel}:{node.lineno} {name}")
+    assert not reach, "\n".join(reach)
     # The script patches three such imports into guarded ones; zero would mean
     # the scan saw nothing.
     assert guarded >= 3, guarded
-    print(f"ok   exir_vendor: {guarded} third-party imports, all guarded")
+    print(f"ok   exir_vendor: {guarded} third-party imports, all guarded; numpy in {qualcomm_numpy} places "
+          f"under {QUALCOMM}, which nothing outside it imports at module level")
 
 
 def test_the_wheel_takes_the_tree_and_its_data():

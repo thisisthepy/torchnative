@@ -241,6 +241,8 @@ cython_debug/
 !/torchnative/rust/vendor/fxdiv/MANIFEST.tsv
 /torchnative/rust/vendor/fp16/*
 !/torchnative/rust/vendor/fp16/MANIFEST.tsv
+/torchnative/rust/vendor/executorch_qnn/*
+!/torchnative/rust/vendor/executorch_qnn/MANIFEST.tsv
 /torchnative/python/torchnative/_vendor/executorch/*
 !/torchnative/python/torchnative/_vendor/executorch/MANIFEST.tsv
 
@@ -270,3 +272,7 @@ cython_debug/
 # temporary files: agents' scratch, gate logs, the coordinating session's
 # scripts (AGENTS.md rule 2). Delete what you put here when done.
 .scratch/
+
+# The Qualcomm back end's ahead-of-time extension (issue #21): built per Python
+# version for Android by scripts/vendor/build_qnn_adaptor.py, never committed.
+/torchnative/python/torchnative/_qnn/*.so

@@ -17048,6 +17048,32 @@ def _install_composites(module, varfns, dispatch) -> None:
     meshgrid.__module__ = "torch._C"
     setattr(varfns, "meshgrid", meshgrid)
 
+    def cartesian_prod(tensors):
+        """`torch._VF.cartesian_prod`, what `torch.cartesian_prod(*tensors)` calls.
+
+        Upstream's kernel (`aten/src/ATen/native/TensorShape.cpp`) is three
+        lines over ops this shim has: every tensor must be 1-D, one tensor is
+        returned as it is, otherwise `meshgrid(tensors, "ij")`, each grid
+        flattened, stacked on dimension 1. Reached on a phone by ExecuTorch's
+        Qualcomm builder for index_put, which enumerates the axes an index
+        leaves whole (Galaxy Z Flip4, 2026-12-13).
+        """
+        tensors = list(tensors)
+        for t in tensors:
+            if len(t.shape) != 1:
+                raise RuntimeError(
+                    f"Expect a 1D vector, but got shape {list(t.shape)}"
+                )
+        if len(tensors) == 1:
+            return tensors[0]
+        grids = meshgrid(tensors, indexing="ij")
+        flat = [dispatch("aten.reshape.default", g, [-1]) for g in grids]
+        return dispatch("aten.stack.default", flat, 1)
+
+    cartesian_prod.__name__ = cartesian_prod.__qualname__ = "cartesian_prod"
+    cartesian_prod.__module__ = "torch._C"
+    setattr(varfns, "cartesian_prod", cartesian_prod)
+
 
 def _install_behaviour(module, dispatch, transcribed, checker_source) -> None:
     """The names that have to *do* something for the import to finish.
@@ -18220,10 +18246,24 @@ def _install_behaviour(module, dispatch, transcribed, checker_source) -> None:
                 bound.append(overload)
         return chosen(bound[0]) if len(bound) == 1 else "default"
 
+    # The packets whose second argument is `Tensor?[] indices`. Upstream's
+    # argument parser turns any sequence given there into a list before a
+    # Python mode sees the call, so a traced graph holds a list whatever the
+    # caller wrote; `torch._decomp.decompositions._index_copy` writes a tuple.
+    # ExecuTorch's Qualcomm builder for index_put tests `isinstance(..., list)`
+    # (Galaxy Z Flip4, 2026-12-13: "'tuple' object has no attribute 'meta'").
+    _INDICES_PACKETS = frozenset((
+        "aten::index_put", "aten::index_put_", "aten::_unsafe_index_put",
+        "aten::index", "aten::_unsafe_index",
+    ))
+
     def _packet_callable(qualname, overloads):
         namespace, _, name = qualname.partition("::")
+        indices_list = qualname in _INDICES_PACKETS
 
         def op(*args, **kwargs):
+            if indices_list and len(args) > 1 and type(args[1]) is tuple:
+                args = (args[0], list(args[1])) + args[2:]
             overload = _packet_overload(qualname, overloads, args, kwargs)
             return dispatch(f"{namespace}.{name}.{overload or 'default'}", *args, **kwargs)
 

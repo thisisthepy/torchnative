@@ -530,7 +530,14 @@ def _cache_module(model, forward, max_cache_len):
     return _Cached()
 
 
-def _lower_cache(model, forward, max_cache_len):
+def _lower_cache(model, forward, max_cache_len, qnn=False):
+    """The KV cache program for `max_cache_len` positions.
+
+    `qnn=False`: a symbolic sequence length (1 to `max_cache_len - 1` tokens a
+    call) through the XNNPACK partitioner. `qnn=True` (issue #21): one token a
+    call with every shape static, which is what the Qualcomm HTP takes, through
+    the Qualcomm partitioner first and XNNPACK for what it leaves
+    (`et_qnn.lower`); a prefill is then one call per token."""
     import torch
 
     from torchnative._vendor.executorch import exir
@@ -548,21 +555,43 @@ def _lower_cache(model, forward, max_cache_len):
     seq = torch.export.Dim("seq", min=1, max=max_cache_len - 1)
     sample = {"input_ids": torch.zeros((1, 2), dtype=torch.long),
               "cache_position": torch.arange(2, dtype=torch.long)}
+    if qnn:
+        sample = {"input_ids": torch.zeros((1, 1), dtype=torch.long),
+                  "cache_position": torch.arange(1, dtype=torch.long)}
     with torch.no_grad():
         attention, rope = {}, {}
-        ep = _export(model, (attention, rope), wrapped, (), sample, strict=False,
-                                 dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}})
+        if qnn:
+            _HALF_RANGE[0] = True
+            try:
+                ep = _export(model, (attention, rope), wrapped, (), sample, strict=False)
+            finally:
+                _HALF_RANGE[0] = False
+        else:
+            ep = _export(model, (attention, rope), wrapped, (), sample, strict=False,
+                         dynamic_shapes={"input_ids": {1: seq}, "cache_position": {0: seq}})
     reshaped = {}
     with _shared_provenance():
-        edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
-                                                partitioner=[XnnpackPartitioner()],
-                                                compile_config=_edge_config())
+        if qnn:
+            from . import et_qnn
+
+            edge = et_qnn.lower(ep, [_delegable_shapes(reshaped)], [XnnpackPartitioner()])
+        else:
+            edge = exir.to_edge_transform_and_lower(ep, transform_passes=[_delegable_shapes(reshaped)],
+                                                    partitioner=[XnnpackPartitioner()],
+                                                    compile_config=_edge_config())
     lowered = edge.exported_program()
     delegated, left = _graph_report(lowered)
     if delegated == 0:
         raise ExecuTorchUnsupported(
             f"nn.Module.to(torchnative.device.npu): the {DELEGATE} partitioner took no part of "
             f"the KV cache program (ops left: {sorted(left)}).")
+    by_backend = None
+    if qnn:
+        by_backend = et_qnn.delegates(lowered)
+        if not by_backend.get(et_qnn.DELEGATE):
+            raise ExecuTorchUnsupported(
+                f"nn.Module.to(torchnative.device.npu): the {et_qnn.DELEGATE} partitioner took no "
+                f"part of the KV cache program (delegates: {by_backend}; ops left: {sorted(left)}).")
     sig = lowered.graph_signature
     mutated = set(sig.buffers_to_mutate.values())
     for node in lowered.graph.nodes:
@@ -572,12 +601,24 @@ def _lower_cache(model, forward, max_cache_len):
     initialized = [sig.inputs_to_buffers[n.name] for n in lowered.graph.nodes
                    if n.op == "placeholder" and n.meta.get("et_init_buffer")
                    and n.name in sig.inputs_to_buffers]
-    if not initialized or set(initialized) != mutated:
+    # Issue #21: the Qualcomm partitioner takes mutated buffers into its delegate, which then
+    # owns their memory; the lowered program no longer names them. That memory starts as zeros
+    # (scripts/vendor/vendor_qnn.py PATCHES), the only initial data it can be given.
+    held = et_qnn.held_buffers(lowered) if qnn else {}
+    if held and not mutated:
+        nonzero_start = sorted(name for name, zeros in held.items() if not zeros)
+        if nonzero_start:
+            raise ExecuTorchUnsupported(
+                f"nn.Module.to(torchnative.device.npu): the {et_qnn.DELEGATE} delegate holds the "
+                f"KV cache program's mutated buffers, whose memory starts as zeros, and "
+                f"{nonzero_start} do not start as zeros.")
+    elif not initialized or set(initialized) != mutated:
         raise ExecuTorchUnsupported(
             f"nn.Module.to(torchnative.device.npu): the KV cache program's mutated buffers "
             f"{sorted(mutated)} are not all serialised with initial data (marked: "
-            f"{sorted(initialized)}); an empty mutation set means torch.export recorded none, "
-            f"and the program would not keep the cache between calls.")
+            f"{sorted(initialized)}; held by a delegate: {sorted(held)}); an empty mutation "
+            f"set means torch.export recorded none, and the program would not keep the cache "
+            f"between calls.")
     ep = lowered = sig = node = None  # issue #443: no stage outlives its use
     hand = [edge]
     del edge
@@ -596,6 +637,12 @@ def _lower_cache(model, forward, max_cache_len):
         "left_outside_delegate": left,
         "method_backends": list(meta.get("backends") or []),
         "initialized_buffers": sorted(initialized),
+        # Issue #21: mutated buffers the Qualcomm delegate took; it keeps their memory.
+        "delegate_held_buffers": sorted(held),
+        # Issue #21: tokens a call takes (None: 1 to max_cache_len - 1, symbolic)
+        # and, for the Qualcomm lowering, the subgraphs each back end took.
+        "step_tokens": 1 if qnn else None,
+        "delegates": by_backend,
         "calls": [],
         "counters": None,
     }
@@ -755,19 +802,38 @@ class ExecuTorchForward:
             self._cache_ids = []
         if self._cache is None or start + length > self._cache_len:
             self._grow_cache(start, length)
-        logits = self._cache.method.execute([ids.contiguous(), pos.contiguous()])[0]
+        keep = bound.get("logits_to_keep", 0)
+        logits = self._run_cache(ids, pos, keep if isinstance(keep, int) else 0)
         self._cache_next = start + length
         self._cache_owner = past
         self._cache_ids.append(ids.detach().clone())
         info = self._cache.info
         info["calls"].append([length, start])
         info["counters"] = dict(self._cache.method.counters())
-        keep = bound.get("logits_to_keep", 0)
         if isinstance(keep, int) and keep > 0:
             logits = logits[:, -keep:, :]
         from transformers.modeling_outputs import CausalLMOutputWithPast
 
         return CausalLMOutputWithPast(logits=logits, past_key_values=bound.get("past_key_values"))
+
+    def _run_cache(self, ids, pos, keep=0):
+        """The cache program on `ids` at positions `pos`; the logits of every
+        token, or of the last `keep` when the caller wants no more. A program
+        with static shapes (the Qualcomm lowering, issue #21) takes one token
+        a call, so a longer input is that many calls."""
+        import torch
+
+        method = self._cache.method
+        if self._cache.info.get("step_tokens") != 1:
+            return method.execute([ids.contiguous(), pos.contiguous()])[0]
+        length = int(ids.shape[1])
+        first = length - keep if 0 < keep < length else 0
+        rows = []
+        for i in range(length):
+            row = method.execute([ids[:, i:i + 1].contiguous(), pos[i:i + 1].contiguous()])[0]
+            if i >= first:
+                rows.append(row)
+        return rows[0] if len(rows) == 1 else torch.cat(rows, dim=1)
 
     def _grow_cache(self, start, length):
         """Compile the cache program long enough for positions up to
@@ -800,14 +866,57 @@ class ExecuTorchForward:
         for lo in range(0, start, chunk):
             part = history[:, lo:lo + chunk].contiguous()
             where = torch.arange(lo, lo + part.shape[1], dtype=torch.long)
-            self._cache.method.execute([part, where])
+            self._run_cache(part, where, keep=1)
             calls += 1
         self.report.setdefault("cache_refills", []).append([start, calls])
+
+    def _lower_cache_for_this_device(self, max_cache_len):
+        """The Qualcomm HTP lowering where its back end can run (issue #21;
+        owner 2026-11-07: Qualcomm HTP after XNNPACK and Vulkan), else XNNPACK.
+
+        `report["npu_delegate"]` names the delegate the program was lowered
+        for and `report["qnn_refusal"]` why the Qualcomm one was not used: the
+        back end's own reason (`et_qnn.refusal`), or what its lowering of this
+        model raised, in which case the XNNPACK program is compiled instead
+        and a warning says so. TORCHNATIVE_NPU_DELEGATE=xnnpack skips the
+        Qualcomm lowering; =qnn makes its refusal an error."""
+        import os
+
+        from . import et_qnn
+
+        asked = os.environ.get("TORCHNATIVE_NPU_DELEGATE", "").strip().lower()
+        if asked not in ("", "qnn", "xnnpack"):
+            raise ExecuTorchUnsupported(
+                f"nn.Module.to(torchnative.device.npu): TORCHNATIVE_NPU_DELEGATE={asked!r} is not "
+                f"one of 'qnn', 'xnnpack'.")
+        why = "TORCHNATIVE_NPU_DELEGATE=xnnpack" if asked == "xnnpack" else et_qnn.refusal()
+        if why is None:
+            try:
+                program = _lower_cache(self._model, self._forward, max_cache_len, qnn=True)
+            except Exception as exc:  # noqa: BLE001 - named in the report, then XNNPACK
+                if asked == "qnn":
+                    raise
+                why = f"its lowering of this model raised {type(exc).__name__}: {str(exc)[:400]}"
+                warnings.warn(
+                    f"nn.Module.to(torchnative.device.npu): the {et_qnn.DELEGATE} lowering failed, so "
+                    f"the KV cache program runs in the {DELEGATE} (on the CPU) instead: {why}",
+                    UserWarning, stacklevel=5)
+            else:
+                self.report["npu_delegate"] = et_qnn.DELEGATE
+                self.report["qnn_refusal"] = None
+                return program
+        elif asked == "qnn":
+            raise ExecuTorchUnsupported(
+                f"nn.Module.to(torchnative.device.npu): TORCHNATIVE_NPU_DELEGATE=qnn, and the "
+                f"{et_qnn.DELEGATE} cannot run here: {why}")
+        self.report["npu_delegate"] = DELEGATE
+        self.report["qnn_refusal"] = why
+        return _lower_cache(self._model, self._forward, max_cache_len)
 
     def _compile_cache(self, max_cache_len):
         holders = [k for k, v in self._model.__dict__.items() if v is self.report]
         try:
-            program = _lower_cache(self._model, self._forward, max_cache_len)
+            program = self._lower_cache_for_this_device(max_cache_len)
         finally:
             for k in holders:
                 self._model.__dict__[k] = self.report
@@ -820,10 +929,12 @@ class ExecuTorchForward:
         if program.info["left_outside_delegate"]:
             self.report["fully_delegated"] = False
             left = ", ".join(f"{k} x{v}" for k, v in sorted(program.info["left_outside_delegate"].items()))
+            where = (f"{DELEGATE} (on the CPU)" if not program.info["delegates"] else
+                     ", ".join(f"{k} x{v}" for k, v in sorted(program.info["delegates"].items())))
             warnings.warn(
                 f"nn.Module.to(torchnative.device.npu): the KV cache program is a PARTIAL "
                 f"delegation. {program.info['delegated_subgraphs']} subgraph(s) run in the "
-                f"{DELEGATE} (on the CPU); ops left on ExecuTorch's portable kernels: {left}.",
+                f"{where}; ops left on ExecuTorch's portable kernels: {left}.",
                 UserWarning,
                 stacklevel=4,
             )
@@ -938,14 +1049,37 @@ def _delegable_rmsnorm_forward(mod, eps):
     width = int(mod.weight.shape[0])
     inv_width = torch.full((1, width), 1.0 / width, dtype=torch.float32)
     eps_t = torch.tensor([eps], dtype=torch.float32)
+    eps_root_t = torch.tensor([eps ** 0.5], dtype=torch.float32)
 
     def forward(hidden_states):
         dtype = hidden_states.dtype
         h = hidden_states.to(torch.float32)
+        if _HALF_RANGE[0]:
+            # Issue #21: the Qualcomm HTP computes a float32 graph in float16, where `h * h`
+            # is infinite past |h| = 256, and one position of a decoder goes far beyond
+            # (SmolLM2-135M: 19279 after the fourth layer; Galaxy Z Flip4, 2026-12-13, the
+            # logits were wrong from four layers on). Only the mean square is taken of the
+            # vector divided by its largest magnitude, where it lies in [1/H, 1]; `h` itself
+            # is multiplied as it is, because the small elements of such a vector would fall
+            # under float16's smallest normal number once divided:
+            # h * rsqrt(mean(h^2) + eps) == h * rsqrt(mean(y^2) + eps / peak^2) / peak.
+            peak = h.abs().amax(dim=-1, keepdim=True).clamp_min(_HALF_PEAK_FLOOR)
+            y = h / peak
+            var = torch.nn.functional.linear(y * y, inv_width)
+            e = eps_root_t / peak
+            return mod.weight * (h * (torch.rsqrt(var + e * e) / peak)).to(dtype)
         var = torch.nn.functional.linear(h * h, inv_width)
         return mod.weight * (h * torch.rsqrt(var + eps_t)).to(dtype)
 
     return forward
+
+
+#: Set while a program is traced for a back end that computes in float16 (the Qualcomm HTP):
+#: the RMSNorm leaves then trace the form that stays inside float16's range.
+_HALF_RANGE = [False]
+#: Below this magnitude a vector is treated as this large, so that `sqrt(eps) / peak` and
+#: `1 / peak` stay finite in float16.
+_HALF_PEAK_FLOOR = 1e-3
 
 
 def _export(model, stats, *args, **kwargs):

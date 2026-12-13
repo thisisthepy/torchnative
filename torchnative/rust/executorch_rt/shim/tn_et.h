@@ -192,6 +192,16 @@ int32_t tn_et_flatc_json_to_binary(const char* schema, size_t schema_len,
                                    size_t json_len, const char* json_name,
                                    uint8_t** out, size_t* out_len,
                                    char** error);
+/* Flatbuffer binary to JSON, in process (issue #21): what
+ * `flatc --json --defaults-json --strict-json --raw-binary SCHEMA.fbs -- DATA`
+ * writes, which is exir's `_flatc_decompile`, with one difference: the bytes
+ * are verified against the schema's root table first, so a buffer that is not
+ * one is refused with a message. Same contract as tn_et_flatc_json_to_binary:
+ * *out is the JSON text (*out_len bytes, a NUL after them). */
+int32_t tn_et_flatc_binary_to_json(const char* schema, size_t schema_len,
+                                   const char* schema_name, const uint8_t* data,
+                                   size_t data_len, uint8_t** out, size_t* out_len,
+                                   char** error);
 void tn_et_flatc_free(void* ptr);
 
 #ifdef __cplusplus

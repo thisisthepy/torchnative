@@ -826,6 +826,14 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_WHEEL_VERSION}"
           python -m pip install pyyaml==6.0.3
           python scripts/vendor/fetch_upstream.py --only runtime
+          # Issue #21: the Qualcomm back end's sources and the SDK's headers, into the
+          # build cache; the last line printed is the headers' directory. No Qualcomm
+          # library is fetched into the wheel: the app brings them.
+          qnn_headers="$(python scripts/vendor/fetch_upstream.py --only qnn | tail -n 1)"
+          test -f "$qnn_headers/include/QNN/QnnInterface.h"
+          echo "TORCHNATIVE_QNN_HEADERS=$qnn_headers" >> "$GITHUB_ENV"
+          python -m pip install pybind11==3.1.0
+          echo "TORCHNATIVE_PYBIND11_INCLUDE=$(python -c 'import pybind11; print(pybind11.get_include())')" >> "$GITHUB_ENV"
 
       - name: build dependencies
         run: python -m pip install --upgrade setuptools wheel packaging build
@@ -900,12 +908,28 @@ jobs:
                 cargo zigbuild --release --no-default-features \
                   --target "${{ matrix.triple }}.2.17" ;;
             # API 24 is the prefix's own ANDROID_API_LEVEL; the executorch
-            # runtime is what .to(device.npu) runs on the phone (#423).
+            # runtime is what .to(device.npu) runs on the phone (#423), with
+            # the Qualcomm back end linked in (#21; TORCHNATIVE_QNN_HEADERS).
             android-arm64-v8a)
               PYO3_CROSS=1 PYO3_CROSS_PYTHON_VERSION=3.15 \
               PYO3_CROSS_LIB_DIR="$TP/aarch64-linux-android-freethreaded/lib" \
-                cargo ndk -t arm64-v8a --platform 24 build --release --no-default-features --features executorch ;;
+                cargo ndk -t arm64-v8a --platform 24 build --release --no-default-features --features executorch-qnn ;;
           esac
+
+      # Issue #21: the Qualcomm partitioner's pybind11 extension, one per Python
+      # version, into torchnative/_qnn where the wheel's package data picks it up.
+      - name: build the Qualcomm adaptor extension
+        if: matrix.target == 'android-arm64-v8a'
+        env:
+          TP: ${{ github.workspace }}/_target-python
+        run: |
+          set -eux
+          python scripts/vendor/build_qnn_adaptor.py \
+            --qnn-headers "$TORCHNATIVE_QNN_HEADERS" --ndk "$ANDROID_NDK_HOME" \
+            --python-include "$TP/aarch64-linux-android-freethreaded/include/python3.15t" \
+            --python-lib "$TP/aarch64-linux-android-freethreaded/lib" \
+            --pybind11-include "$TORCHNATIVE_PYBIND11_INCLUDE"
+          test -f torchnative/python/torchnative/_qnn/PyQnnManagerAdaptor.cpython-315t-aarch64-linux-android.so
 
       - name: build the wheel
         run: |
