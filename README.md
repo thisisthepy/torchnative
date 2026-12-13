@@ -34,7 +34,7 @@ model.generate(...)                                # on the device
 > [!WARNING]
 > **Pre-alpha.** The operator layer agrees with upstream PyTorch numerically, real checkpoints load,
 > `transformers` imports and generates, and Android runs the built artefact. Four things are not
-> there. `torch.compile` runs on torchnative's own engine, with no Inductor and no `fullgraph=True`,
+> there. `torch.compile` runs on torchnative's own engine, with no Inductor,
 > because `abi3` blocks the frame hook upstream's needs. CUDA has never run. The Intel NPU path has only been tested against a fake device (#21). Of the
 > nine build targets, **two have never been executed anywhere** (Windows arm64, iOS device) and one
 > refuses to build (Android x86_64). Read [Status](#-status) before depending on it.
@@ -169,7 +169,8 @@ model.generate(...)    # the first call per input shape captures and compiles fo
 `torch.compile` here does not use Dynamo's frame hook (PEP 523, outside the stable ABI torchnative
 is built for). `torch.compile(model)` itself is answered by the same engine and returns upstream's
 `OptimizedModule`; the back end left unsaid is the engine's own (the captured graph run as it is),
-and `backend="inductor"`, `mode=`, `options=` and `fullgraph=True` refuse by name (#505). `torch.export` also works for getting a graph.
+`fullgraph=True` raises on a graph break as upstream does, and `backend="inductor"`, `mode=` and
+`options=` refuse by name (#505). `torch.export` also works for getting a graph.
 Moving the NPU back ends onto this path is in progress (#21); today the Apple Neural Engine back end
 still lowers at `.to()` time.
 
@@ -223,7 +224,7 @@ row, is [`docs/platform/STATUS.md`](docs/platform/STATUS.md).
 | Test-time adaptation | `Tent` on SmolLM2-135M: entropy **4.1604 → 2.9828**, revert bit-identical ([`ADAPT.md`](docs/models/ADAPT.md)) |
 | `torch.distributed` | **eleven collectives** agree with upstream gloo at world 3 and 4 ([`COLLECT2.md`](docs/distributed/COLLECT2.md)) |
 | Accelerators | Metal and Vulkan compute on the real GPU; CoreML runs on the Neural Engine; NNAPI executes on the CPU reference driver only ([`NPU2.md`](docs/graph/NPU2.md)) |
-| Not working | `torch.compile` with Inductor or `fullgraph=True` (refused by name; the frame hook is outside abi3, [`COMPILE.md`](docs/graph/COMPILE.md)), CUDA never run, Intel NPU never run on hardware |
+| Not working | `torch.compile` with Inductor (refused by name; the frame hook is outside abi3, [`COMPILE.md`](docs/graph/COMPILE.md)), CUDA never run, Intel NPU never run on hardware |
 
 <!-- DOCWATCH: count golden_ops_covered ge 302 -->
 <!-- DOCWATCH: count golden_cases_total ge 11420 -->

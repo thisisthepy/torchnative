@@ -493,16 +493,22 @@ class _CacheEntry:
 class Engine:
     """Hook-free Dynamo execution engine executing ConvertFrame without set_eval_frame."""
 
-    def __init__(self, backend=None):
+    def __init__(self, backend=None, fullgraph=False):
         _ensure_shim_ready()
-        from torch._dynamo.convert_frame import convert_frame
+        from torch._dynamo.convert_frame import convert_frame, convert_frame_assert
         from torch._dynamo.hooks import Hooks
 
         backend = _resolve_backend(backend)
 
         self.backend = backend
+        self.fullgraph = bool(fullgraph)
         self.hooks = Hooks()
-        self.cb = convert_frame(backend, self.hooks)
+        # `fullgraph=True` is upstream's `nopython`: the converter that raises where
+        # the other one would break the graph and resume (`optimize_assert`).
+        if self.fullgraph:
+            self.cb = convert_frame_assert(backend, one_graph=True)
+        else:
+            self.cb = convert_frame(backend, self.hooks)
         self._causes = None
         if hasattr(self.cb, "_inner_convert"):
             self._causes = _CauseRecorder(self.cb._inner_convert)
@@ -1154,11 +1160,11 @@ class _EngineContext:
     given the extra frame upstream's own `wrap_inline` makes for the same reason.
     """
 
-    fullgraph = False
     callback = None
 
-    def __init__(self, backend, enter_exit_hooks=()):
-        self.engine = Engine(backend)
+    def __init__(self, backend, enter_exit_hooks=(), fullgraph=False):
+        self.fullgraph = bool(fullgraph)
+        self.engine = Engine(backend, fullgraph=fullgraph)
         self.enter_exit_hooks = list(enter_exit_hooks)
         from torch._dynamo.hooks import Hooks
 
@@ -1223,7 +1229,8 @@ def torch_compile(
     chose, the engine's own (the captured graph run as it is) in the place of
     upstream's Inductor. `backend="inductor"` written out is refused by name
     (SPEC S1.4, #274), as are the arguments that only mean something to
-    Inductor or to the frame hook.
+    Inductor or to the frame hook. `fullgraph=True` is upstream's one-graph
+    converter: a graph break raises upstream's `Unsupported`.
     """
     if model is None:
 
@@ -1241,11 +1248,6 @@ def torch_compile(
     if mode is not None and options is not None:
         raise RuntimeError(
             "Either mode or options can be specified, but both can't be specified at the same time."
-        )
-    if fullgraph:
-        _refuse_compile_argument(
-            "fullgraph", fullgraph,
-            "the engine resumes a graph break and does not yet raise on one",
         )
     if mode not in (None, "default"):
         _refuse_compile_argument("mode", mode, "the modes select Inductor's optimisations")
@@ -1283,7 +1285,7 @@ def torch_compile(
 
         hooks.append(make_set_enable_dynamic(bool(dynamic)))
 
-    context = _EngineContext(backend, hooks)
+    context = _EngineContext(backend, hooks, fullgraph=fullgraph)
     if isinstance(model, nn.Module):
         from torch._dynamo.eval_frame import OptimizedModule
 

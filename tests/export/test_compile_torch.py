@@ -16,6 +16,9 @@ Now `torch.compile` is `torchnative.compile.torch_compile`:
 * the back end left unsaid is the engine's own, where upstream's is Inductor;
   `backend="inductor"` written out refuses by name (#274), as do the arguments
   that only mean something to Inductor or to the frame hook;
+* `fullgraph=True` uses upstream's one-graph converter (`convert_frame_assert`,
+  what `optimize_assert` uses), so a graph break raises upstream's `Unsupported`
+  before the function body runs;
 * `torch.__dict__["compile"]` is still upstream's function: the vendored
   `torch/__init__.py` is not edited, the name is answered by a property on the
   module's class (`bootstrap.py::_install_torch_compile`).
@@ -191,7 +194,6 @@ def test_arguments_the_engine_cannot_honour_refuse_by_name():
         return
     model, _x = _model(torch)
     for name, value in (
-        ("fullgraph", True),
         ("mode", "reduce-overhead"),
         ("options", {"triton.cudagraphs": True}),
         ("name", "artefact"),
@@ -213,7 +215,59 @@ def test_arguments_the_engine_cannot_honour_refuse_by_name():
         raise AssertionError("mode and options together were accepted")
     assert torch.compile(model, disable=True) is model
     assert type(torch.compile(model, mode="default")).__name__ == "OptimizedModule"
-    print("ok   compile_torch: fullgraph, mode, options, name, recompile_limit, isolate_recompiles, shapes_spec refuse by name")
+    print("ok   compile_torch: mode, options, name, recompile_limit, isolate_recompiles, shapes_spec refuse by name")
+
+
+def test_fullgraph_raises_upstreams_unsupported_where_the_default_breaks_the_graph():
+    torch = _imports()
+    if torch is None:
+        _skip.skip("   (skipped: no vendored torch tree)")
+        return
+    from torch._dynamo.exc import Unsupported
+
+    ran = []
+
+    def branches(x):
+        ran.append(1)
+        if x.sum() > 0:
+            return x + 1
+        return x - 1
+
+    def smooth(x):
+        return torch.relu(x) * 2 + 1
+
+    x = torch.ones(3)
+    calls = []
+    backend = _counting_backend(calls)
+    assert torch.equal(torch.compile(smooth, fullgraph=True, backend=backend)(x), smooth(x))
+    assert len(calls) == 1, calls
+    try:
+        torch.compile(branches, fullgraph=True, backend=backend)(x)
+    except Unsupported as exc:
+        assert "Data-dependent branching" in str(exc), str(exc)
+    else:
+        raise AssertionError("fullgraph=True ran a function with a data-dependent branch")
+    assert ran == [], "the function body ran although the trace refused"
+    assert len(calls) == 1, f"a partial graph reached the back end under fullgraph: {calls}"
+    # The same function without fullgraph: the graph breaks at the branch and resumes.
+    assert torch.equal(torch.compile(branches, backend=backend)(x), x + 1)
+    assert len(calls) >= 2, calls
+
+    class Branching(torch.nn.Module):
+        def forward(self, x):
+            if x.sum() > 0:
+                return x + 1
+            return x - 1
+
+    compiled = torch.compile(Branching(), fullgraph=True, backend=backend)
+    assert compiled.dynamo_ctx.fullgraph is True
+    try:
+        compiled(x)
+    except Unsupported:
+        pass
+    else:
+        raise AssertionError("fullgraph=True ran a module with a data-dependent branch")
+    print("ok   compile_torch: fullgraph=True raises upstream's Unsupported before the body runs; the default resumes")
 
 
 if __name__ == "__main__":
