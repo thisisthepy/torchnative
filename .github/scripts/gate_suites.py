@@ -352,6 +352,7 @@ SUITES = {
     "release/test_distquick.py": BOTH,
     "release/test_docrefs.py": BOTH,
     "release/test_executorch_vendor.py": BOTH,
+    "release/test_qnn_vendor.py": BOTH,
     "release/test_exir_vendor.py": BOTH,
     "release/test_ftwheel.py": BOTH,
     "release/test_layout.py": BOTH,

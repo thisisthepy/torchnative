@@ -159,6 +159,11 @@ def select(src, tracked, generated_header):
         raise VE.Refusal("vendor_qnn: the Qualcomm back end includes ExecuTorch headers that "
                          f"torchnative/rust/vendor/executorch does not have: {sorted(core_missing)}")
 
+    # Read by torchnative/rust/executorch_rt/build.rs (the `qnn` feature) with the same
+    # reader as the other trees, so only keys and flags that reader knows. The SDK's
+    # include/QNN is not a directory of this tree: build.rs adds it from
+    # TORCHNATIVE_QNN_HEADERS. The adaptor needs pybind11 and the target Python's
+    # headers and is one extension per Python version, so it is not a group here.
     desc = {
         "schema": "torchnative-build-groups/1",
         "tree": "executorch_qnn",
@@ -169,30 +174,30 @@ def select(src, tracked, generated_header):
                          "backends/qualcomm/aot/wrappers/CMakeLists.txt",
                          "backends/qualcomm/aot/python/CMakeLists.txt"],
         "evidence": "read from CMake by hand, not measured by running CMake; every source was compiled "
-                    "by hand with the NDK compiler for aarch64-linux-android (issue #21, 2026-12-13)",
+                    "by hand with the NDK compiler for aarch64-linux-android (issue #21, 2026-12-13). "
+                    "Compiles against include/QNN of the Qualcomm AI Runtime SDK, which is in the build "
+                    "cache (fetch_upstream.py --only qnn); no SDK library is linked: the back end loads "
+                    "libQnnHtp.so and libQnnSystem.so at run time",
         "targets": ["aarch64-linux-android"],
         "build_type": {"name": "Release", "flags": ["-O3"], "defines": ["NDEBUG"]},
-        "sdk": {"name": "Qualcomm AI Runtime", "include": "include/QNN",
-                "note": "the headers are in the build cache (fetch_upstream.py --only qnn); no SDK "
-                        "library is linked: the back end loads libQnnHtp.so and libQnnSystem.so at run time"},
+        # backends/qualcomm/CMakeLists.txt: qnn_logger links ${android_log}; the PAL's
+        # DynamicLoading.cpp calls dlopen.
+        "link_libraries_by_target": {"aarch64-linux-android": ["log", "dl"]},
         "groups": [
-            {"name": "qnn_backend", "cmake_target": "qnn_executorch_backend and the static libraries it links",
+            {"name": "qnn_backend", "cmake_target": "qnn_executorch_backend",
              "files": [PREFIX + s for s in sources],
-             "std": {"c++": "c++17"}, "flags": ["-fPIC", "-fvisibility=hidden"],
+             "std": {"c++": "c++17"},
+             # -frtti: QnnBackendFactory.cpp and QnnManager.cpp use dynamic_cast.
+             "flags": ["-fPIC", "-fvisibility=hidden", "-frtti"],
              "defines": ["C10_USING_CUSTOM_GENERATED_MACROS"],
              "include_dirs": [".", "..", f"../executorch/{VE.C10_ROOT}", "../flatbuffers/include",
-                              PREFIX + PAL_INCLUDE.rstrip("/"), "<sdk>/include/QNN"],
+                              PREFIX + PAL_INCLUDE.rstrip("/")],
              "link": "whole-archive: QnnExecuTorchBackend.cpp registers the backend from a static "
                      "initializer; upstream links it with executorch_target_link_options_shared_lib"},
-            {"name": "qnn_adaptor", "cmake_target": "PyQnnManagerAdaptor",
-             "files": [PREFIX + ADAPTOR],
-             "std": {"c++": "c++17"}, "flags": ["-fPIC", "-fvisibility=hidden", "-fexceptions", "-frtti"],
-             "defines": ["C10_USING_CUSTOM_GENERATED_MACROS"],
-             "include_dirs": [".", "..", f"../executorch/{VE.C10_ROOT}", "../flatbuffers/include",
-                              PREFIX + PAL_INCLUDE.rstrip("/"), "<sdk>/include/QNN",
-                              "<pybind11>/include", "<target python>/include"],
-             "note": "a pybind11 module, so one extension per Python version, not abi3"},
         ],
+        "unbuilt": {PREFIX + ADAPTOR: "PyQnnManagerAdaptor: a pybind11 module, compiled as an extension "
+                                      "of its own per Python version, with <pybind11>/include and the "
+                                      "target Python's headers; not part of torch._C"},
     }
     out = {PREFIX + rel: entry for rel, entry in tree.items()}
     out[VE.BUILD_GROUPS] = (VE.build_groups_bytes(desc), "build", "torchnative")
