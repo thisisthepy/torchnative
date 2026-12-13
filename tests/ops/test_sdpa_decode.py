@@ -311,6 +311,40 @@ def test_the_reduced_floats_take_the_kernel_and_equal_the_narrowed_float32_answe
           f"{'' if c['routed'] else ' (not routed here: general path)'} and equal the narrowed float32 answer")
 
 
+def test_report_what_a_reduced_float_decode_call_costs_on_this_machine():
+    """Issue #510, a report and not a bar: on an x86-64 runner a bfloat16 decode call still cost
+    155 microseconds after it was routed to the kernel (Gemstone run 49113779445), on an M1 it
+    costs 27. This prints, for the machine the gate runs on, the call in each dtype and the
+    conversions around the kernel on their own, so the log of any CI job says which part it is."""
+    import time
+
+    to = lambda t, dtype: _C._aten_dispatch("aten._to_copy.default", t, dtype=dtype)
+
+    def micros(fn, reps=200):
+        for _ in range(20):
+            fn()
+        best = float("inf")
+        for _ in range(5):
+            t = time.perf_counter()
+            for _ in range(reps):
+                fn()
+            best = min(best, (time.perf_counter() - t) / reps)
+        return best * 1e6
+
+    cc = _case((1, 9, 9, 1, 75, 64), mask_kind="11ls")
+    rows = []
+    for name, dtype in (("float32", _C.float32), ("bfloat16", _C.bfloat16), ("float16", _C.float16)):
+        q, k, v, mask = (to(cc[key], dtype) for key in ("q", "k", "v", "mt"))
+        n, _ = _taken(lambda: _sdpa(q, k, v, mask))
+        call = micros(lambda: _sdpa(q, k, v, mask))
+        widen = micros(lambda: to(k, _C.float32)) if name != "float32" else 0.0
+        narrow = micros(lambda: to(cc["q"], dtype)) if name != "float32" else 0.0
+        rows.append(f"{name}: call {call:.1f} us (kernel calls {n}), widen key {widen:.1f} us, narrow a row {narrow:.1f} us")
+        assert call > 0
+    import platform
+    print(f"    sdpa_decode: decode call at 9 heads, 75 cached, on {platform.machine()}: " + "; ".join(rows))
+
+
 # --- agreement ----------------------------------------------------------------
 
 
