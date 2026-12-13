@@ -285,6 +285,32 @@ def test_the_decode_shape_takes_the_kernel_exactly_when_claimed():
           f"{'once each' if c['routed'] else 'never (not routed)'}, {len(not_claimed)} others never")
 
 
+def test_the_reduced_floats_take_the_kernel_and_equal_the_narrowed_float32_answer():
+    """Issue #510. The general path computes bfloat16 and float16 in float32 and narrows the
+    result; through the kernel the same holds, so the answer is the float32 kernel's answer on
+    the widened operands, narrowed, bit for bit. Before, these dtypes never took the kernel."""
+    c = _counters()
+    to = lambda t, dtype: _C._aten_dispatch("aten._to_copy.default", t, dtype=dtype)
+    for name, dtype in (("bfloat16", _C.bfloat16), ("float16", _C.float16)):
+        for shape, mask_kind in (((4, 9, 3, 1, 74, 64), None), ((1, 9, 3, 1, 30, 64), None),
+                                 ((1, 9, 3, 4, 300, 64), "11ls")):
+            cc = _case(shape, mask_kind=mask_kind)
+            q, k, v = (to(cc[key], dtype) for key in ("q", "k", "v"))
+            masks = [None] if mask_kind is None else [cc["mt"], to(cc["mt"], dtype)]
+            for mask in masks:
+                n, pair = _taken(lambda: _sdpa(q, k, v, mask))
+                want = 1 if c["routed"] else 0
+                assert n == want, f"{name} {shape}: {n} kernel calls, wanted {want}"
+                got = pair[0]
+                assert str(got.dtype) == f"torch.{name}", (name, str(got.dtype))
+                wide_mask = None if mask is None else to(mask, _C.float32)
+                ref = to(_sdpa(to(q, _C.float32), to(k, _C.float32), to(v, _C.float32), wide_mask)[0], dtype)
+                assert _bits(_flat(to(got, _C.float32))) == _bits(_flat(to(ref, _C.float32))), (
+                    f"{name} {shape} mask={mask_kind}: not the narrowed float32 answer")
+    print("    sdpa_decode: bfloat16 and float16 take the kernel"
+          f"{'' if c['routed'] else ' (not routed here: general path)'} and equal the narrowed float32 answer")
+
+
 # --- agreement ----------------------------------------------------------------
 
 

@@ -10509,12 +10509,50 @@ fn sdpa_flash_cpu(
 
     let widen = |t: &Tensor| t.fast_to(acc).and_then(|t| t.contiguous());
     let q = widen(query.tensor()?).map_err(|e| candle_err(OP, e))?;
-    let k = repeat_kv_heads(OP, &widen(key.tensor()?).map_err(|e| candle_err(OP, e))?, q.dims()[1])?;
-    let v = repeat_kv_heads(
-        OP,
-        &widen(value.tensor()?).map_err(|e| candle_err(OP, e))?,
-        q.dims()[1],
-    )?;
+    let k_wide = widen(key.tensor()?).map_err(|e| candle_err(OP, e))?;
+    let v_wide = widen(value.tensor()?).map_err(|e| candle_err(OP, e))?;
+
+    // The same decode kernel for `bfloat16` and `float16` (issue #510): the
+    // general path below also computes in `float32` and narrows the result, so
+    // the widened operands are this kernel's input as they are, and what it
+    // saves is the repeated key and value heads and the seven tensor ops. On
+    // an x86-64 runner the general path cost 154 microseconds a call at the
+    // decode shape of SmolLM2-135M in bfloat16 against under 27 for float32
+    // (LogitAI/Gemstone run 49083974398), 30 calls a token. A mask is taken
+    // when it is `float32` or the query's dtype, the two upstream accepts.
+    if storage != acc && acc == candle_core::DType::F32 && !crate::flash::reference_enabled() {
+        let mask_wide = match attn_mask.as_ref() {
+            Some(mask) => {
+                let m = mask.tensor()?;
+                if m.dtype() == acc || m.dtype() == storage {
+                    Some(Some(widen(m).map_err(|e| candle_err(OP, e))?))
+                } else {
+                    None
+                }
+            }
+            None => Some(None),
+        };
+        if let Some(mask_wide) = mask_wide {
+            let scale0 = scale.unwrap_or_else(|| 1.0 / (q.dims()[3].max(1) as f64).sqrt());
+            if let Some(attended) =
+                crate::sdpa_decode::try_attend(&q, &k_wide, &v_wide, mask_wide.as_ref(), scale0, is_causal)
+            {
+                let q0 = query.tensor()?;
+                let (out, logsumexp) = attended
+                    .and_then(|(out, logsumexp)| Ok((out.fast_to(storage)?, logsumexp)))
+                    .and_then(|(out, logsumexp)| relay_flash_layout(out, logsumexp, q0))
+                    .map_err(|e| candle_err(OP, e))?;
+                let pair = [
+                    crate::tensor::promote(py, finish(py, out, tag)?)?,
+                    crate::tensor::promote(py, finish(py, logsumexp, acc_tag)?)?,
+                ];
+                return Ok(PyTuple::new(py, pair)?.into_any().unbind());
+            }
+        }
+    }
+
+    let k = repeat_kv_heads(OP, &k_wide, q.dims()[1])?;
+    let v = repeat_kv_heads(OP, &v_wide, q.dims()[1])?;
 
     let head_dim = q.dims()[3];
     let scale = scale.unwrap_or_else(|| 1.0 / (head_dim as f64).sqrt());
