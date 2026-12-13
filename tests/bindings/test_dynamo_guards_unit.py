@@ -633,6 +633,46 @@ def run_dict_relational_clone_tests():
     assert r_kw.check({"param": 999}) is False
 
 
+def run_tensor_fast_tests():
+    # `TensorBase._guard_same` (issue #505): one call for what TENSOR_MATCH compares.
+    t = torch.randn(2, 3)
+    sizes, strides = tuple(t.size()), tuple(t.stride())
+    cpu = t.device
+    assert t._guard_same(torch.float32, cpu, False, sizes, strides) is True
+    assert t._guard_same(torch.float32, cpu, False, (None, 3), (None, None)) is True
+    assert t._guard_same(torch.float64, cpu, False, sizes, strides) is False
+    assert t._guard_same(torch.float32, cpu, True, sizes, strides) is False
+    assert t._guard_same(torch.float32, cpu, False, (2, 4), strides) is False
+    assert t._guard_same(torch.float32, cpu, False, (2, 3, 1), strides) is False
+    assert t._guard_same(torch.float32, cpu, False, sizes, (1, 2)) is False
+    assert t._guard_same(torch.float32, "cpu", False, sizes, strides) is False  # not a device: not established
+    assert t._guard_same(torch.float32, torch.device("meta"), False, sizes, strides) is False
+    assert t.t()._guard_same(torch.float32, cpu, False, (3, 2), (1, 3)) is True
+    assert t.t()._guard_same(torch.float32, cpu, False, (3, 2), (2, 1)) is False
+
+    # The guard arms the one call, and with it disarmed gives the same verdict on every case.
+    r = gm.RootGuardManager()
+    r.add_tensor_match_guard(t, [2, 3], list(t.stride()), "x", ["tensor match"], None, type(t), None)
+    (guard,) = r.get_leaf_guards()
+    assert r.check(t) is True
+    assert guard._fast is not None and guard._fast is not gm._UNSET, "the one-call comparison was not armed"
+    cases = [t, torch.randn(2, 3), t.to(torch.float64), t.clone().requires_grad_(True), t.unsqueeze(0),
+             torch.randn(2, 4), torch.randn(3, 2).t(), torch.nn.Parameter(torch.randn(2, 3)), 5, None]
+    fast = [r.check(c) for c in cases]
+    guard._fast = None
+    slow = [r.check(c) for c in cases]
+    assert fast == slow, (fast, slow)
+    assert fast[:2] == [True, True] and not any(fast[2:]), fast
+
+    # A size left dynamic stays a wildcard through the one call.
+    r2 = gm.RootGuardManager()
+    r2.add_tensor_match_guard(t, [None, 3], [None, 1], "y", ["tensor match"], None, type(t), None)
+    assert r2.check(torch.randn(5, 3)) is True
+    assert r2.check(torch.randn(5, 4)) is False
+
+    print(json.dumps({"status": "ok"}))
+
+
 def run_type_dict_tests():
     # Issue #255: `type(self.config).__mro__[1].__dict__['attribute_map']`, the
     # chain Dynamo builds when it reads a class attribute through an instance
@@ -715,6 +755,8 @@ elif test_target == "dict_relational":
     run_dict_relational_clone_tests()
 elif test_target == "type_dict":
     run_type_dict_tests()
+elif test_target == "tensor_fast":
+    run_tensor_fast_tests()
 else:
     raise ValueError(f"Unknown test target: {test_target}")
 
@@ -778,8 +820,14 @@ def test_a_type_dict_guard_passes_on_the_frame_it_was_built_from():
     _run_unit_subprocess("type_dict")
 
 
+def test_the_one_call_tensor_comparison_agrees_with_the_attribute_by_attribute_one():
+    """`TensorBase._guard_same` answers True only on a full match, and TENSOR_MATCH with and without it agree (#505)."""
+    _run_unit_subprocess("tensor_fast")
+
+
 def _main():
     tests = [
+        ("test_the_one_call_tensor_comparison_agrees_with_the_attribute_by_attribute_one", test_the_one_call_tensor_comparison_agrees_with_the_attribute_by_attribute_one),
         ("test_every_leaf_guard_kind_passes_and_fails_with_verbose_diagnostics", test_every_leaf_guard_kind_passes_and_fails_with_verbose_diagnostics),
         ("test_every_accessor_kind_navigates_and_guards_child_values", test_every_accessor_kind_navigates_and_guards_child_values),
         ("test_dict_guard_manager_relational_guards_epilogue_and_clone", test_dict_guard_manager_relational_guards_epilogue_and_clone),

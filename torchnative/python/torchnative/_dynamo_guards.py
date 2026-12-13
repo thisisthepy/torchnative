@@ -490,7 +490,12 @@ def _tls_dispatch_state():
         return None
 
 
+_UNSET = object()
+
+
 class TENSOR_MATCH(LeafGuard):
+    _fast = _UNSET
+
     def __init__(self, root, value, sizes, strides, name, vcp, us, ptype, dispatch_keys):
         super().__init__(root, vcp, us)
         self._name = name
@@ -532,7 +537,27 @@ class TENSOR_MATCH(LeafGuard):
                     return f"tensor '{self._name}' stride mismatch at index {i}. expected {k}, actual {v.stride(i)}"
         return None
 
+    def _fast_arguments(self):
+        """What `TensorBase._guard_same` compares in one call (issue #505), or `None`.
+
+        Only for a strided tensor on a shim that has the method. `_fail` stays the
+        comparison that decides: the one call can only say "all of it matches".
+        """
+        try:
+            import torch
+            if self._layout is not torch.strided or not hasattr(self._pt, "_guard_same"):
+                return None
+            return (self._dtype, self._dev, bool(self._rg), tuple(self._sizes), tuple(self._strides))
+        except Exception:
+            return None
+
     def check_nopybind(self, v):
+        if type(v) is self._pt:
+            fast = self._fast
+            if fast is _UNSET:
+                fast = self._fast = self._fast_arguments()
+            if fast is not None and v._guard_same(*fast):
+                return True
         return self._fail(v) is None
 
     def check_verbose(self, v):
@@ -1030,7 +1055,23 @@ class GuardManager:
         return True
 
     def _check(self, v):
-        return self._check_leaf(v) and self._check_acc(v)
+        # `_check_leaf(v) and _check_acc(v)` written out (issue #505): a decode step's
+        # tree has about 2,630 managers, and four helper calls a manager were a
+        # measurable part of the 2.3 ms a token the tree cost.
+        for g in self._leaf:
+            if not g.check_nopybind(v):
+                self._fail += 1
+                return False
+        for a in self._acc:
+            try:
+                x = a.get(v)
+            except Exception:
+                self._fail += 1
+                return False
+            if not a._mgr._check(x):
+                self._fail += 1
+                return False
+        return True
 
     def _verbose(self, v):
         n = 0

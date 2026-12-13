@@ -4198,6 +4198,55 @@ impl PyTensorBase {
         self.requires_grad_flag() || self.has_from_op()
     }
 
+    /// `TENSOR_MATCH`'s whole comparison in one call (issue #505): `True` when
+    /// this is a dense strided tensor whose dtype, device, `requires_grad`,
+    /// sizes and strides are the ones given (`None` in a size or stride matches
+    /// anything). Dynamo's guard asked for each of them through its own Python
+    /// attribute, about a dozen calls a tensor and 366 tensors a decode step.
+    ///
+    /// **`False` is not a verdict.** It means "not established here": another
+    /// representation, another layout, or a real mismatch. The caller then
+    /// runs the attribute-by-attribute comparison, which is the one that
+    /// decides and the one that words the failure.
+    fn _guard_same(
+        &self,
+        py: Python<'_>,
+        dtype: &Bound<'_, PyAny>,
+        device: &Bound<'_, PyAny>,
+        requires_grad: bool,
+        sizes: &Bound<'_, PyTuple>,
+        strides: &Bound<'_, PyTuple>,
+    ) -> PyResult<bool> {
+        let Repr::Dense(tensor) = &self.inner else {
+            return Ok(false);
+        };
+        if self._layout_name() != "strided"
+            || self.requires_grad() != requires_grad
+            || !crate::dtype::interned(py, self.tag)?.bind(py).is(dtype)
+        {
+            return Ok(false);
+        }
+        let Ok(wanted) = device.cast::<PyDevice>() else {
+            return Ok(false);
+        };
+        let (wanted, mine) = (wanted.borrow(), PyDevice::from_candle(tensor.device()));
+        if wanted.kind != mine.kind || wanted.index != mine.index {
+            return Ok(false);
+        }
+        let same = |have: &[usize], want: &Bound<'_, PyTuple>| -> PyResult<bool> {
+            if have.len() != want.len() {
+                return Ok(false);
+            }
+            for (have, want) in have.iter().zip(want.iter()) {
+                if !want.is_none() && want.extract::<usize>().ok() != Some(*have) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        Ok(same(tensor.dims(), sizes)? && same(tensor.layout().stride(), strides)?)
+    }
+
     /// `t.requires_grad = True`, and the one rule the flag has.
     ///
     /// The flag is inert (no graph is built from it), but "inert" says nothing
