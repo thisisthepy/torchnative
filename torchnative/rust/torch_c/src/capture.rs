@@ -2458,10 +2458,18 @@ impl PyCaptureTrace {
         py: Python<'py>,
         inputs: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let env = self.run(py, inputs)?;
+        // Issue #505: intermediate results stay `TensorBase` while the nodes
+        // run (see `tensor::DeferPromotion`); what is handed back is promoted
+        // here. An input, a constant or an in-place node's receiver is already
+        // the caller's own object and `promote_now` leaves it as it is.
+        let env = {
+            let _deferred = crate::tensor::DeferPromotion::begin();
+            self.run(py, inputs)?
+        };
         let mut out = Vec::with_capacity(self.outputs.len());
         for reference in &self.outputs {
-            out.push(env.get(py, *reference)?);
+            let value = env.get(py, *reference)?.unbind();
+            out.push(crate::tensor::promote_now(py, value)?.into_bound(py));
         }
         PyTuple::new(py, out)
     }
@@ -2670,12 +2678,18 @@ impl PyCaptureTrace {
         for node in &self.nodes {
             let args: PyResult<Vec<_>> = node.args.iter().map(|a| a.materialise(py, &env)).collect();
             let args = PyTuple::new(py, args?)?;
-            let kwargs = PyDict::new(py);
-            for (name, arg) in &node.kwargs {
-                kwargs.set_item(name, arg.materialise(py, &env)?)?;
-            }
+            // No dictionary for a node recorded without keywords (most of them).
+            let kwargs = if node.kwargs.is_empty() {
+                None
+            } else {
+                let kwargs = PyDict::new(py);
+                for (name, arg) in &node.kwargs {
+                    kwargs.set_item(name, arg.materialise(py, &env)?)?;
+                }
+                Some(kwargs)
+            };
             let produced =
-                crate::aten::aten_dispatch(py, &node.op, &args, Some(&kwargs))?.into_bound(py);
+                crate::aten::aten_dispatch(py, &node.op, &args, kwargs.as_ref())?.into_bound(py);
             let slots = match sequence_items(&produced) {
                 Some(items) if node.sequence => items,
                 None if !node.sequence => vec![produced],

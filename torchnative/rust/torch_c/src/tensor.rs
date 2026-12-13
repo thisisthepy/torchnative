@@ -2701,6 +2701,39 @@ fn refuse_set_with_functional(
 }
 
 pub fn promote(py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    if PROMOTION_DEFERRED.with(|flag| flag.get()) {
+        return Ok(value);
+    }
+    promote_now(py, value)
+}
+
+thread_local! {
+    /// Set while `CaptureTrace.replay` issues its nodes (issue #505): a value
+    /// that only the next node reads does not need to be a `torch.Tensor`, and
+    /// making it one is a Python call per result (`Tensor.__new__`), 2,131 of
+    /// them in one decode step of SmolLM2-135M. The replay promotes what it
+    /// hands back (`promote_now`); nothing else ever sees the others.
+    static PROMOTION_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Defers `promote` on this thread until the guard is dropped. Nests: the
+/// guard restores what it found.
+pub struct DeferPromotion(bool);
+
+impl DeferPromotion {
+    pub fn begin() -> Self {
+        DeferPromotion(PROMOTION_DEFERRED.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for DeferPromotion {
+    fn drop(&mut self) {
+        PROMOTION_DEFERRED.with(|flag| flag.set(self.0));
+    }
+}
+
+/// `promote`, whatever `DeferPromotion` says.
+pub fn promote_now(py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
     let cls = match TENSOR_CLASS.get() {
         Some(cls) => cls,
         None => return Ok(value),
