@@ -29725,16 +29725,25 @@ def f(x):
     return x * 2 + 1
 
 
+# `torch.compile` is torchnative's engine (#505): it never installs a frame
+# hook, so it compiles while the guard below still refuses. The back end
+# counts its calls, because a right answer alone is what an eager run gives too.
+graphs = []
+
+
+def backend(gm, example_inputs):
+    graphs.append(1)
+    return gm.forward
+
+
 try:
-    torch.compile(f)(torch.ones(3))
-    out["compile"] = "RETURNED -- no exception"
+    out["compile"] = torch.compile(f, backend=backend)(torch.ones(3)).tolist()
+    out["graphs"] = len(graphs)
 except Exception as exc:
     out["compile"] = type(exc).__name__ + ": " + str(exc)
 
-# The guard itself, reached directly. `torch.compile` still dies earlier on
-# unrelated missing symbols, so asserting only the user-facing path would not
-# test this guard at all -- and it is the guard that stops a future stub from
-# turning compilation into a silent eager fallback.
+# The guard itself, reached directly: it is what stops a future stub from
+# turning upstream's own frame-hook path into a silent eager fallback.
 try:
     torch._C._dynamo.eval_frame.set_eval_frame(lambda *a, **k: None)
     out["install"] = "RETURNED -- no exception"
@@ -29763,11 +29772,10 @@ print(json.dumps(out))
 """
 
 
-def test_torch_compile_refuses_by_name_without_breaking_transformers():
-    """docs/graph/COMPILE.md's §5.1 refusal, and the carve-out that keeps it usable.
+def test_the_frame_hook_refuses_by_name_without_breaking_transformers_or_torch_compile():
+    """docs/graph/COMPILE.md's §5.1 refusal, and the carve-outs that keep it usable.
 
-    Two assertions, and the second is the one that matters. `torch.compile`
-    refusing is easy; refusing *only* when something tries to install a hook is
+    The frame hook refusing is easy; refusing *only* when something tries to install a hook is
     the part a later tightening could silently break, because `callback is
     None` is the uninstall spelling `torch/_dynamo/__init__.py` uses on an
     ordinary `import transformers`. Without the import assertion, the guard
@@ -29800,13 +29808,12 @@ def test_torch_compile_refuses_by_name_without_breaking_transformers():
     assert "abi3" in r["install"], r["install"]
     assert "torch.export" in r["install"], r["install"]
 
-    # And the user-facing path, which today still stops earlier on unrelated
-    # missing symbols. Asserted only as "raises", because pinning *which*
-    # symbol would make this test a tripwire on unrelated stubbing work. What
-    # matters is that it does not silently return a compiled-looking function:
-    # docs/graph/COMPILE.md measured that outcome with five stubs in place, and the
-    # guard above is why it can no longer happen.
-    assert r["compile"] != "RETURNED -- no exception", r["compile"]
+    # And the user-facing path (#505): `torch.compile` is answered by
+    # torchnative's engine, which needs no hook. What matters is still that it
+    # does not silently return a compiled-looking function, so the back end
+    # must have been handed a graph, not only the right numbers returned.
+    assert r["compile"] == [3.0, 3.0, 3.0], r["compile"]
+    assert r["graphs"] == 1, r
 
     assert r["uninstall"] == "ok", r["uninstall"]
     assert r["transformers"] == "ok", r["transformers"]

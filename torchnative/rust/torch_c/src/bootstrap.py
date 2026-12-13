@@ -18428,6 +18428,7 @@ def _install_behaviour(module, dispatch, transcribed, checker_source) -> None:
     _install_default_generator(module)
     _install_mps_backend(module)
     _install_event(module)
+    _install_torch_compile()
     _install_backend_flag_toggles(module)
     _install_functionality_to_backend_keys(module)
     _install_dispatch_key_set(module)
@@ -24302,6 +24303,40 @@ def _install_mps_backend(module) -> None:
     _mps_get_default_generator.__qualname__ = "_mps_get_default_generator"
     _mps_get_default_generator.__module__ = "torch._C"
     module._mps_get_default_generator = _mps_get_default_generator
+
+
+def _install_torch_compile() -> None:
+    """`torch.compile` is torchnative's engine (issue #505, owner 2026-11-08).
+
+    Upstream's `torch.compile` drives Dynamo through CPython's frame-evaluation
+    hook (PEP 523), which an abi3 extension cannot set, and it refuses outright
+    on Python 3.15. torchnative has its own engine for the same job
+    (`torchnative.compile`), so the name is answered by that engine.
+
+    The vendored `torch/__init__.py` is upstream's file unchanged, and it binds
+    `compile` after `torch._C` is imported, so nothing set here in the module's
+    dict would survive. A data descriptor on the module's class does: attribute
+    lookup asks the class before the instance dict. `torch.__dict__["compile"]`
+    stays upstream's function.
+
+    Without `torchnative.compile` on the path (the shim alone) the property
+    answers with upstream's function, which refuses as it did before.
+    """
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None or type(torch_mod) is not types.ModuleType:
+        return
+
+    class _TorchModule(types.ModuleType):
+        @property
+        def compile(self):
+            try:
+                from torchnative.compile import torch_compile
+            except ImportError:
+                return self.__dict__["compile"]
+            return torch_compile
+
+    _TorchModule.__name__ = _TorchModule.__qualname__ = "module"
+    torch_mod.__class__ = _TorchModule
 
 
 def _install_event(module) -> None:

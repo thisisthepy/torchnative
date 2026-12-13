@@ -34,8 +34,8 @@ model.generate(...)                                # on the device
 > [!WARNING]
 > **Pre-alpha.** The operator layer agrees with upstream PyTorch numerically, real checkpoints load,
 > `transformers` imports and generates, and Android runs the built artefact. Four things are not
-> there. `torch.compile` is refused by design, because `abi3` blocks the frame hook it needs.
-> CUDA has never run. The Intel NPU path has only been tested against a fake device (#21). Of the
+> there. `torch.compile` runs on torchnative's own engine, with no Inductor and no `fullgraph=True`,
+> because `abi3` blocks the frame hook upstream's needs. CUDA has never run. The Intel NPU path has only been tested against a fake device (#21). Of the
 > nine build targets, **two have never been executed anywhere** (Windows arm64, iOS device) and one
 > refuses to build (Android x86_64). Read [Status](#-status) before depending on it.
 
@@ -167,7 +167,9 @@ model.generate(...)    # the first call per input shape captures and compiles fo
 ```
 
 `torch.compile` here does not use Dynamo's frame hook (PEP 523, outside the stable ABI torchnative
-is built for); the front end that captures the graph is being built (#21). `torch.export` also works for getting a graph.
+is built for). `torch.compile(model)` itself is answered by the same engine and returns upstream's
+`OptimizedModule`; the back end left unsaid is the engine's own (the captured graph run as it is),
+and `backend="inductor"`, `mode=`, `options=` and `fullgraph=True` refuse by name (#505). `torch.export` also works for getting a graph.
 Moving the NPU back ends onto this path is in progress (#21); today the Apple Neural Engine back end
 still lowers at `.to()` time.
 
@@ -221,7 +223,7 @@ row, is [`docs/platform/STATUS.md`](docs/platform/STATUS.md).
 | Test-time adaptation | `Tent` on SmolLM2-135M: entropy **4.1604 → 2.9828**, revert bit-identical ([`ADAPT.md`](docs/models/ADAPT.md)) |
 | `torch.distributed` | **eleven collectives** agree with upstream gloo at world 3 and 4 ([`COLLECT2.md`](docs/distributed/COLLECT2.md)) |
 | Accelerators | Metal and Vulkan compute on the real GPU; CoreML runs on the Neural Engine; NNAPI executes on the CPU reference driver only ([`NPU2.md`](docs/graph/NPU2.md)) |
-| Not working | `torch.compile` (refused permanently, [`COMPILE.md`](docs/graph/COMPILE.md)), CUDA never run, Intel NPU never run on hardware |
+| Not working | `torch.compile` with Inductor or `fullgraph=True` (refused by name; the frame hook is outside abi3, [`COMPILE.md`](docs/graph/COMPILE.md)), CUDA never run, Intel NPU never run on hardware |
 
 <!-- DOCWATCH: count golden_ops_covered ge 302 -->
 <!-- DOCWATCH: count golden_cases_total ge 11420 -->
@@ -301,7 +303,7 @@ The dtype and quantisation matrices, and the reasoning behind every cell, are in
 
 **Planned, not measured (#18):** kernel bundles that satisfy the Hugging Face `kernels` contract and
 resolve at build time ([`DESIGN.md`](docs/design/DESIGN.md) §8). **Not on the roadmap:**
-`torch.compile`, which is refused by name permanently. `torch.export` is the direction. The long-form
+Inductor behind `torch.compile`; the name itself runs on torchnative's engine (#505), and `torch.export` also gives a graph. The long-form
 roadmap and the API it is heading for are in
 [`docs/platform/STATUS.md`](docs/platform/STATUS.md#roadmap).
 

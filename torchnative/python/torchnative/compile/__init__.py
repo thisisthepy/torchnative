@@ -27,6 +27,7 @@ __all__ = [
     "SkipRecord",
     "attach_to_module",
     "compile",
+    "torch_compile",
 ]
 
 _shim_initialized = False
@@ -1142,3 +1143,154 @@ def compile(model_or_fn=None, *, backend="eager", monitor_roots=None, **options)
         return eng.wrap(model_or_fn)
 
     raise TypeError(f"torchnative.compile: unsupported target {type(model_or_fn)}")
+
+
+
+class _EngineContext:
+    """What upstream's `OptimizedModule` asks of its `dynamo_ctx`, answered by an `Engine`.
+
+    Called with a function it returns the compiled one. Upstream hands it the
+    module's bound `__call__`; the engine converts a root frame, so the call is
+    given the extra frame upstream's own `wrap_inline` makes for the same reason.
+    """
+
+    fullgraph = False
+    callback = None
+
+    def __init__(self, backend, enter_exit_hooks=()):
+        self.engine = Engine(backend)
+        self.enter_exit_hooks = list(enter_exit_hooks)
+        from torch._dynamo.hooks import Hooks
+
+        self._hooks = Hooks()
+
+    def __call__(self, fn):
+        import torch
+        from torch._dynamo import external_utils
+
+        owner = getattr(fn, "__self__", None)
+        if isinstance(owner, torch.nn.Module):
+            fn = external_utils.wrap_inline(owner)
+        run = self.engine.wrap(fn)
+        if not self.enter_exit_hooks:
+            return run
+        hooks = self.enter_exit_hooks
+
+        @functools.wraps(fn)
+        def configured(*args, **kwargs):
+            cleanups = [enter() for enter in hooks]
+            try:
+                return run(*args, **kwargs)
+            finally:
+                for cleanup in reversed(cleanups):
+                    cleanup()
+
+        configured._tn_orig = fn
+        return configured
+
+
+def _refuse_compile_argument(name, value, why):
+    raise NotImplementedError(
+        f"torch.compile: {name}={value!r} is refused: {why}. torch.compile here is "
+        f"torchnative's engine (torchnative.compile), which has no PEP 523 frame hook "
+        f"and no Inductor."
+    )
+
+
+def torch_compile(
+    model=None,
+    *,
+    fullgraph=False,
+    dynamic=None,
+    backend=None,
+    mode=None,
+    options=None,
+    name=None,
+    disable=False,
+    recompile_limit=None,
+    isolate_recompiles=False,
+    shapes_spec=None,
+):
+    """`torch.compile`, answered by the hook-free engine (issue #505).
+
+    The signature and the result are upstream's: a module comes back as
+    upstream's `OptimizedModule` around it (the module itself is left as it
+    was, `_orig_mod` and the `_orig_mod.` state-dict prefix included), a
+    function comes back wrapped, and `model=None` gives the decorator.
+
+    `backend=None` is the default back end, as upstream: whatever
+    `torch._dynamo.backends.registry.set_default_backend` chose, and when nobody
+    chose, the engine's own (the captured graph run as it is) in the place of
+    upstream's Inductor. `backend="inductor"` written out is refused by name
+    (SPEC S1.4, #274), as are the arguments that only mean something to
+    Inductor or to the frame hook.
+    """
+    if model is None:
+
+        def decorator(target):
+            if target is None:
+                raise RuntimeError("Model can't be None")
+            return torch_compile(
+                target, fullgraph=fullgraph, dynamic=dynamic, backend=backend, mode=mode,
+                options=options, name=name, disable=disable, recompile_limit=recompile_limit,
+                isolate_recompiles=isolate_recompiles, shapes_spec=shapes_spec,
+            )
+
+        return decorator
+
+    if mode is not None and options is not None:
+        raise RuntimeError(
+            "Either mode or options can be specified, but both can't be specified at the same time."
+        )
+    if fullgraph:
+        _refuse_compile_argument(
+            "fullgraph", fullgraph,
+            "the engine resumes a graph break and does not yet raise on one",
+        )
+    if mode not in (None, "default"):
+        _refuse_compile_argument("mode", mode, "the modes select Inductor's optimisations")
+    if options:
+        _refuse_compile_argument("options", options, "the options are Inductor's")
+    if name is not None:
+        _refuse_compile_argument("name", name, "it names an AOTInductor artefact")
+    if recompile_limit is not None:
+        _refuse_compile_argument(
+            "recompile_limit", recompile_limit,
+            "the engine reads torch._dynamo.config.recompile_limit and has no limit of its own per call",
+        )
+    if isolate_recompiles:
+        _refuse_compile_argument(
+            "isolate_recompiles", isolate_recompiles, "the engine keeps one cache per compiled callable already"
+        )
+    if shapes_spec is not None:
+        _refuse_compile_argument("shapes_spec", shapes_spec, "the engine does not read a shapes specification yet")
+    if disable:
+        return model
+
+    _ensure_shim_ready()
+    import torch.nn as nn
+
+    if backend is None:
+        from torch._dynamo.backends.registry import get_default_backend
+
+        backend = get_default_backend()
+        if backend == "inductor":
+            backend = "eager"
+
+    hooks = []
+    if dynamic is not None:
+        from torch._dynamo.eval_frame import make_set_enable_dynamic
+
+        hooks.append(make_set_enable_dynamic(bool(dynamic)))
+
+    context = _EngineContext(backend, hooks)
+    if isinstance(model, nn.Module):
+        from torch._dynamo.eval_frame import OptimizedModule
+
+        return OptimizedModule(model, context)
+    if callable(model):
+        return context(model)
+    raise TypeError(f"torch.compile: unsupported target {type(model)}")
+
+
+torch_compile.__name__ = torch_compile.__qualname__ = "compile"
