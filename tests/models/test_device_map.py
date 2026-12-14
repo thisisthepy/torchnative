@@ -23,8 +23,10 @@ Runs on whichever `torch` is importable (shim or upstream); it loads the
 module under test by file path so it needs nothing installed.
 """
 
+import atexit
 import importlib.util
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -66,6 +68,7 @@ def _ckpt():
             for p in m.parameters():
                 p.normal_(0.0, 0.3)
         d = tempfile.mkdtemp(prefix="devmap-", dir=os.environ.get("TMPDIR"))
+        atexit.register(shutil.rmtree, d, ignore_errors=True)
         m.save_pretrained(d)
         _state["path"] = d
         _state["dir"] = d
