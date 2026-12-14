@@ -11661,6 +11661,102 @@ pub(crate) fn silu_mul_f32_fused(
     Ok(Ok(crate::tensor::promote(py, out)?))
 }
 
+/// `x * cos + cat([-x2, x1], -1) * sin` (rotary position embedding, `x1`/`x2`
+/// the two halves of the last dim) as one host pass over `float32`, bit-equal
+/// to the five eager operators: every element is the same two products and one
+/// sum, each rounded once, and negation is exact (operand order does not matter:
+/// float multiplication and addition are commutative, bit for bit). `x` is 4-D
+/// with any strides but a unit last stride; `cos`/`sin` are 4-D and broadcast
+/// to `x` (a dim of size 1 reads index 0). Anything else is `Err(reason)`.
+pub(crate) fn rope_f32_fused(
+    py: Python<'_>,
+    x: &PyTensorBase,
+    cos: &PyTensorBase,
+    sin: &PyTensorBase,
+) -> PyResult<Result<Py<PyAny>, String>> {
+    use candle_core::{CpuStorage, Storage};
+    if crate::tensor::grad_enabled_flag() {
+        return Ok(Err("grad mode is on".to_owned()));
+    }
+    for (name, t) in [("x", x), ("cos", cos), ("sin", sin)] {
+        if t.tag() != TorchDType::Float32 {
+            return Ok(Err(format!("the {name} is torch.{}, not float32", t.tag().name())));
+        }
+    }
+    let (xt, ct, st) = match (x.tensor(), cos.tensor(), sin.tensor()) {
+        (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+        _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
+    };
+    let dims = xt.dims().to_vec();
+    if dims.len() != 4 || ct.dims().len() != 4 || st.dims().len() != 4 {
+        return Ok(Err("an operand is not 4-D".to_owned()));
+    }
+    let d = dims[3];
+    if d % 2 != 0 || d == 0 {
+        return Ok(Err(format!("the last dim {d} is not even")));
+    }
+    for (name, t) in [("cos", &ct), ("sin", &st)] {
+        for (k, (&have, &want)) in t.dims().iter().zip(dims.iter()).enumerate() {
+            if have != want && (have != 1 || k == 3) {
+                return Ok(Err(format!("the {name} {:?} does not broadcast to {:?}", t.dims(), dims)));
+            }
+        }
+    }
+    let (xg, xl) = xt.storage_and_layout();
+    let (cg, cl) = ct.storage_and_layout();
+    let (sg, sl) = st.storage_and_layout();
+    fn get(g: &Storage) -> Option<&[f32]> {
+        match g {
+            Storage::Cpu(CpuStorage::F32(data)) => Some(data.as_slice()),
+            _ => None,
+        }
+    }
+    let (Some(xd), Some(cd), Some(sd)) = (get(&xg), get(&cg), get(&sg)) else {
+        return Ok(Err("an operand is not float32 host storage".to_owned()));
+    };
+    let strides = |l: &candle_core::Layout, t_dims: &[usize]| -> [usize; 4] {
+        let s = l.stride();
+        let mut out = [0usize; 4];
+        for k in 0..4 {
+            out[k] = if t_dims[k] == 1 { 0 } else { s[k] };
+        }
+        out
+    };
+    let (xs, cs, ss) = (strides(xl, &dims), strides(cl, ct.dims()), strides(sl, st.dims()));
+    if xs[3] != 1 || cs[3] != 1 || ss[3] != 1 {
+        return Ok(Err("an operand's last dim is not unit-stride".to_owned()));
+    }
+    let (xo, co, so) = (xl.start_offset(), cl.start_offset(), sl.start_offset());
+    let half = d / 2;
+    let n: usize = dims.iter().product();
+    let mut out = vec![0f32; n];
+    let mut w = 0usize;
+    for b in 0..dims[0] {
+        for h in 0..dims[1] {
+            for s in 0..dims[2] {
+                let xb = xo + b * xs[0] + h * xs[1] + s * xs[2];
+                let cb = co + b * cs[0] + h * cs[1] + s * cs[2];
+                let sb = so + b * ss[0] + h * ss[1] + s * ss[2];
+                let (Some(row), Some(c), Some(sn)) = (xd.get(xb..xb + d), cd.get(cb..cb + d), sd.get(sb..sb + d)) else {
+                    return Ok(Err("an operand's layout runs past its storage".to_owned()));
+                };
+                let dst = &mut out[w..w + d];
+                for i in 0..half {
+                    dst[i] = row[i] * c[i] + (-row[i + half]) * sn[i];
+                }
+                for i in half..d {
+                    dst[i] = row[i] * c[i] + row[i - half] * sn[i];
+                }
+                w += d;
+            }
+        }
+    }
+    drop((xg, cg, sg));
+    let out = Tensor::from_vec(out, dims.as_slice(), &Device::Cpu).map_err(|e| candle_err("aten.add.Tensor (fused rotary embedding)", e))?;
+    let out = finish(py, out, TorchDType::Float32)?;
+    Ok(Ok(crate::tensor::promote(py, out)?))
+}
+
 /// Whether `aten._to_copy` with these arguments hands back exactly its input:
 /// the same dtype, the same device, no layout / pin_memory / memory-format
 /// request, and a contiguous source (a contiguous copy has the source's own
