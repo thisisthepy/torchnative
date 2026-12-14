@@ -24,8 +24,10 @@ cpu-only variant does not observe the device errors, only the slot errors.
 Runs on whichever `torch` is importable; loads the modules under test by file path.
 """
 
+import atexit
 import importlib.util
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -70,6 +72,7 @@ def _ckpt():
             for p in m.parameters():
                 p.normal_(0.0, 0.3)
         d = tempfile.mkdtemp(prefix="experttiers-", dir=os.environ.get("TMPDIR"))
+        atexit.register(shutil.rmtree, d, ignore_errors=True)
         m.save_pretrained(d)
         _state["path"] = d
         ids = torch.tensor(_IDS)
