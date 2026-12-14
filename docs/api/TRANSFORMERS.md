@@ -192,9 +192,57 @@ resolved map is `model.torchnative_device_map`.
 Refused by name (`DeviceMapRefused`): other upstream strings (`"balanced"`,
 `"sequential"`), a key that matches nothing, a parameter no key covers, tied
 parameters on two devices, an unavailable device. Not built: disk offload,
-on-demand loading and MoE expert tiers (second half of #531), quantised linears
-across devices.
+on-demand loading of cold experts from disk, quantised linears across devices.
 
 Verified in `tests/models/test_device_map.py`: tiny Qwen3 cpu-only hooks, the
 `from_pretrained` route, the resolver and `"auto"` budget (CI, cpu), and a cpu+mps
 split whose greedy tokens equal the all-cpu run (skipped without mps).
+
+### 8.1 MoE expert tiers (issue #531, stage 2)
+
+    model = AutoModelForCausalLM.from_pretrained(path, device_map="auto", hot_experts=4)
+    model = AutoModelForCausalLM.from_pretrained(
+        path, device_map={"": "cpu", "model.layers": "mps"},
+        expert_map={"model.layers.1.mlp.experts": [0, 5]}, cold_device="cpu", overlap=True)
+    counts = torchnative.transformers.expert_hotness(model, input_ids)    # router counts
+    model = dispatch_model(model, device_map, hot_experts=4, hotness=counts)
+
+`device_map` puts the decoder layers (attention, router, norms, shared experts)
+on the accelerator; the expert tier then keeps the hot experts of each block
+there and moves the cold ones to `cold_device` (host memory by default), where
+they are computed. In the block forward the router and top-k run as upstream's,
+rows are grouped per expert in ascending expert order, a cold expert's rows are
+moved to the cold device, the expert MLP runs there, and the output rows return
+before the routing-weight product and `index_add_`. At float32 on one device this
+is bit-equal to upstream's eager expert loop, and cpu+mps greedy tokens equal the
+all-cpu run.
+
+* Units: the expert. Supported: the transformers `*Experts` classes that store
+  `gate_up_proj` `(E, 2I, H)` and `down_proj` `(E, H, I)` as fused 3-D parameters
+  (Qwen3-MoE, Qwen2-MoE, Mixtral, OLMoE, DeepSeek-V2/V3, GLM4-MoE and others in
+  `expert_tiers.supported_experts_classes()`). A tiered module holds
+  `hot_gate_up`, `hot_down` and `cold_gate_up`, `cold_down` instead; its
+  `state_dict` is not the checkpoint layout, so save first. The result is
+  `model.torchnative_expert_map` (`hot` and `cold` ids per experts module).
+* Policy: `hot_experts=N` per block, `expert_budget=bytes` over all blocks, or an
+  explicit `expert_map={experts_module_or_block: [ids]}` (blocks it does not name
+  keep none hot). Order is `hotness=` (counts from `expert_hotness`, a calibration
+  pass) or expert index. With `device_map="auto"`, only `hot_experts=N` is allowed
+  and the accelerator budget counts the hot experts only, so more layers fit.
+  `expert_map="auto"` leaves a block already on `cold_device` whole.
+* `overlap=True` queues hot experts on the accelerator first and computes the
+  cold ones meanwhile; same bits for `top_k` 2, a different per-token association
+  for a larger `top_k`.
+* Refused by name: an unknown experts class or a `ModuleList` of experts, a model
+  without experts, an unknown name, an id out of range or repeated, both
+  `expert_budget` and `hot_experts`, `expert_budget` or a dict with
+  `device_map="auto"`, tiering twice, expert keywords without `device_map`.
+* Not built: on-demand loading of cold experts from disk (the cold tier is
+  resident in host memory; design: mmap the safetensors slice of an expert on first
+  use and keep an LRU of resident experts), calibration inside `from_pretrained`.
+
+Verified in `tests/models/test_expert_tiers.py` with a random-weight Qwen3-MoE
+built from a config (8 experts, top-2): explicit map on cpu bit-equal logits and
+tokens (CI), a wrong slot changes the logits, overlap tokens, the policies, the
+auto budget, the refusals, calibration counts, and hot-mps / cold-cpu tokens equal
+the reference (skipped without mps).

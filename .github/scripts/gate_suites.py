@@ -297,6 +297,7 @@ SUITES = {
     "models/test_kvcache.py": BOTH,
     "models/test_cbwalls.py": BOTH,
     "models/test_device_map.py": BOTH,
+    "models/test_expert_tiers.py": BOTH,
     "models/test_higgs.py": BOTH,
     "models/test_qwen3.py": BOTH,
     "models/test_stream.py": BOTH,

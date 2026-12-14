@@ -174,7 +174,13 @@ def _build(name):
             return _gguf_hf.from_pretrained(cls, *args, **kwargs)
         device_map = kwargs.pop("device_map", None)
         max_memory = kwargs.pop("max_memory", None)
+        tier_kw = {k: kwargs.pop(k) for k in ("expert_map", "hot_experts", "expert_budget", "hotness",
+                                              "cold_device", "overlap") if k in kwargs}
         if device_map is None:
+            if tier_kw:
+                raise UnsupportedArgument(
+                    f"torchnative.transformers.{name}.from_pretrained: `{sorted(tier_kw)[0]}=` "
+                    f"only applies with `device_map=`.")
             if max_memory is not None:
                 raise UnsupportedArgument(
                     f"torchnative.transformers.{name}.from_pretrained: `max_memory=` "
@@ -190,7 +196,7 @@ def _build(name):
                 f"device_map={device_map!r} is not supported; use \"auto\", a device or a "
                 f"dict of module prefix to device (docs/api/TRANSFORMERS.md section 8)")
         model = super(subclass, cls).from_pretrained(*args, **kwargs)
-        return _dm.dispatch_model(model, device_map, max_memory=max_memory)
+        return _dm.dispatch_model(model, device_map, max_memory=max_memory, **tier_kw)
 
     def from_config(cls, *args, **kwargs):
         _refuse_unsupported(name, kwargs)
@@ -283,11 +289,29 @@ def load_layer_subset(pretrained_model_name_or_path, layers, **kwargs):
     return _load(pretrained_model_name_or_path, layers, **kwargs)
 
 
-def dispatch_model(model, device_map, max_memory=None):
-    """Place a loaded model across devices (issue #531); see `device_map.py`."""
+def dispatch_model(model, device_map, max_memory=None, **expert_tiers):
+    """Place a loaded model across devices (issue #531); see `device_map.py`.
+
+    Expert-tier keywords (`expert_map`, `hot_experts`, `expert_budget`, `hotness`,
+    `cold_device`, `overlap`) are described in `expert_tiers.py`.
+    """
     from .device_map import dispatch_model as _d
 
-    return _d(model, device_map, max_memory=max_memory)
+    return _d(model, device_map, max_memory=max_memory, **expert_tiers)
+
+
+def tier_experts(model, *args, **kwargs):
+    """Demote the cold experts of a placed MoE model to host memory (issue #531, stage 2)."""
+    from .expert_tiers import tier_experts as _t
+
+    return _t(model, *args, **kwargs)
+
+
+def expert_hotness(model, *args, **kwargs):
+    """Per-expert router token counts of one calibration pass; feeds `hotness=`."""
+    from .expert_tiers import expert_hotness as _h
+
+    return _h(model, *args, **kwargs)
 
 
 def infer_device_map(model, max_memory=None):
