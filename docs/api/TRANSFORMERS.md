@@ -161,3 +161,40 @@ against all 49.
 * **Only the pinned transformers 5.15.1 was enumerated.** The enumeration is
   computed rather than fixed, so a different version is covered by construction,
   but no other version was run.
+
+## 8. `device_map`: one model across devices in one process (issue #531)
+
+    model = AutoModelForCausalLM.from_pretrained(path, device_map="auto")
+    model = AutoModelForCausalLM.from_pretrained(path, device_map="auto", max_memory={"mps": 2 << 30})
+    model = AutoModelForCausalLM.from_pretrained(
+        path, device_map={"": "cpu", "model.layers.12": "mps", "model.layers.13": "mps", "model.norm": "mps"})
+    from torchnative.transformers import dispatch_model, infer_device_map   # on a loaded model
+
+Upstream's `device_map` needs `accelerate`, which is not a dependency, so
+`from_pretrained` loads on the host and then calls
+`torchnative.transformers.dispatch_model`, implemented in
+`torchnative/transformers/device_map.py`. The argument is `"auto"`, a device
+(`"cpu"`, `"mps"`, `"cuda:0"`: the whole model), or a dict of module-name prefix
+to device (longest prefix wins, `""` is the default, a list such as
+`model.layers` covers each of its layers). `"auto"` fills the first
+accelerator (cuda, then mps, then npu) in module order up to `max_memory[dev]`
+(default 0.8 of what the device reports; the npu has no probe, so it needs
+`max_memory`) and puts the rest on `cpu`; embedding and head that are one tied
+tensor stay together.
+
+Each placement unit (the shallowest module whose tensors share a device) gets a
+forward pre-hook that moves its tensor arguments to its device, so activations,
+masks and `position_embeddings` cross at the boundary; the root gets a forward
+hook that returns the output on `model.device`. The KV cache layer is created
+from the first key tensor it receives, so it lives with its attention layer. The
+resolved map is `model.torchnative_device_map`.
+
+Refused by name (`DeviceMapRefused`): other upstream strings (`"balanced"`,
+`"sequential"`), a key that matches nothing, a parameter no key covers, tied
+parameters on two devices, an unavailable device. Not built: disk offload,
+on-demand loading and MoE expert tiers (second half of #531), quantised linears
+across devices.
+
+Verified in `tests/models/test_device_map.py`: tiny Qwen3 cpu-only hooks, the
+`from_pretrained` route, the resolver and `"auto"` budget (CI, cpu), and a cpu+mps
+split whose greedy tokens equal the all-cpu run (skipped without mps).
