@@ -368,6 +368,26 @@ fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Re
     }
 }
 
+/// Which prefill route: `int` (the `qgemm` integer tiles, where the CPU has
+/// them) or `dense` (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL`
+/// picks one; the default is `dense` on Apple and `int` elsewhere.
+///
+/// Why the split (measured on an M1, which has dotprod and not i8mm): the
+/// float GEMM there is Accelerate's, on the AMX unit, and the `sdot` tiles do
+/// not beat it. SmolLM2-135M TTFT, q8_0, 128 / 512 tokens: int 92.4 / 437.3 ms,
+/// dense 96.3 / 368.9 ms, float32 85.7 / 354.4 ms. Where there is no AMX (the
+/// Android phones this project targets, Linux AArch64) the float GEMM is
+/// candle's own NEON one and the integer route is the one expected to win;
+/// that is unmeasured until a device run.
+fn prefill_kernel_is_int() -> bool {
+    static INT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INT.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
+        Ok("dense") => false,
+        Ok("int") => true,
+        _ => !cfg!(target_vendor = "apple"),
+    })
+}
+
 fn prefill_dense(rows: usize, q: &QTensor) -> bool {
     let threshold = prefill_rows();
     threshold != 0
@@ -445,7 +465,19 @@ fn quantized_linear(
     // F32/F16/BF16, where it dequantises -- but those are the control path,
     // not the shipping one.
     let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
-    let mut out = if prefill_dense(rows, q) {
+    let int_kernel = prefill_dense(rows, q) && prefill_kernel_is_int();
+    let integer = if int_kernel {
+        let x2 = x.reshape((rows, in_features)).map_err(|e| candle_err(OP, e))?;
+        crate::qgemm::try_qgemm(q, &x2, rows, in_features, out_features)
+    } else {
+        None
+    };
+    let mut out = if let Some(product) = integer {
+        // Issue #541 (a): the integer tile kernel, `qgemm`.
+        let mut dims = x.dims().to_vec();
+        *dims.last_mut().unwrap() = out_features;
+        product.and_then(|o| o.reshape(dims)).map_err(|e| candle_err(OP, e))?
+    } else if prefill_dense(rows, q) {
         // Issue #541: a prefill multiplies many activation rows by the same
         // weight. QMatMul quantises every row and runs an integer dot per
         // (row, column); the dense GEMM (Accelerate's on Apple) is 3-4x faster
