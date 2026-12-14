@@ -633,6 +633,34 @@ pub fn fused_arith(
     // operands to already be it is what keeps this path out of the promoting
     // cases -- `mul` between two different dtypes has a rule of its own, and a
     // fused kernel that ignored it would silently compute in the wrong one.
+    // **Metal (issue #542): the native half op, one kernel instead of three.**
+    // For `+ - *` of two values of one half dtype the native result is the
+    // widened one bit for bit: float32's 24 significand bits are at least 2p+2
+    // for float16 (p=11) and bfloat16 (p=8), so rounding the exact value to
+    // float32 and then to the half dtype equals rounding it once. candle's
+    // Metal kernels are compiled without fast math (`MTLMathMode::Relaxed`), so
+    // one op is not reassociated or flushed. Division stays on the widened
+    // path: its native rounding is not guaranteed under that mode.
+    //
+    // **float16 only.** Over every 16-bit pattern paired with a shuffled
+    // partner (3 x 65536 pairs), native float16 `+ - *` on an M1 equalled the
+    // CPU's widened result bit for bit. bfloat16 on Metal differs from the CPU
+    // on 1298 of those pairs on *either* path, because Metal flushes bfloat16
+    // subnormal operands (|x| < 1.2e-38) to zero; that was not measured for
+    // the native kernel separately, so bfloat16 keeps the path it had.
+    if storage == DType::F16
+        && lhs.dtype() == storage
+        && rhs.dtype() == storage
+        && lhs.device().is_metal()
+        && rhs.device().is_metal()
+    {
+        return match kind {
+            Fused::Add => Some(lhs.broadcast_add(rhs)),
+            Fused::Sub => Some(lhs.broadcast_sub(rhs)),
+            Fused::Mul => Some(lhs.broadcast_mul(rhs)),
+            Fused::Div => None,
+        };
+    }
     if !matches!(storage, DType::F16 | DType::BF16)
         || lhs.dtype() != storage
         || rhs.dtype() != storage
