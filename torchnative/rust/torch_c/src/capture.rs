@@ -2329,6 +2329,9 @@ pub(crate) enum Kind {
     /// grouped-query repeat of a cache (`c[:, :, None].expand(..).reshape(..)`):
     /// run with the caches themselves, which the kernel indexes by group.
     GqaSdpa(GqaSdpa),
+    /// The same pure call as node `.0` (`CSE_OPS`, same operands, no write
+    /// reaching either): its results are node `.0`'s, and nothing runs.
+    Same(usize),
 }
 
 /// The caches an attention node reads in place of its repeated key and value.
@@ -2382,10 +2385,79 @@ pub(crate) struct Plan {
     pub(crate) fused_rope: usize,
     pub(crate) gqa_sdpa: usize,
     pub(crate) view_only: usize,
+    /// Nodes that are another node's pure call repeated (`Kind::Same`).
+    pub(crate) same: usize,
     /// Of `view_only`: residual adds (`add` read by an RMSNorm) run without the dispatcher.
     pub(crate) fast_adds: usize,
     /// Of `view_only`: `_to_copy` nodes that may be a no-op at run time.
     pub(crate) maybe_noop_to: usize,
+}
+
+/// Pure ops a plan may merge when repeated (`Kind::Same`): their result is a
+/// function of their operands and literals alone (no randomness, no state).
+const CSE_OPS: &[&str] = &[
+    "aten.scalar_tensor.default",
+    "aten.where.ScalarSelf",
+    "aten.where.ScalarOther",
+    "aten.where.Scalar",
+    "aten.where.self",
+    "aten.full.default",
+    "aten.arange.default",
+    "aten.arange.start",
+    "aten.arange.start_step",
+    "aten.eq.Tensor",
+    "aten.eq.Scalar",
+    "aten.ne.Scalar",
+    "aten.le.Tensor",
+    "aten.lt.Tensor",
+    "aten.ge.Tensor",
+    "aten.gt.Tensor",
+    "aten.bitwise_and.Tensor",
+    "aten.bitwise_or.Tensor",
+    "aten.logical_not.default",
+    "aten._to_copy.default",
+];
+
+/// Appends `arg` to a merge key: a literal by its type and `repr`, an operand
+/// by its (merged) producer. False when an operand is one a write reaches or
+/// a literal has no stable `repr`.
+fn cse_key(
+    py: Python<'_>,
+    arg: &Arg,
+    rep_of: &[usize],
+    key: &mut String,
+    root_written: &mut dyn FnMut(Ref) -> bool,
+) -> bool {
+    use std::fmt::Write as _;
+    match arg {
+        Arg::Value(reference) => {
+            if root_written(*reference) {
+                return false;
+            }
+            let _ = match *reference {
+                Ref::Input(k) => write!(key, "|i{k}"),
+                Ref::Const(k) => write!(key, "|c{k}"),
+                Ref::Node { node, output } => write!(key, "|n{}.{output}", rep_of.get(node).copied().unwrap_or(node)),
+            };
+            true
+        }
+        Arg::Literal(object) => {
+            let bound = object.bind(py);
+            let Ok(text) = bound.repr() else { return false };
+            let _ = write!(key, "|{}:{}", bound.get_type().name().map(|n| n.to_string()).unwrap_or_default(), text);
+            true
+        }
+        Arg::List(items) | Arg::Tuple(items) => {
+            key.push_str("|[");
+            for item in items {
+                if !cse_key(py, item, rep_of, key, root_written) {
+                    return false;
+                }
+            }
+            key.push(']');
+            true
+        }
+    }
 }
 
 const VIEW_ONLY_OPS: &[&str] = &[
@@ -2657,6 +2729,49 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         }
     }
 
+    // Repeated pure calls (#536). The graph Dynamo traces of a Llama converts
+    // its one causal mask to an additive one in every layer (`scalar_tensor`
+    // then `where`, 30 times in SmolLM2-135M, about 0.45 ms a layer on `mps`).
+    // A node of `CSE_OPS` whose op, literals and operands (operands compared
+    // after this mapping, so chains collapse) equal an earlier node's is that
+    // node, provided no write reaches either result or any operand: then both
+    // calls compute the same values whenever they run.
+    let mut same = 0usize;
+    {
+        let mut rep_of: Vec<usize> = (0..n).collect();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for (index, node) in nodes.iter().enumerate() {
+            if !matches!(kinds[index], Kind::Plain) || !CSE_OPS.contains(&node.op.as_str()) || written[index] {
+                continue;
+            }
+            let mut key = node.op.clone();
+            let mut clean = true;
+            for arg in node.args.iter().chain(node.kwargs.iter().map(|(_, a)| a)) {
+                if !cse_key(py, arg, &rep_of, &mut key, &mut |r| root_written(r)) {
+                    clean = false;
+                    break;
+                }
+            }
+            for (name, _) in &node.kwargs {
+                key.push('|');
+                key.push_str(name);
+            }
+            if !clean {
+                continue;
+            }
+            match seen.get(&key) {
+                Some(&first) if !written[first] => {
+                    rep_of[index] = first;
+                    kinds[index] = Kind::Same(first);
+                    same += 1;
+                }
+                _ => {
+                    seen.insert(key, index);
+                }
+            }
+        }
+    }
+
     // Views, and the nodes that are views for the replay's purposes.
     let mut view_only = 0usize;
     let mut maybe_noop_to = 0usize;
@@ -2733,7 +2848,7 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         view_only += 1;
         fast_adds += 1;
     }
-    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, gqa_sdpa, view_only, fast_adds, maybe_noop_to }
+    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, gqa_sdpa, view_only, same, fast_adds, maybe_noop_to }
 }
 
 /// The caches behind the attention at `at`, `Ok(None)` when neither operand is
@@ -2831,6 +2946,11 @@ fn match_gqa_sdpa(
     for (name, r) in [("key", key), ("value", value)] {
         match trace.meta_of(r) {
             Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu") => {}
+            // On `mps` the attention op takes the grouped caches as they are
+            // too: the fused Metal kernel indexes key/value heads by group
+            // (`sdpa_metal`), and the unfused branch repeats them itself
+            // (#536: the prefill's 60 repeat copies a forward).
+            Some(m) if m.device.starts_with("mps") => {}
             Some(m) => return Err(format!("the {name} cache is torch.{} on {}", m.dtype.name(), m.device)),
             None => return Err(format!("the {name} cache is not a recorded tensor")),
         }
@@ -3164,6 +3284,7 @@ static REPLAY_FUSED_RMS_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::
 static REPLAY_FUSED_SILU_MUL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_ROPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_GQA_SDPA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_QUANTIZED_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -3209,6 +3330,7 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("fused_silu_mul", take(&REPLAY_FUSED_SILU_MUL))?;
     out.set_item("fused_rope", take(&REPLAY_FUSED_ROPE))?;
     out.set_item("gqa_sdpa", take(&REPLAY_GQA_SDPA))?;
+    out.set_item("same", take(&REPLAY_SAME))?;
     out.set_item("quantized_linear", take(&REPLAY_QUANTIZED_LINEAR))?;
     out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
     let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3265,6 +3387,7 @@ impl PyCaptureTrace {
         out.set_item("fused_silu_mul", plan.fused_silu_mul)?;
         out.set_item("fused_rope", plan.fused_rope)?;
         out.set_item("gqa_sdpa", plan.gqa_sdpa)?;
+        out.set_item("same", plan.same)?;
         out.set_item("folded_into_fused", folded)?;
         out.set_item("view_only", plan.view_only)?;
         out.set_item("fast_residual_adds", plan.fast_adds)?;
@@ -3609,6 +3732,10 @@ impl PyCaptureTrace {
                     Kind::Inner(runs_at) => runs_at,
                     _ => index,
                 };
+                // A merged node hands on its first's results at its own place.
+                if let Kind::Same(first) = plan.kinds[index] {
+                    last[first] = last[first].max(index);
+                }
                 for &read in &seen {
                     if read < last.len() {
                         last[read] = last[read].max(at);
@@ -3698,6 +3825,11 @@ impl PyCaptureTrace {
             let kind = plan.map(|p| &p.kinds[index]);
             match kind {
                 Some(Kind::Inner(_)) => env.nodes.push(Vec::new()),
+                Some(Kind::Same(first)) => {
+                    REPLAY_SAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let outs: Vec<Py<PyAny>> = env.nodes[*first].iter().map(|o| o.clone_ref(py)).collect();
+                    env.nodes.push(outs);
+                }
                 Some(Kind::RmsNorm(fused)) => {
                     let started = REPLAY_PROFILE
                         .load(std::sync::atomic::Ordering::Relaxed)
