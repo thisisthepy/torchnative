@@ -846,6 +846,43 @@ def test_a_new_length_replays_a_blend_of_two_records_and_records_nothing():
     print(f"ok   compile_replay: new lengths replay blends of two records, equal to eager ({stats})")
 
 
+def test_a_cat_of_one_tensor_and_empties_hands_the_tensor_on_without_the_copy():
+    """`DynamicCache` starts a layer's cache as `cat([empty, k])`: a copy of `k` (#536).
+    When nothing writes to either, the replay hands `k` on; the value is the same, and a
+    cat whose source the graph also returns still copies."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, C = got
+    empty = torch.empty(1, 2, 0, 4)
+
+    class G:
+        @staticmethod
+        def forward(x):
+            k = x * 2
+            return (torch.cat([empty, k], dim=2) + 1,)
+
+    class Returned:
+        @staticmethod
+        def forward(x):
+            k = x * 2
+            return (torch.cat([empty, k], dim=2), k)
+
+    with torch.no_grad():
+        for graph, aliased in ((G, 1), (Returned, 0)):
+            run = C._replay_backend(graph, None)
+            x = torch.randn(1, 2, 3, 4)
+            run(x)
+            torch._C._capture_replay_counters(True)
+            y = torch.randn(1, 2, 3, 4)
+            have, want = run(y), graph.forward(y)
+            n = torch._C._capture_replay_counters(True)
+            assert all(torch.equal(a, b) for a, b in zip(have, want)), graph
+            assert n["same"] == aliased, (graph, n)
+    print("ok   compile_replay: cat([empty, k]) hands k on when nothing can tell, and copies when k is returned")
+
+
 def test_a_graph_the_recorder_refuses_runs_eagerly_and_says_why():
     """The back end itself, handed a graph whose shape depends on data (`nonzero`):
     the recorder refuses it by name, every call runs the graph as it is, and the
