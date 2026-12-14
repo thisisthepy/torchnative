@@ -237,12 +237,28 @@ all-cpu run.
   without experts, an unknown name, an id out of range or repeated, both
   `expert_budget` and `hot_experts`, `expert_budget` or a dict with
   `device_map="auto"`, tiering twice, expert keywords without `device_map`.
-* Not built: on-demand loading of cold experts from disk (the cold tier is
-  resident in host memory; design: mmap the safetensors slice of an expert on first
-  use and keep an LRU of resident experts), calibration inside `from_pretrained`.
+* Disk tier: `cold_device="disk"` with `cold_cache_bytes=N`, e.g.
+  `from_pretrained(path, device_map="cpu", hot_experts=4, cold_device="disk", cold_cache_bytes=2 << 30)`
+  (with `dispatch_model` also pass `checkpoint=path`). Cold experts are not kept:
+  an expert is read from the checkpoint's safetensors on first use (one tensor
+  slice, not the file), computed on the host, and held in one LRU for the whole
+  model bounded by `cold_cache_bytes`, evicting the least recently used expert; the
+  budget must hold one expert. Per-expert tensors (`<experts>.<e>.gate_proj/up_proj/
+  down_proj.weight`, or `w1/w3/w2`; what `save_pretrained` and hub checkpoints
+  hold) and fused `gate_up_proj`/`down_proj` tensors are sliced; anything else (a
+  missing expert, a wrong shape, a non-float dtype, a non-local checkpoint) is
+  refused by name before the cold weights are dropped. Every block is tiered
+  (hot on its device, the rest on disk), even a block on cpu. Weights are cast to
+  the module dtype, so the math is the resident tier's. `model.torchnative_expert_cache.stats()`
+  gives `loads`, `hits`, `evictions`, `bytes_read`, `resident_bytes`.
+* Not built: prefetching the next layer's experts, lowering the peak host memory
+  of the first load (the whole model is read once, then the cold weights are
+  dropped), calibration inside `from_pretrained`.
 
 Verified in `tests/models/test_expert_tiers.py` with a random-weight Qwen3-MoE
 built from a config (8 experts, top-2): explicit map on cpu bit-equal logits and
 tokens (CI), a wrong slot changes the logits, overlap tokens, the policies, the
 auto budget, the refusals, calibration counts, and hot-mps / cold-cpu tokens equal
-the reference (skipped without mps).
+the reference (skipped without mps). The disk tier is checked on the same checkpoint
+with an LRU of 1, 2 and 24 experts: bit-equal logits, equal greedy tokens, evictions
+and loads counted, LRU order, both checkpoint layouts, and the refusals.
