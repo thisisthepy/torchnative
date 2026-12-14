@@ -3499,6 +3499,33 @@ impl PyTensorBase {
             let WrapperStorage { id, nbytes } = *storage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             return crate::storage::functional(py, nbytes, id, device.clone());
         }
+        // A dense tensor off the CPU (Metal, CUDA) answers as a wrapper does:
+        // a handle with its storage's identity, its layout's extent as
+        // `nbytes()`, its device, and byte doors that refuse. Dynamo's fake
+        // tensor conversion asks for exactly that (an aliasing memo key, never
+        // the bytes), and refusing it made every capture on `mps` fail
+        // (#536: `torchnative.compile` of a model on `mps`). The bytes of a
+        // device tensor are read by `.cpu()`, as upstream.
+        if let Repr::Dense(t) = &self.inner {
+            if !t.device().is_cpu() {
+                let layout = t.layout();
+                let extent = if layout.shape().elem_count() == 0 {
+                    0
+                } else {
+                    layout.start_offset()
+                        + layout
+                            .dims()
+                            .iter()
+                            .zip(layout.stride())
+                            .map(|(&n, &st)| (n - 1) * st)
+                            .sum::<usize>()
+                        + 1
+                };
+                let nbytes = extent * t.dtype().size_in_bytes();
+                let id = crate::storage::storage_identity(t);
+                return crate::storage::functional(py, nbytes, id, self.device_label());
+            }
+        }
         let (bytes, origin) = self.storage_snapshot("TensorBase.untyped_storage")?;
         // Where the bytes live, and the tensor that keeps them there
         // (`storage.rs`, `PyStorageBase::lent`).
