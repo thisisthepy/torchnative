@@ -154,6 +154,13 @@ pub fn apply_env() {
 
 /// Is this kernel routed on this build? On every build since #466; kept as
 /// a function so the counters and callers keep one answer to ask.
+/// `TORCHNATIVE_SDPA_DECODE_GROUP_TILES=0` keeps grouped-query decode on the
+/// one-row path, for an A/B on the same binary.
+fn group_tiles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("TORCHNATIVE_SDPA_DECODE_GROUP_TILES").as_deref(), Ok("0")))
+}
+
 pub fn routed() -> bool {
     true
 }
@@ -302,7 +309,16 @@ pub fn try_attend(
         v: Operand { data: v_data, s0: vs_[0], s1: vs_[1], s2: vs_[2] },
         mask,
         causal: is_causal,
-        tiled: l >= PREFILL_ROWS,
+        // Grouped-query decode (#536 follow-up): the `n_rep` query heads that
+        // read one key/value head share a tile, so each cache row is loaded
+        // once for all of them; every row keeps its own arithmetic. Only for a
+        // call that stays on one thread: a split one wants more units than the
+        // few groups give (SmolLM2, 3 groups: 2048 keys measured slower tiled).
+        tiled: l >= PREFILL_ROWS
+            || (h / hk > 1
+                && group_tiles()
+                && (b * h * l).saturating_mul(s).saturating_mul(d).saturating_mul(2)
+                    < THREAD_MADDS.load(Ordering::Relaxed)),
         scale: scale as f32,
         out: out.as_mut_ptr() as usize,
         lse: lse.as_mut_ptr() as usize,
@@ -311,7 +327,7 @@ pub fn try_attend(
     CALLS.fetch_add(1, Ordering::Relaxed);
     // The work is split in units: one row each on the decode path, one tile
     // of up to `TILE_ROWS` rows of one (batch, head) on the prefill path.
-    let units = if problem.tiled { b * h * l.div_ceil(TILE_ROWS) } else { rows };
+    let units = if problem.tiled { b * hk * (problem.n_rep * l).div_ceil(TILE_ROWS) } else { rows };
     let madds = rows.saturating_mul(s).saturating_mul(d).saturating_mul(2);
     let pool = candle_core::utils::barrier_pool();
     let participants = pool.n_workers() + 1;
@@ -441,8 +457,11 @@ fn units<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
     }
 }
 
-/// Row tiles `start..end`: tile `u` is rows `i0..i0 + n` of `(batch, head)`
-/// `u / per_head`, `i0 = (u % per_head) * TILE_ROWS`. Each row's scores,
+/// Row tiles `start..end`. The rows of one `(batch, key/value head)` are the
+/// `n_rep * q_len` rows of its query heads, numbered `g = r * q_len + i` for
+/// query head `kh * n_rep + r` and row `i` (contiguous in `out`); tile `u` is
+/// rows `g0..g0 + n` of group `u / per_group`, `g0 = (u % per_group) *
+/// TILE_ROWS`. With `n_rep == 1` that is rows `i0..i0 + n` of one head. Each row's scores,
 /// maximum, weights, sum, output and logsumexp are formed by exactly the
 /// operations `rows` performs for that row, in the same order; the tile only
 /// shares the loads of a key or value row between rows and interleaves their
@@ -450,20 +469,26 @@ fn units<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
 #[inline(always)]
 fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
     let (l, s, d) = (p.q_len, p.kv_len, p.head_dim);
-    let per_head = l.div_ceil(TILE_ROWS);
+    let group = p.n_rep * l;
+    let per_group = group.div_ceil(TILE_ROWS);
+    let kv_heads = p.heads / p.n_rep;
     let mut scores: Vec<f32> = vec![0f32; TILE_ROWS * s];
     let out = p.out as *mut f32;
     let lse = p.lse as *mut f32;
     for u in start..end {
-        let bh = u / per_head;
-        let (bi, hi) = (bh / p.heads, bh % p.heads);
-        let i0 = (u % per_head) * TILE_ROWS;
-        let n = TILE_ROWS.min(l - i0);
-        let kh = hi / p.n_rep;
+        let bk = u / per_group;
+        let (bi, kh) = (bk / kv_heads, bk % kv_heads);
+        let g0 = (u % per_group) * TILE_ROWS;
+        let n = TILE_ROWS.min(group - g0);
+        // (query head, row) of tile row `t`.
+        let at = |t: usize| {
+            let g = g0 + t.min(n - 1);
+            (kh * p.n_rep + g / l, g % l)
+        };
         let k_base = bi * p.k.s0 + kh * p.k.s1;
         let v_base = bi * p.v.s0 + kh * p.v.s1;
         let q_rows: [&[f32]; TILE_ROWS] = std::array::from_fn(|t| {
-            let i = i0 + t.min(n - 1);
+            let (hi, i) = at(t);
             &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i * p.q.s2..][..d]
         });
 
@@ -489,7 +514,7 @@ fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
         }
         let mut max = [f32::NEG_INFINITY; TILE_ROWS];
         for t in 0..n {
-            let i = i0 + t;
+            let (hi, i) = at(t);
             let row = &mut scores[t * s..(t + 1) * s];
             for w in row.iter_mut() {
                 *w = *w * p.scale + 0.0;
@@ -542,7 +567,7 @@ fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
                 *w /= sum[t];
             }
         }
-        let r0 = bh * l + i0;
+        let r0 = (bi * p.heads + kh * p.n_rep) * l + g0;
         let mut e0 = 0;
         while e0 < d {
             let w = CHUNK.min(d - e0);
