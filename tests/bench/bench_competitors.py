@@ -14,6 +14,8 @@ and printed as `SKIP <backend>: <reason>`; CPU is never substituted for an accel
   onnxruntime-genai-cpu              onnxruntime-genai's model builder -> its Generator (KV cache)
   litert-kv-cpu                      a one-token step graph with a fixed-size KV cache -> Interpreter
   llamacpp-cpu / llamacpp-metal      float32 GGUF -> llama-cpp-python (a pinned bench-only package)
+  strata-metal, magnitude-metal      two GGUF engines that are applications, not libraries (issue: owner
+                                     request 2026-12-14); always recorded as refused, with the reason below
 
 The same work for every backend (owner, 2026-12-13: a decode that recomputes the whole sequence
 is not the work torchnative does, so it is not a comparison). The KV-cached backends are
@@ -53,6 +55,20 @@ llama.cpp (the one competitor with a KV cache, so its decode IS comparable with 
   * llamacpp-cpu offloads no layer; llamacpp-metal offloads all of them and refuses unless
     the installed build reports GPU offload support.
 
+Strata (github.com/Niko1221/Strata, MIT, Apple Silicon "Metal engine", docs/MAC.md) and Magnitude
+(github.com/magnitudedev/magnitude, Apache-2.0, a Rust engine with a `llama` family) were read from their
+own READMEs and docs. Both are installed as an app or by a `curl | sh` installer into the home folder
+(not a Python package, nothing to pin in requirements-competitors.txt), both serve an OpenAI-compatible
+HTTP API (Magnitude: `magnitude serve`, http://127.0.0.1:10100/inference/v1/chat/completions), and both
+run only the model families they ship kernels for (Strata: Qwen3.x, Ornith, Hy4, Inkling MoE packs, with
+its own multi-token MTP drafter; Magnitude: `magnitude models families`, with a speculative drafter chosen
+by itself). That makes the common task impossible to do honestly through them: the chat API takes text, not
+the shared token ids; there is no single-token step to time, so the prompt-and-first-token-outside-the-clock
+rule cannot be kept; and speculative drafting changes the work per token. The harness therefore records
+both as refused with the reason, never a number from a different task. If a build ever exposes a
+token-id completion call with the drafter off and a Llama-family GGUF of SmolLM2-135M loads, add a worker
+beside llamacpp_worker; `strata-metal` and `magnitude-metal` are reserved names for that.
+
 One static-shape scheme for ONNX and LiteRT (no KV cache, labelled in every result):
   * A wrapper `input_ids[1, N] -> logits[1, N, V]` is converted once per N and cached under
     .scratch/bench-competitors/ keyed by model, N and package versions.
@@ -91,6 +107,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -104,7 +121,22 @@ ALL_BACKENDS = [
     "litert-cpu", "litert-gpu",
     "onnxruntime-genai-cpu", "litert-kv-cpu",
     "llamacpp-cpu", "llamacpp-metal",
+    "strata-metal", "magnitude-metal",
 ]
+# Engines that are applications with an HTTP chat API: refused by name, with the reason (see the
+# module docstring). The binary name is looked up only to say whether it is installed here.
+APP_ENGINES = {
+    "strata-metal": (
+        "strata",
+        "Strata is an app/terminal tool with an OpenAI-compatible server, not a library; it runs only its own "
+        "model packs (Qwen3.x, Ornith, Hy4, Inkling MoE GGUFs; no SmolLM2-135M), drafts with its own MTP layer, "
+        "and takes text, not the shared token ids; no single-token step can be timed"),
+    "magnitude-metal": (
+        "magnitude",
+        "Magnitude is a service (`magnitude serve`, HTTP chat API) installed by an installer, not a library; its chat "
+        "API takes text, not the shared token ids, it picks a speculative drafter itself, and no "
+        "single-token step can be timed, so its tok/s is not the task the other backends do"),
+}
 ORT_PROVIDER = {
     "onnxruntime-cpu": "CPUExecutionProvider",
     "onnxruntime-coreml": "CoreMLExecutionProvider",
@@ -864,6 +896,12 @@ def main() -> int:
                 meta["bench_torch_version"] = ref["torch_version"]
 
     for b in backends:
+        if b in APP_ENGINES:
+            binary, why = APP_ENGINES[b]
+            found = shutil.which(binary)
+            _record_refusal(results, b, why + (f" ({binary} found at {found}, still refused)" if found
+                                               else f" ({binary} is not installed here)"))
+            continue
         if b.startswith("torchnative"):
             # `torchnative-cpu-compiled` (issue #505): the same worker and the same
             # loop, the module attached with `torchnative.compile(model,
