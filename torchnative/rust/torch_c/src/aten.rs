@@ -11513,6 +11513,156 @@ fn rsqrt_default(
     finish(py, tensor, tag)
 }
 
+/// RMSNorm over the last axis as one kernel (issue #536): the six recorded
+/// operators `pow(x, 2)`, `mean(-1, keepdim)`, `add(eps)`, `rsqrt`, `mul(x, r)`,
+/// `mul(weight, y)` for a `float32` host tensor, issued by the replay as one
+/// call instead of six trips through `aten_dispatch`.
+///
+/// **Bit-equal to the six by construction, not by tolerance.** Each step below
+/// is the body of the kernel the unfused op runs, with the same candle calls in
+/// the same order and the same constants: `pow` by two is `t.mul(t)`
+/// (`pow_square_fast_path`), the mean is `sum_or_mean`'s `mean_keepdim`, the
+/// epsilon is built as `arith_scalar` builds it (`float_narrower`,
+/// `scalar_operand_narrower`, `host_const`), `rsqrt` is `sqrt` then `recip`
+/// (`rsqrt_default`) and the two products are `broadcast_mul` (`arith_tensor`).
+/// What is saved is the dispatch around them (argument tuples, device scans,
+/// result wrappers, hooks), not any arithmetic.
+///
+/// The answer is `Ok(Err(reason))` for a call this kernel does not take, and
+/// the replay then runs the six unfused operators; the reason is named in the
+/// trace's fusion report. Refused: grad mode on (the six ops would be marked on
+/// the autograd graph), a non-`float32` or non-host or non-dense or
+/// non-contiguous operand (the unfused path has dtype promotion and stride
+/// rules of its own), a zero-rank input.
+pub(crate) fn rms_norm_f32_fused(
+    py: Python<'_>,
+    x: &PyTensorBase,
+    weight: &PyTensorBase,
+    eps: f64,
+    weight_first: bool,
+) -> PyResult<Result<Py<PyAny>, String>> {
+    const OP: &str = "aten.mul.Tensor (fused RMSNorm)";
+    if crate::tensor::grad_enabled_flag() {
+        return Ok(Err("grad mode is on".to_owned()));
+    }
+    for (name, t) in [("input", x), ("weight", weight)] {
+        if t.tag() != TorchDType::Float32 {
+            return Ok(Err(format!("the {name} is torch.{}, not float32", t.tag().name())));
+        }
+    }
+    let (xt, wt) = match (x.tensor(), weight.tensor()) {
+        (Ok(xt), Ok(wt)) => (xt, wt),
+        _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
+    };
+    if !xt.device().is_cpu() || !wt.device().is_cpu() {
+        return Ok(Err("an operand is not on the host".to_owned()));
+    }
+    if xt.dtype() != candle_core::DType::F32 || wt.dtype() != candle_core::DType::F32 {
+        return Ok(Err("an operand is not stored as f32".to_owned()));
+    }
+    if !xt.is_contiguous() || !wt.is_contiguous() {
+        return Ok(Err("an operand is not contiguous".to_owned()));
+    }
+    let rank = xt.rank();
+    if rank == 0 || xt.elem_count() == 0 {
+        return Ok(Err("the input has no last axis or no elements".to_owned()));
+    }
+    let storage = candle_core::DType::F32;
+    let err = |e| candle_err(OP, e);
+    let squared = xt.mul(xt).map_err(err)?;
+    let mean = squared
+        .fast_to(storage)
+        .and_then(|t| t.mean_keepdim(vec![rank - 1]))
+        .and_then(|t| t.fast_to(storage))
+        .map_err(err)?;
+    let tag = TorchDType::Float32;
+    let narrow = float_narrower(tag);
+    let narrow_other = scalar_operand_narrower(tag, mean.device());
+    let scaled = narrow(narrow_other(eps) * narrow(1.0));
+    let epsilon = host_const(scaled, &[storage, storage], mean.device()).map_err(err)?;
+    let shifted = apply_arith(OP, Arith::Add, &mean.fast_to(storage).map_err(err)?, &epsilon)?
+        .fast_to(storage)
+        .map_err(err)?;
+    let inverse = shifted
+        .fast_to(storage)
+        .and_then(|t| t.sqrt())
+        .and_then(|t| t.recip())
+        .map_err(err)?;
+    let scaled_x = apply_arith(OP, Arith::Mul, &xt.fast_to(storage).map_err(err)?, &inverse)?
+        .fast_to(storage)
+        .map_err(err)?;
+    let out = if weight_first {
+        apply_arith(OP, Arith::Mul, &wt.fast_to(storage).map_err(err)?, &scaled_x)?
+    } else {
+        apply_arith(OP, Arith::Mul, &scaled_x, &wt.fast_to(storage).map_err(err)?)?
+    }
+    .fast_to(storage)
+    .map_err(err)?;
+    let out = finish(py, out, tag)?;
+    Ok(Ok(crate::tensor::promote(py, out)?))
+}
+
+/// A view operator of the replay without the dispatcher around it (issue
+/// #536). `aten.t`, `aten.view`, `aten.reshape` and `aten._unsafe_view` do no
+/// arithmetic: the kernel is a change of strides or shape over the same
+/// storage, and the rest of `aten_dispatch` (device scan, view bookkeeping,
+/// autograd marking, mutation notes, capture hook) has nothing to say about a
+/// host tensor with grad mode off. This runs the kernel itself and the exit
+/// promotion and nothing else.
+///
+/// `Ok(None)` is "not taken": the caller issues the node through
+/// `aten_dispatch` as before. Not taken: any other op, grad mode on, a first
+/// operand that is not a dense host tensor of a plain dtype.
+pub(crate) fn view_only_fast(
+    py: Python<'_>,
+    op: &str,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Option<Py<PyAny>>> {
+    if !matches!(
+        op,
+        "aten.t.default" | "aten.view.default" | "aten.reshape.default" | "aten._unsafe_view.default"
+    ) || crate::tensor::grad_enabled_flag()
+    {
+        return Ok(None);
+    }
+    let Some(first) = args.iter().next().or_else(|| {
+        kwargs.and_then(|k| k.get_item("self").ok().flatten())
+    }) else {
+        return Ok(None);
+    };
+    let Ok(input) = first.extract::<PyTensorBase>() else {
+        return Ok(None);
+    };
+    let plain_tag = matches!(
+        input.tag(),
+        TorchDType::Float32
+            | TorchDType::Float16
+            | TorchDType::BFloat16
+            | TorchDType::Float64
+            | TorchDType::Int64
+            | TorchDType::Int32
+    );
+    let host_dense = matches!(
+        input.repr(),
+        crate::tensor::Repr::Dense(inner) if inner.device().is_cpu()
+    );
+    if !plain_tag || !host_dense {
+        return Ok(None);
+    }
+    let out = match op {
+        "aten.t.default" => t_default(py, args, kwargs)?,
+        "aten.view.default" => {
+            reshape_like(py, args, kwargs, "aten.view.default", "size", Unviewable::Refuse)?
+        }
+        "aten.reshape.default" => {
+            reshape_like(py, args, kwargs, "aten.reshape.default", "shape", Unviewable::Copy)?
+        }
+        _ => reshape_like(py, args, kwargs, "aten._unsafe_view.default", "size", Unviewable::Refuse)?,
+    };
+    Ok(Some(crate::tensor::promote(py, out)?))
+}
+
 /// `aten::pow.Tensor_Scalar`, `.Tensor_Tensor` and `.Scalar`.
 ///
 /// Not candle's `Tensor::pow`, which is `exp(exponent * log(base))` and so

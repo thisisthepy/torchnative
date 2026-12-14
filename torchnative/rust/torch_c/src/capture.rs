@@ -2255,6 +2255,10 @@ pub struct PyCaptureTrace {
     /// `release_after()[i]`: the nodes whose results no node after `i` reads
     /// and the trace does not return. Filled on the first replay.
     pub(crate) release_after: std::sync::OnceLock<Vec<Vec<usize>>>,
+    /// How a replay issues each node: plainly, as a view without the
+    /// dispatcher, or as part of a fused kernel (issue #536). Built on the
+    /// first replay; see `Plan`.
+    pub(crate) plan: std::sync::OnceLock<Plan>,
 }
 
 impl Arg {
@@ -2300,6 +2304,367 @@ impl Arg {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The replay plan (issue #536)
+// ---------------------------------------------------------------------------
+
+/// How a replay issues one recorded node.
+pub(crate) enum Kind {
+    /// Through `aten_dispatch`, as recorded.
+    Plain,
+    /// A `t`, `view`, `reshape` or `_unsafe_view` that nothing writes through:
+    /// the kernel without the dispatcher (`aten::view_only_fast`).
+    ViewOnly,
+    /// Folded into the fused kernel that runs at node `.0`; nothing runs here
+    /// and nothing reads this node's result but the nodes folded with it.
+    Inner(usize),
+    /// The last node of a fused kernel, which runs in its place.
+    RmsNorm(RmsNorm),
+}
+
+/// `pow(x, 2)`, `mean(-1, keepdim)`, `add(eps)`, `rsqrt`, `mul(x, r)`,
+/// `mul(weight, y)` over one `float32` tensor, matched in the recorded graph.
+pub(crate) struct RmsNorm {
+    /// The five nodes folded in: pow, mean, add, rsqrt, and the product with x.
+    pub(crate) inner: [usize; 5],
+    pub(crate) x: Ref,
+    pub(crate) weight: Ref,
+    pub(crate) eps: f64,
+    /// Whether the last product was recorded `weight * y` (else `y * weight`).
+    pub(crate) weight_first: bool,
+}
+
+pub(crate) struct Plan {
+    pub(crate) kinds: Vec<Kind>,
+    /// Every pattern the fuser looked at and did not take, in words.
+    pub(crate) refusals: Vec<String>,
+    pub(crate) fused: usize,
+    pub(crate) view_only: usize,
+}
+
+const VIEW_ONLY_OPS: &[&str] = &[
+    "aten.t.default",
+    "aten.view.default",
+    "aten.reshape.default",
+    "aten._unsafe_view.default",
+];
+
+/// Operators that give back a view of (or a copy that may alias) their first
+/// operand; a write through one of their results can reach that operand.
+const ALIASING_OPS: &[&str] = &[
+    "aten.t.default",
+    "aten.view.default",
+    "aten.reshape.default",
+    "aten._unsafe_view.default",
+    "aten.transpose.int",
+    "aten.permute.default",
+    "aten.unsqueeze.default",
+    "aten.squeeze.default",
+    "aten.squeeze.dim",
+    "aten.squeeze.dims",
+    "aten.expand.default",
+    "aten.slice.Tensor",
+    "aten.select.int",
+    "aten.narrow.default",
+    "aten.alias.default",
+    "aten.as_strided.default",
+    "aten.unfold.default",
+    "aten.contiguous.default",
+    "aten.view_as.default",
+    "aten.reshape_as.default",
+];
+
+fn arg_at<'a>(node: &'a Node, index: usize, name: &str) -> Option<&'a Arg> {
+    node.args
+        .get(index)
+        .or_else(|| node.kwargs.iter().find(|(n, _)| n == name).map(|(_, a)| a))
+}
+
+fn node_of(arg: Option<&Arg>) -> Option<usize> {
+    match arg {
+        Some(Arg::Value(Ref::Node { node, output: 0 })) => Some(*node),
+        _ => None,
+    }
+}
+
+fn value_of(arg: Option<&Arg>) -> Option<Ref> {
+    match arg {
+        Some(Arg::Value(reference)) => Some(*reference),
+        _ => None,
+    }
+}
+
+fn arity(node: &Node) -> usize {
+    node.args.len() + node.kwargs.len()
+}
+
+impl PyCaptureTrace {
+    fn meta_of(&self, reference: Ref) -> Option<&TensorMeta> {
+        match reference {
+            Ref::Input(i) => self.inputs.get(i),
+            Ref::Const(i) => self.consts.get(i),
+            Ref::Node { node, output } => match self.nodes.get(node)?.outputs.get(output)? {
+                Slot::Tensor(meta) => Some(meta),
+                Slot::Other => None,
+            },
+        }
+    }
+}
+
+/// Read the recorded graph once and decide how each node is issued: RMSNorm
+/// chains become one kernel where the whole chain is recognised and nothing
+/// outside it reads an intermediate, `t`/`view`/`reshape`/`_unsafe_view` nodes
+/// that nothing writes through skip the dispatcher, everything else is issued
+/// as recorded. A chain that starts like RMSNorm and is not one is named in
+/// `refusals` with the node where it stopped being one.
+fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
+    let nodes = &trace.nodes;
+    let n = nodes.len();
+    let mut kinds: Vec<Kind> = (0..n).map(|_| Kind::Plain).collect();
+    let mut refusals: Vec<String> = Vec::new();
+
+    let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut seen: Vec<usize> = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        seen.clear();
+        node.args.iter().for_each(|a| a.node_refs(&mut seen));
+        node.kwargs.iter().for_each(|(_, a)| a.node_refs(&mut seen));
+        seen.sort_unstable();
+        seen.dedup();
+        for &read in &seen {
+            if read < n {
+                consumers[read].push(index);
+            }
+        }
+    }
+    let mut returned = vec![false; n];
+    for reference in &trace.outputs {
+        if let Ref::Node { node, .. } = reference {
+            if let Some(flag) = returned.get_mut(*node) {
+                *flag = true;
+            }
+        }
+    }
+
+    // Results a write can reach: the receiver of every mutating node and, up
+    // through the operators that alias their first operand, what it is a view of.
+    let mut written = vec![false; n];
+    for node in nodes {
+        if !is_mutating(&node.op) && !MUTATES_WITHOUT_UNDERSCORE.contains(&node.op.as_str()) {
+            continue;
+        }
+        let mut at = node_of(arg_at(node, 0, "self"));
+        while let Some(i) = at {
+            if written[i] {
+                break;
+            }
+            written[i] = true;
+            at = if ALIASING_OPS.contains(&nodes[i].op.as_str()) {
+                node_of(arg_at(&nodes[i], 0, "self"))
+            } else {
+                None
+            };
+        }
+    }
+
+    // RMSNorm.
+    let mut fused = 0usize;
+    for p in 0..n {
+        if nodes[p].op != "aten.pow.Tensor_Scalar" {
+            continue;
+        }
+        let two = match arg_at(&nodes[p], 1, "exponent") {
+            Some(Arg::Literal(e)) => e.bind(py).extract::<f64>().map(|v| v == 2.0).unwrap_or(false),
+            _ => false,
+        };
+        if !two {
+            continue;
+        }
+        match match_rms_norm(py, trace, &consumers, &returned, p) {
+            Ok(found) => {
+                let last = found.last;
+                for &inner in &found.plan.inner {
+                    kinds[inner] = Kind::Inner(last);
+                }
+                kinds[last] = Kind::RmsNorm(found.plan);
+                fused += 1;
+            }
+            Err(reason) => refusals.push(format!("RMSNorm candidate at node {p}: {reason}")),
+        }
+    }
+
+    // Views.
+    let mut view_only = 0usize;
+    for (index, node) in nodes.iter().enumerate() {
+        if matches!(kinds[index], Kind::Plain)
+            && VIEW_ONLY_OPS.contains(&node.op.as_str())
+            && !written[index]
+            && !returned[index]
+        {
+            kinds[index] = Kind::ViewOnly;
+            view_only += 1;
+        } else if VIEW_ONLY_OPS.contains(&node.op.as_str()) && matches!(kinds[index], Kind::Plain) {
+            let why = if written[index] { "a write reaches it" } else { "the trace returns it" };
+            refusals.push(format!("view node {index} ({}): {why}, so it is issued through the dispatcher", node.op));
+        }
+    }
+    Plan { kinds, refusals, fused, view_only }
+}
+
+struct Found {
+    plan: RmsNorm,
+    last: usize,
+}
+
+fn match_rms_norm(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    p: usize,
+) -> Result<Found, String> {
+    let nodes = &trace.nodes;
+    let sole = |from: usize, want: &str| -> Result<usize, String> {
+        if returned[from] {
+            return Err(format!("the trace returns the result of node {from}"));
+        }
+        match consumers[from].as_slice() {
+            [one] if nodes[*one].op == want => Ok(*one),
+            [one] => Err(format!("node {from} is read by {} ({one}), not {want}", nodes[*one].op)),
+            many => Err(format!("node {from} is read by {} nodes, not one {want}", many.len())),
+        }
+    };
+    let x = value_of(arg_at(&nodes[p], 0, "self")).ok_or("pow has no tensor operand")?;
+
+    let m = sole(p, "aten.mean.dim")?;
+    if node_of(arg_at(&nodes[m], 0, "self")) != Some(p) {
+        return Err(format!("mean node {m} does not read the pow"));
+    }
+    let dim_is_last = match arg_at(&nodes[m], 1, "dim") {
+        Some(Arg::Tuple(items)) | Some(Arg::List(items)) => match items.as_slice() {
+            [Arg::Literal(d)] => d.bind(py).extract::<i64>().map(|d| d == -1).unwrap_or(false),
+            _ => false,
+        },
+        _ => false,
+    };
+    let keepdim = match arg_at(&nodes[m], 2, "keepdim") {
+        Some(Arg::Literal(k)) => k.bind(py).extract::<bool>().unwrap_or(false),
+        _ => false,
+    };
+    if !dim_is_last || !keepdim || arity(&nodes[m]) != 3 {
+        return Err(format!("mean node {m} is not mean(-1, keepdim=True)"));
+    }
+
+    let a = sole(m, "aten.add.Scalar")?;
+    if node_of(arg_at(&nodes[a], 0, "self")) != Some(m) || arity(&nodes[a]) != 2 {
+        return Err(format!("add node {a} is not add(mean, scalar) without alpha"));
+    }
+    let eps = match arg_at(&nodes[a], 1, "other") {
+        Some(Arg::Literal(e)) => {
+            let bound = e.bind(py);
+            if bound.is_instance_of::<pyo3::types::PyFloat>() {
+                bound.extract::<f64>().ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+    .ok_or_else(|| format!("add node {a} adds something other than a Python float"))?;
+
+    let rs = sole(a, "aten.rsqrt.default")?;
+    if node_of(arg_at(&nodes[rs], 0, "self")) != Some(a) {
+        return Err(format!("rsqrt node {rs} does not read the add"));
+    }
+
+    let m1 = sole(rs, "aten.mul.Tensor")?;
+    let (s1, o1) = (arg_at(&nodes[m1], 0, "self"), arg_at(&nodes[m1], 1, "other"));
+    let reads_x = (node_of(o1) == Some(rs) && value_of(s1) == Some(x))
+        || (node_of(s1) == Some(rs) && value_of(o1) == Some(x));
+    if !reads_x || arity(&nodes[m1]) != 2 {
+        return Err(format!("product node {m1} is not x * rsqrt(...) over the pow's own input"));
+    }
+
+    let m2 = sole(m1, "aten.mul.Tensor")?;
+    let (s2, o2) = (arg_at(&nodes[m2], 0, "self"), arg_at(&nodes[m2], 1, "other"));
+    if arity(&nodes[m2]) != 2 {
+        return Err(format!("product node {m2} has more than two operands"));
+    }
+    let (weight, weight_first) = if node_of(o2) == Some(m1) {
+        (value_of(s2), true)
+    } else if node_of(s2) == Some(m1) {
+        (value_of(o2), false)
+    } else {
+        (None, false)
+    };
+    let weight = weight.ok_or_else(|| format!("product node {m2} does not scale the normalised value by a tensor"))?;
+
+    for (name, reference) in [("input", x), ("weight", weight)] {
+        match trace.meta_of(reference) {
+            Some(meta) if meta.dtype == TorchDType::Float32 && meta.device.starts_with("cpu") => {}
+            Some(meta) => {
+                return Err(format!(
+                    "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",
+                    meta.dtype.name(),
+                    meta.device
+                ))
+            }
+            None => return Err(format!("the {name} is not a recorded tensor")),
+        }
+    }
+    Ok(Found {
+        plan: RmsNorm { inner: [p, m, a, rs, m1], x, weight, eps, weight_first },
+        last: m2,
+    })
+}
+
+/// Counters a replay keeps (`torch._C._capture_replay_counters()`): the number
+/// of operators issued through the dispatcher, without it as a view, and as a
+/// fused kernel, since the last reset. A decode step's node count after
+/// fusion is these three added.
+static REPLAY_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_VIEW_ONLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_RMS_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn note_fallback(reason: &str) {
+    REPLAY_FUSED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    if reasons.len() < 16 && !reasons.iter().any(|r| r == reason) {
+        reasons.push(reason.to_owned());
+    }
+}
+
+fn profile_add(op: &str, started: std::time::Instant) {
+    let spent = started.elapsed().as_nanos() as u64;
+    let mut table = REPLAY_PROFILE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let row = table.entry(op.to_owned()).or_insert((0, 0));
+    row.0 += 1;
+    row.1 += spent;
+}
+
+#[pyfunction]
+#[pyo3(name = "_capture_replay_counters")]
+#[pyo3(signature = (reset = false))]
+fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, PyDict>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let take = |counter: &std::sync::atomic::AtomicU64| {
+        if reset { counter.swap(0, Relaxed) } else { counter.load(Relaxed) }
+    };
+    let out = PyDict::new(py);
+    out.set_item("dispatched", take(&REPLAY_DISPATCHES))?;
+    out.set_item("view_only", take(&REPLAY_VIEW_ONLY))?;
+    out.set_item("fused_rms_norm", take(&REPLAY_FUSED_RMS_NORM))?;
+    out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
+    let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    out.set_item("fallback_reasons", PyList::new(py, reasons.iter())?)?;
+    if reset {
+        reasons.clear();
+    }
+    Ok(out)
+}
+
 /// Live values during a replay, indexed the way `Ref` indexes them.
 pub(crate) struct Env {
     pub(crate) inputs: Vec<Py<PyAny>>,
@@ -2332,6 +2697,25 @@ impl Env {
 impl PyCaptureTrace {
     fn __len__(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// What a replay does with this trace's nodes (issue #536): how many are
+    /// issued as recorded, as views without the dispatcher, and folded into a
+    /// fused kernel, and every pattern the fuser looked at and did not take.
+    fn fusion<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let plan = self.plan(py);
+        let folded = plan.kinds.iter().filter(|k| matches!(k, Kind::Inner(_))).count();
+        let out = PyDict::new(py);
+        out.set_item("nodes", self.nodes.len())?;
+        out.set_item("fused_rms_norm", plan.fused)?;
+        out.set_item("folded_into_fused", folded)?;
+        out.set_item("view_only", plan.view_only)?;
+        // Kernels a replay issues: every node, less the ones folded away. Of
+        // those, `view_only` skip the dispatcher.
+        out.set_item("issued", self.nodes.len() - folded)?;
+        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.view_only - plan.fused)?;
+        out.set_item("refusals", PyList::new(py, plan.refusals.iter())?)?;
+        Ok(out)
     }
 
     /// Whether the trace holds in-place ops and replays them in order.
@@ -2650,7 +3034,8 @@ impl PyCaptureTrace {
 
     /// For each node, the nodes whose results can be let go once it has run:
     /// those no later node names and the trace does not return.
-    fn release_after(&self) -> &Vec<Vec<usize>> {
+    fn release_after(&self, py: Python<'_>) -> &Vec<Vec<usize>> {
+        let plan = self.plan(py);
         self.release_after.get_or_init(|| {
             // The last node that reads each node's results; itself if none does.
             let mut last: Vec<usize> = (0..self.nodes.len()).collect();
@@ -2659,9 +3044,15 @@ impl PyCaptureTrace {
                 seen.clear();
                 node.args.iter().for_each(|a| a.node_refs(&mut seen));
                 node.kwargs.iter().for_each(|(_, a)| a.node_refs(&mut seen));
+                // A node folded into a fused kernel reads its operands when the
+                // kernel runs, at the fused kernel's own position.
+                let at = match plan.kinds[index] {
+                    Kind::Inner(runs_at) => runs_at,
+                    _ => index,
+                };
                 for &read in &seen {
                     if read < last.len() {
-                        last[read] = last[read].max(index);
+                        last[read] = last[read].max(at);
                     }
                 }
             }
@@ -2739,62 +3130,43 @@ impl PyCaptureTrace {
             env.inputs.push(value.clone().unbind());
         }
 
-        let release_after = release.then(|| self.release_after());
+        let release_after = release.then(|| self.release_after(py));
+        // The plan is a replay's: a trace read back for `backward` keeps every
+        // node's own result and is issued node by node.
+        let plan = release.then(|| self.plan(py));
         let (mut held, mut held_peak) = (0usize, 0usize);
-        for (index, node) in self.nodes.iter().enumerate() {
-            let args: PyResult<Vec<_>> = node.args.iter().map(|a| a.materialise(py, &env)).collect();
-            let args = PyTuple::new(py, args?)?;
-            // No dictionary for a node recorded without keywords (most of them).
-            let kwargs = if node.kwargs.is_empty() {
-                None
-            } else {
-                let kwargs = PyDict::new(py);
-                for (name, arg) in &node.kwargs {
-                    kwargs.set_item(name, arg.materialise(py, &env)?)?;
+        for index in 0..self.nodes.len() {
+            let kind = plan.map(|p| &p.kinds[index]);
+            match kind {
+                Some(Kind::Inner(_)) => env.nodes.push(Vec::new()),
+                Some(Kind::RmsNorm(fused)) => {
+                    let started = REPLAY_PROFILE
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .then(std::time::Instant::now);
+                    let slots = match self.rms_norm_fused(py, &env, fused)? {
+                        Some(out) => {
+                            REPLAY_FUSED_RMS_NORM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(started) = started {
+                                profile_add("fused.rms_norm_f32", started);
+                            }
+                            vec![out]
+                        }
+                        None => {
+                            // The six operators, as recorded.
+                            for &inner in &fused.inner {
+                                let slots = self.exec_node(py, &env, inner, false)?;
+                                env.nodes[inner] = slots;
+                            }
+                            self.exec_node(py, &env, index, false)?
+                        }
+                    };
+                    env.nodes.push(slots);
                 }
-                Some(kwargs)
-            };
-            let started = REPLAY_PROFILE
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .then(std::time::Instant::now);
-            let produced =
-                crate::aten::aten_dispatch(py, &node.op, &args, kwargs.as_ref())?.into_bound(py);
-            if let Some(started) = started {
-                let spent = started.elapsed().as_nanos() as u64;
-                let mut table = REPLAY_PROFILE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-                let row = table.entry(node.op.clone()).or_insert((0, 0));
-                row.0 += 1;
-                row.1 += spent;
-            }
-            let slots = match sequence_items(&produced) {
-                Some(items) if node.sequence => items,
-                None if !node.sequence => vec![produced],
-                // A trace that recorded three results and got two back has met
-                // a shape it was not recorded under. Guarding the arity is the
-                // cheapest place dynamic shape shows itself -- `split` is the
-                // op where it will.
-                _ => {
-                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "torch._C capture: replaying {} returned a differently shaped result \
-                         than the recording did",
-                        node.op
-                    )))
+                other => {
+                    let slots = self.exec_node(py, &env, index, matches!(other, Some(Kind::ViewOnly)))?;
+                    env.nodes.push(slots);
                 }
-            };
-            if slots.len() != node.outputs.len() {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "torch._C capture: replaying {} returned {} results and the recording \
-                     had {}",
-                    node.op,
-                    slots.len(),
-                    node.outputs.len()
-                )));
             }
-            env.nodes.push(slots.into_iter().map(|s| s.unbind()).collect());
-            // The arguments first: they hold the last references to what is
-            // released below.
-            drop(args);
-            drop(kwargs);
             held += 1;
             held_peak = held_peak.max(held);
             if let Some(after) = release_after {
@@ -2809,6 +3181,111 @@ impl PyCaptureTrace {
         }
 
         Ok(env)
+    }
+
+    /// One recorded node, issued: its operands read out of `env`, the kernel
+    /// run, the result checked against what was recorded. `view_only` asks for
+    /// the dispatcher-free path of `aten::view_only_fast`; whatever it declines
+    /// goes through `aten_dispatch` as before.
+    fn exec_node(
+        &self,
+        py: Python<'_>,
+        env: &Env,
+        index: usize,
+        view_only: bool,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let node = &self.nodes[index];
+        let args: PyResult<Vec<_>> = node.args.iter().map(|a| a.materialise(py, env)).collect();
+        let args = PyTuple::new(py, args?)?;
+        // No dictionary for a node recorded without keywords (most of them).
+        let kwargs = if node.kwargs.is_empty() {
+            None
+        } else {
+            let kwargs = PyDict::new(py);
+            for (name, arg) in &node.kwargs {
+                kwargs.set_item(name, arg.materialise(py, env)?)?;
+            }
+            Some(kwargs)
+        };
+        let started = REPLAY_PROFILE
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(std::time::Instant::now);
+        let fast = if view_only {
+            crate::aten::view_only_fast(py, &node.op, &args, kwargs.as_ref())?
+        } else {
+            None
+        };
+        let produced = match fast {
+            Some(out) => {
+                REPLAY_VIEW_ONLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                out.into_bound(py)
+            }
+            None => {
+                REPLAY_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::aten::aten_dispatch(py, &node.op, &args, kwargs.as_ref())?.into_bound(py)
+            }
+        };
+        if let Some(started) = started {
+            profile_add(&node.op, started);
+        }
+        let slots = match sequence_items(&produced) {
+            Some(items) if node.sequence => items,
+            None if !node.sequence => vec![produced],
+            // A trace that recorded three results and got two back has met
+            // a shape it was not recorded under. Guarding the arity is the
+            // cheapest place dynamic shape shows itself -- `split` is the
+            // op where it will.
+            _ => {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "torch._C capture: replaying {} returned a differently shaped result \
+                     than the recording did",
+                    node.op
+                )))
+            }
+        };
+        if slots.len() != node.outputs.len() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "torch._C capture: replaying {} returned {} results and the recording \
+                 had {}",
+                node.op,
+                slots.len(),
+                node.outputs.len()
+            )));
+        }
+        // The arguments first: they hold the last references to what the
+        // caller releases next.
+        drop(args);
+        drop(kwargs);
+        Ok(slots.into_iter().map(|s| s.unbind()).collect())
+    }
+
+    /// The fused RMSNorm of `fused`, or `None` when this call is not one the
+    /// kernel takes (the reason is kept for `fusion()`), in which case the
+    /// caller issues the six recorded operators.
+    fn rms_norm_fused(
+        &self,
+        py: Python<'_>,
+        env: &Env,
+        fused: &RmsNorm,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let x = env.get(py, fused.x)?;
+        let weight = env.get(py, fused.weight)?;
+        let (Ok(x), Ok(weight)) = (x.extract::<PyTensorBase>(), weight.extract::<PyTensorBase>())
+        else {
+            note_fallback("an operand is not a tensor");
+            return Ok(None);
+        };
+        match crate::aten::rms_norm_f32_fused(py, &x, &weight, fused.eps, fused.weight_first)? {
+            Ok(out) => Ok(Some(out)),
+            Err(reason) => {
+                note_fallback(&reason);
+                Ok(None)
+            }
+        }
+    }
+
+    fn plan(&self, py: Python<'_>) -> &Plan {
+        self.plan.get_or_init(|| build_plan(py, self))
     }
 
     fn check_guard(&self, index: usize, seen: &TensorMeta) -> PyResult<()> {
@@ -3020,6 +3497,7 @@ pub fn capture_end(py: Python<'_>, outputs: &Bound<'_, PyAny>) -> PyResult<PyCap
         outputs: refs,
         in_place: rec.in_place,
         release_after: std::sync::OnceLock::new(),
+        plan: std::sync::OnceLock::new(),
     })
 }
 
@@ -3258,6 +3736,7 @@ pub fn eager_backward<'py>(
         outputs: vec![reference],
         in_place: false,
         release_after: std::sync::OnceLock::new(),
+        plan: std::sync::OnceLock::new(),
     };
     // **A freed graph behind an operand (issue #144).** Walk from `output`
     // over the nodes it depends on and look at the constants they read. A
@@ -3558,6 +4037,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(capture_active, m)?)?;
     m.add_function(wrap_pyfunction!(capture_replay_profile, m)?)?;
     m.add_function(wrap_pyfunction!(capture_replay_held_peak, m)?)?;
+    m.add_function(wrap_pyfunction!(capture_replay_counters, m)?)?;
     m.add_function(wrap_pyfunction!(capture_reason, m)?)?;
     m.add_function(wrap_pyfunction!(capture_begin, m)?)?;
     m.add_function(wrap_pyfunction!(capture_abandon, m)?)?;
