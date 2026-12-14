@@ -11602,6 +11602,105 @@ pub(crate) fn rms_norm_f32_fused(
     Ok(Ok(crate::tensor::promote(py, out)?))
 }
 
+/// SiLU times up projection as one kernel (issue #536): the recorded
+/// `silu(gate)` and `mul(silu, up)` (either operand order) for two `float32`
+/// host tensors, issued by the replay as one call. The steps are the bodies of
+/// the two kernels it replaces, with the same candle calls in the same order:
+/// `silu_default` (`silu`, in `f32`) and `arith_tensor`'s `Mul` for `f32`
+/// operands (`broadcast_mul`, one rounding). Nothing is computed differently;
+/// what is saved is the second trip through `aten_dispatch` and the
+/// intermediate's wrapper.
+///
+/// `Ok(Err(reason))` is a call this kernel does not take (the replay then runs
+/// the two operators): grad mode on, a non-`float32`, non-host, non-dense
+/// operand, or two operands of different shapes (broadcasting has rules of its
+/// own in the unfused op).
+pub(crate) fn silu_mul_f32_fused(
+    py: Python<'_>,
+    gate: &PyTensorBase,
+    up: &PyTensorBase,
+    silu_first: bool,
+) -> PyResult<Result<Py<PyAny>, String>> {
+    const OP: &str = "aten.mul.Tensor (fused SiLU times up)";
+    if crate::tensor::grad_enabled_flag() {
+        return Ok(Err("grad mode is on".to_owned()));
+    }
+    for (name, t) in [("gate", gate), ("up", up)] {
+        if t.tag() != TorchDType::Float32 {
+            return Ok(Err(format!("the {name} is torch.{}, not float32", t.tag().name())));
+        }
+    }
+    let (gt, ut) = match (gate.tensor(), up.tensor()) {
+        (Ok(gt), Ok(ut)) => (gt, ut),
+        _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
+    };
+    if !gt.device().is_cpu() || !ut.device().is_cpu() {
+        return Ok(Err("an operand is not on the host".to_owned()));
+    }
+    if gt.dtype() != candle_core::DType::F32 || ut.dtype() != candle_core::DType::F32 {
+        return Ok(Err("an operand is not stored as f32".to_owned()));
+    }
+    if gt.dims() != ut.dims() {
+        return Ok(Err("the operands differ in shape".to_owned()));
+    }
+    let storage = candle_core::DType::F32;
+    let err = |e| candle_err(OP, e);
+    let activated = gt
+        .fast_to(storage)
+        .and_then(|t| t.silu())
+        .and_then(|t| t.fast_to(storage))
+        .map_err(err)?;
+    let out = if silu_first {
+        apply_arith(OP, Arith::Mul, &activated.fast_to(storage).map_err(err)?, &ut.fast_to(storage).map_err(err)?)?
+    } else {
+        apply_arith(OP, Arith::Mul, &ut.fast_to(storage).map_err(err)?, &activated.fast_to(storage).map_err(err)?)?
+    }
+    .fast_to(storage)
+    .map_err(err)?;
+    let out = finish(py, out, TorchDType::Float32)?;
+    Ok(Ok(crate::tensor::promote(py, out)?))
+}
+
+/// Whether `aten._to_copy` with these arguments hands back exactly its input:
+/// the same dtype, the same device, no layout / pin_memory / memory-format
+/// request, and a contiguous source (a contiguous copy has the source's own
+/// layout, so the values and strides a reader sees are the same).
+fn to_copy_is_noop(
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+    input: &PyTensorBase,
+) -> bool {
+    if args.len() > 1 {
+        return false;
+    }
+    match dtype_arg(args, kwargs, 1, "dtype") {
+        Ok(None) => {}
+        Ok(Some(tag)) if tag == input.tag() => {}
+        _ => return false,
+    }
+    if let Some(kw) = kwargs {
+        for (name, value) in kw.iter() {
+            let name = name.extract::<String>().unwrap_or_default();
+            let ok = match name.as_str() {
+                "dtype" | "non_blocking" => true,
+                "layout" | "pin_memory" => value.is_none(),
+                "device" => {
+                    value.is_none()
+                        || PyDevice::coerce(&value)
+                            .map(|label| label.__str__() == input.device_label().__str__())
+                            .unwrap_or(false)
+                }
+                "memory_format" => value.is_none() || value.to_string().contains("preserve_format"),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    input.tensor().map(|t| t.is_contiguous()).unwrap_or(false)
+}
+
 /// A view operator of the replay without the dispatcher around it (issue
 /// #536). `aten.t`, `aten.view`, `aten.reshape` and `aten._unsafe_view` do no
 /// arithmetic: the kernel is a change of strides or shape over the same
@@ -11621,7 +11720,16 @@ pub(crate) fn view_only_fast(
 ) -> PyResult<Option<Py<PyAny>>> {
     if !matches!(
         op,
-        "aten.t.default" | "aten.view.default" | "aten.reshape.default" | "aten._unsafe_view.default"
+        "aten.t.default"
+            | "aten.view.default"
+            | "aten.reshape.default"
+            | "aten._unsafe_view.default"
+            | "aten.transpose.int"
+            | "aten.unsqueeze.default"
+            | "aten.slice.Tensor"
+            | "aten.select.int"
+            | "aten._to_copy.default"
+            | "aten.add.Tensor"
     ) || crate::tensor::grad_enabled_flag()
     {
         return Ok(None);
@@ -11650,7 +11758,37 @@ pub(crate) fn view_only_fast(
     if !plain_tag || !host_dense {
         return Ok(None);
     }
+    if op == "aten.add.Tensor" {
+        // The residual add: the add kernel itself (`add_tensor`), without the
+        // dispatcher, for two float32 host tensors and no `alpha`. Same kernel,
+        // same bits.
+        let second = optional(args, kwargs, 1, "other").ok().flatten();
+        let both_f32 = args.len() + kwargs.map_or(0, |k| k.len()) == 2
+            && input.tag() == TorchDType::Float32
+            && second.as_ref().and_then(|b| b.extract::<PyTensorBase>().ok()).is_some_and(|b| {
+                b.tag() == TorchDType::Float32
+                    && matches!(b.repr(), crate::tensor::Repr::Dense(inner) if inner.device().is_cpu())
+            });
+        if !both_f32 {
+            return Ok(None);
+        }
+        return Ok(Some(crate::tensor::promote(py, add_tensor(py, args, kwargs)?)?));
+    }
     let out = match op {
+        // A `to` that changes nothing: the plan has already checked that no
+        // write reaches the source or the result and that the trace does not
+        // return the result, so the copy the dispatcher would make cannot be
+        // told from the source itself. Anything that is not exactly a no-op
+        // (another dtype or device, a layout or memory-format request, a
+        // non-contiguous source whose copy would be laid out differently) is
+        // not taken and goes through the dispatcher.
+        "aten._to_copy.default" => {
+            return Ok(if to_copy_is_noop(args, kwargs, &input) { Some(first.unbind()) } else { None });
+        }
+        "aten.transpose.int" => transpose_int(py, args, kwargs)?,
+        "aten.unsqueeze.default" => unsqueeze_default(py, args, kwargs)?,
+        "aten.slice.Tensor" => slice_tensor(py, args, kwargs)?,
+        "aten.select.int" => select_int(py, args, kwargs)?,
         "aten.t.default" => t_default(py, args, kwargs)?,
         "aten.view.default" => {
             reshape_like(py, args, kwargs, "aten.view.default", "size", Unviewable::Refuse)?

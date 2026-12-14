@@ -326,6 +326,201 @@ def test_view_nodes_skip_the_dispatcher_unless_a_write_reaches_them():
           "them, and those are named")
 
 
+def test_getitem_unsqueeze_transpose_slice_skip_the_dispatcher_unless_a_write_reaches_them():
+    """Issue #536 step 2: `transpose`, `unsqueeze`, `slice` and `select` take the same dispatcher-free road
+    as `view`, under the same rule: a write that reaches the node, or a trace that returns it, sends it
+    through the dispatcher and is named. The answer is `torch.equal` to eager's."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(3)
+
+    def fn(x):
+        a = x.transpose(0, 1)[1:3]
+        b = a.unsqueeze(0)[0, 1]
+        return (b * 2.0).sum() + a.sum()
+
+    with torch.no_grad():
+        x = torch.randn(4, 5, 6)
+        torch._C._capture_begin([x])
+        out = fn(x)
+        trace = torch._C._capture_end([out])
+        report = trace.fusion()
+        assert report["view_only"] >= 4 and report["refusals"] == [], report
+        x2 = torch.randn(4, 5, 6)
+        torch._C._capture_replay_counters(True)
+        (have,) = trace.replay([x2])
+        counters = torch._C._capture_replay_counters(True)
+        assert counters["view_only"] == report["view_only"], (counters, report)
+        assert torch.equal(have, fn(x2)), "a view fast path changed the answer"
+        # A write through a slice, and a returned transpose: both go through the dispatcher, named.
+        cache = torch.zeros(3, 4)
+        torch._C._capture_begin([cache], in_place=True)
+        sl = cache[1:3]
+        sl.add_(1.0)
+        tr = cache.transpose(0, 1)
+        trace = torch._C._capture_end([tr])
+        report = trace.fusion()
+        assert report["view_only"] == 0 and len(report["refusals"]) == 2, report
+        assert any("a write reaches it" in r for r in report["refusals"]), report["refusals"]
+        assert any("the trace returns it" in r for r in report["refusals"]), report["refusals"]
+        fresh = torch.zeros(3, 4)
+        (have,) = trace.replay([fresh])
+        assert torch.equal(fresh[1:3], torch.ones(2, 4)) and torch.equal(have, fresh.transpose(0, 1))
+    print("ok   compile_replay: transpose, unsqueeze, slice and select skip the dispatcher unless a write reaches "
+          "them or the trace returns them")
+
+
+def test_a_to_that_changes_nothing_is_the_source_unless_a_write_could_tell():
+    """Issue #536 step 2: `_to_copy` to the same dtype and device is run without a copy when no write reaches
+    its source or its result and the trace does not return it; a different dtype is still a real copy; a
+    source that is written in place keeps the copy (and is named)."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(4)
+    to_copy = torch.ops.aten._to_copy.default
+    with torch.no_grad():
+        x = torch.randn(3, 4)
+        torch._C._capture_begin([x])
+        out = to_copy(x, dtype=torch.float32) * 2.0 + to_copy(x, dtype=torch.float64).float()
+        trace = torch._C._capture_end([out])
+        report = trace.fusion()
+        assert report["maybe_noop_to"] == 3 and report["refusals"] == [], report   # two to float32, one back
+        x2 = torch.randn(3, 4)
+        torch._C._capture_replay_counters(True)
+        (have,) = trace.replay([x2])
+        counters = torch._C._capture_replay_counters(True)
+        # The float32 one is elided; the float64 one is a real conversion and is dispatched.
+        assert counters["view_only"] == 1, counters
+        assert torch.equal(have, x2 * 2.0 + x2.double().float())
+        # The source is written in place after the copy was read: the copy must stay a copy.
+        cache = torch.zeros(3)
+        torch._C._capture_begin([cache], in_place=True)
+        before = to_copy(cache, dtype=torch.float32)
+        cache.add_(1.0)
+        out = before + 0.0
+        trace = torch._C._capture_end([out])
+        report = trace.fusion()
+        assert report["maybe_noop_to"] == 0 and any("write reaches its source" in r for r in report["refusals"]), report
+        fresh = torch.zeros(3)
+        (have,) = trace.replay([fresh])
+        assert torch.equal(have, torch.zeros(3)) and torch.equal(fresh, torch.ones(3)), (have, fresh)
+    print("ok   compile_replay: a no-op `to` is the source itself unless a write could tell, and is named when not")
+
+
+def _gate(torch, g, u, silu_first=True):
+    s = torch.nn.functional.silu(g)
+    return s * u if silu_first else u * s
+
+
+def test_a_recorded_silu_times_up_replays_as_one_kernel_bit_equal_to_the_two_operators():
+    """Issue #536 step 2: `silu(g)` read only by `mul(silu, u)` is one kernel, bit-equal (`torch.equal`) to the
+    two eager operators for both operand orders; a silu the trace also returns, a float64 pair and grad mode
+    on are refused by name and replay unfused with eager's answer."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(5)
+    with torch.no_grad():
+        for silu_first in (True, False):
+            g, u = torch.randn(1, 1, 1536) * 3.0, torch.randn(1, 1, 1536)
+            torch._C._capture_begin([g, u])
+            out = _gate(torch, g, u, silu_first)
+            trace = torch._C._capture_end([out])
+            report = trace.fusion()
+            assert report["fused_silu_mul"] == 1 and report["folded_into_fused"] == 1, report
+            assert report["refusals"] == [] and report["issued"] == len(trace) - 1, report
+            g2, u2 = torch.randn(1, 1, 1536) * 9.0, torch.randn(1, 1, 1536)
+            torch._C._capture_replay_counters(True)
+            (have,) = trace.replay([g2, u2])
+            counters = torch._C._capture_replay_counters(True)
+            assert counters["fused_silu_mul"] == 1 and counters["dispatched"] == 0, counters
+            assert torch.equal(have, _gate(torch, g2, u2, silu_first)), "the fused kernel is not bit-equal"
+        # The silu is returned as well: folding it away would lose it.
+        g, u = torch.randn(2, 8), torch.randn(2, 8)
+        torch._C._capture_begin([g, u])
+        s = torch.nn.functional.silu(g)
+        trace = torch._C._capture_end([s * u, s])
+        report = trace.fusion()
+        assert report["fused_silu_mul"] == 0 and len(report["refusals"]) == 1, report
+        assert "returns" in report["refusals"][0], report["refusals"]
+        have, have_s = trace.replay([g, u])
+        assert torch.equal(have_s, torch.nn.functional.silu(g)) and torch.equal(have, _gate(torch, g, u))
+        # float64: matched by shape, refused by dtype, by name.
+        g, u = torch.randn(2, 8, dtype=torch.float64), torch.randn(2, 8, dtype=torch.float64)
+        torch._C._capture_begin([g, u])
+        out = _gate(torch, g, u)
+        trace = torch._C._capture_end([out])
+        report = trace.fusion()
+        assert report["fused_silu_mul"] == 0 and "float64" in report["refusals"][0], report
+        (have,) = trace.replay([g, u])
+        assert torch.equal(have, _gate(torch, g, u))
+        # Fused by shape, refused at run time: grad mode on.
+        g, u = torch.randn(2, 8), torch.randn(2, 8)
+        torch._C._capture_begin([g, u])
+        out = _gate(torch, g, u)
+        trace = torch._C._capture_end([out])
+        assert trace.fusion()["fused_silu_mul"] == 1
+        torch._C._capture_replay_counters(True)
+        with torch.enable_grad():
+            (have,) = trace.replay([g, u])
+        counters = torch._C._capture_replay_counters(True)
+        assert counters["fused_silu_mul"] == 0 and counters["fused_fallbacks"] == 1, counters
+        assert counters["fallback_reasons"] == ["grad mode is on"] and counters["dispatched"] == 2, counters
+        assert torch.equal(have, _gate(torch, g, u))
+    print("ok   compile_replay: SiLU times up replays as one kernel, bit-equal to the two operators; the cases it "
+          "does not take are named and replay unfused")
+
+
+def test_a_residual_add_read_by_an_rmsnorm_runs_without_the_dispatcher_bit_equal():
+    """Issue #536 step 2: `h = a + b` followed by `rmsnorm(h)` runs the add kernel itself without the
+    dispatcher; `torch.equal` to eager. It is not folded into the norm's kernel (h is also the next
+    residual's operand), so the node count is unchanged and the counters say which road ran. An add nothing
+    normalises, and a float64 one, stay on the dispatcher."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(6)
+
+    def block(a, b, w):
+        h = a + b
+        return h + _rms(torch, h, w), (a + 1.0) + b   # the second add is read by nothing normalising
+
+    with torch.no_grad():
+        a, b, w = torch.randn(1, 3, 64), torch.randn(1, 3, 64), torch.randn(64)
+        torch._C._capture_begin([a, b, w])
+        outs = block(a, b, w)
+        trace = torch._C._capture_end(list(outs))
+        report = trace.fusion()
+        assert report["fused_rms_norm"] == 1 and report["fast_residual_adds"] == 1, report
+        a2, b2 = torch.randn(1, 3, 64), torch.randn(1, 3, 64)
+        torch._C._capture_replay_counters(True)
+        have = trace.replay([a2, b2, w])
+        counters = torch._C._capture_replay_counters(True)
+        assert counters["fused_rms_norm"] == 1, counters
+        want = block(a2, b2, w)
+        assert all(torch.equal(h, e) for h, e in zip(have, want)), "the residual add is not bit-equal"
+        a, b = torch.randn(1, 3, 64, dtype=torch.float64), torch.randn(1, 3, 64, dtype=torch.float64)
+        w = torch.randn(64, dtype=torch.float64)
+        torch._C._capture_begin([a, b, w])
+        outs = block(a, b, w)
+        trace = torch._C._capture_end(list(outs))
+        assert trace.fusion()["fast_residual_adds"] == 0
+        have = trace.replay([a, b, w])
+        assert all(torch.equal(h, e) for h, e in zip(have, block(a, b, w)))
+    print("ok   compile_replay: a residual add read by an RMSNorm runs without the dispatcher, bit-equal; others "
+          "stay on it")
+
+
 def test_without_the_mode_an_in_place_operator_is_still_refused():
     got = _imports()
     if got is None:
