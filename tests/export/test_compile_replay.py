@@ -197,6 +197,135 @@ def test_a_replay_lets_a_result_go_after_its_last_reader():
     print(f"ok   compile_replay: a replay of 52 nodes holds {peak} results at most; backward still reads all")
 
 
+def _rms(torch, x, w, eps=1e-5, weight_first=True):
+    """RMSNorm as transformers writes it for a float32 hidden state."""
+    y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    return w * y if weight_first else y * w
+
+
+def test_a_recorded_rmsnorm_replays_as_one_kernel_bit_equal_to_the_six_operators():
+    """Issue #536. `pow, mean, add, rsqrt, mul, mul` over a float32 host tensor are matched in the
+    recorded graph and replayed as one kernel; the answer is bit-equal (`torch.equal`, not a
+    tolerance) to the eager six, for either operand order of the last product, and the counters say
+    which road ran. Turning the fuser off (never matching) turns the counter assertions red; a kernel
+    that rounds differently turns `torch.equal` red."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for weight_first in (True, False):
+            x, w = torch.randn(1, 3, 576), torch.randn(576)
+            torch._C._capture_begin([x, w])
+            out = _rms(torch, x, w, 1e-5, weight_first)
+            trace = torch._C._capture_end([out])
+            report = trace.fusion()
+            assert report["fused_rms_norm"] == 1 and report["folded_into_fused"] == 5, report
+            assert report["issued"] == len(trace) - 5 and report["refusals"] == [], report
+            x2, w2 = torch.randn(1, 3, 576) * 7.0, torch.randn(576)
+            torch._C._capture_replay_counters(True)
+            (have,) = trace.replay([x2, w2])
+            counters = torch._C._capture_replay_counters(True)
+            assert counters["fused_rms_norm"] == 1 and counters["fused_fallbacks"] == 0, counters
+            assert counters["dispatched"] == 0, counters   # nothing else was recorded
+            assert torch.equal(have, _rms(torch, x2, w2, 1e-5, weight_first)), "the fused kernel is not bit-equal"
+    print("ok   compile_replay: a recorded RMSNorm replays as one kernel, bit-equal to the six operators, "
+          "for both operand orders")
+
+
+def test_an_rmsnorm_the_fuser_does_not_take_is_named_and_still_replays_unfused():
+    """Issue #536: the unfused replay is the fallback and every refusal is named."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(1)
+    with torch.no_grad():
+        # An intermediate the program also returns: folding it away would lose it.
+        x, w = torch.randn(2, 64), torch.randn(64)
+        torch._C._capture_begin([x, w])
+        mean = x.pow(2).mean(-1, keepdim=True)
+        out = w * (x * torch.rsqrt(mean + 1e-6))
+        trace = torch._C._capture_end([out, mean])
+        report = trace.fusion()
+        assert report["fused_rms_norm"] == 0 and len(report["refusals"]) == 1, report
+        assert "node" in report["refusals"][0] and "returns" in report["refusals"][0], report["refusals"]
+        x2 = torch.randn(2, 64)
+        have, have_mean = trace.replay([x2, w])
+        assert torch.equal(have_mean, x2.pow(2).mean(-1, keepdim=True)) and torch.equal(have, _rms(torch, x2, w, 1e-6))
+        # float64: matched by shape, refused by dtype, by name.
+        x, w = torch.randn(2, 64, dtype=torch.float64), torch.randn(64, dtype=torch.float64)
+        torch._C._capture_begin([x, w])
+        out = _rms(torch, x, w)
+        trace = torch._C._capture_end([out])
+        report = trace.fusion()
+        assert report["fused_rms_norm"] == 0 and "float64" in report["refusals"][0], report
+        x2 = torch.randn(2, 64, dtype=torch.float64)
+        (have,) = trace.replay([x2, w])
+        assert torch.equal(have, _rms(torch, x2, w)), "the unfused fallback changed the answer"
+        # Fused by shape, refused at run time: grad mode on. The six run, the answer is eager's.
+        x, w = torch.randn(2, 64), torch.randn(64)
+        torch._C._capture_begin([x, w])
+        out = _rms(torch, x, w)
+        trace = torch._C._capture_end([out])
+        assert trace.fusion()["fused_rms_norm"] == 1
+        torch._C._capture_replay_counters(True)
+        with torch.enable_grad():
+            (have,) = trace.replay([x, w])
+        counters = torch._C._capture_replay_counters(True)
+        assert counters["fused_rms_norm"] == 0 and counters["fused_fallbacks"] == 1, counters
+        assert counters["fallback_reasons"] == ["grad mode is on"], counters
+        assert counters["dispatched"] == 6, counters
+        assert torch.equal(have, _rms(torch, x, w))
+    print("ok   compile_replay: an RMSNorm with a returned intermediate, a float64 one and one replayed with grad "
+          "mode on are refused by name and replay unfused with the eager answer")
+
+
+def test_view_nodes_skip_the_dispatcher_unless_a_write_reaches_them():
+    """Issue #536: `t`, `view`, `reshape` and `_unsafe_view` run without `aten_dispatch` when nothing
+    writes through them and the trace does not return them; a view that a write reaches, or that the
+    trace returns, goes through the dispatcher as before, and is named."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(2)
+    with torch.no_grad():
+        x, w = torch.randn(1, 4, 6), torch.randn(5, 6)
+        torch._C._capture_begin([x, w])
+        out = torch.matmul(x, w.t()).view(1, 4, 5).reshape(4, 5).sum()
+        trace = torch._C._capture_end([out])
+        report = trace.fusion()
+        assert report["view_only"] == 3, report            # t, view, reshape
+        assert report["through_dispatcher"] == len(trace) - 3, report
+        x2, w2 = torch.randn(1, 4, 6), torch.randn(5, 6)
+        torch._C._capture_replay_counters(True)
+        (have,) = trace.replay([x2, w2])
+        counters = torch._C._capture_replay_counters(True)
+        assert counters["view_only"] == 3 and counters["dispatched"] == len(trace) - 3, counters
+        assert torch.equal(have, torch.matmul(x2, w2.t()).view(1, 4, 5).reshape(4, 5).sum())
+        # A write through a view: the view is issued through the dispatcher, so the cache sees it.
+        cache = torch.zeros(2, 6)
+        torch._C._capture_begin([cache], in_place=True)
+        v = cache.view(12)
+        v.add_(1.0)
+        returned = cache.view(3, 4)
+        trace = torch._C._capture_end([returned])
+        report = trace.fusion()
+        assert report["view_only"] == 0 and len(report["refusals"]) == 2, report
+        assert any("a write reaches it" in r for r in report["refusals"]), report["refusals"]
+        assert any("the trace returns it" in r for r in report["refusals"]), report["refusals"]
+        fresh = torch.zeros(2, 6)
+        (have,) = trace.replay([fresh])
+        assert torch.equal(fresh, torch.ones(2, 6)) and torch.equal(have, torch.ones(3, 4)), (fresh, have)
+    print("ok   compile_replay: view nodes skip the dispatcher unless a write reaches them or the trace returns "
+          "them, and those are named")
+
+
 def test_without_the_mode_an_in_place_operator_is_still_refused():
     got = _imports()
     if got is None:
