@@ -21,7 +21,7 @@ and printed as `SKIP <backend>: <reason>`; CPU is never substituted for an accel
                                      request 2026-12-14); always recorded as refused, with the reason below
 
 Precision axis (owner, 2026-12-14: performance is compared per precision, never across precisions):
-  --precisions fp32,fp16,bf16,int8 runs every engine at every precision it genuinely supports and the
+  --precisions fp32,fp16,bf16,int8,fp8,int4 runs every engine at every precision it genuinely supports and the
   result is `models -> <model> -> <precision> -> <backend> -> row`; each row records
   `precision: {label, weights, activations}` (activations only as far as known). A table is printed per
   precision and only its own rows are compared. An engine that lacks a precision is recorded as refused
@@ -169,31 +169,48 @@ ORT_PROVIDER = {
     "onnxruntime-coreml": "CoreMLExecutionProvider",
     "onnxruntime-qnn": "QNNExecutionProvider",
 }
-PRECISIONS = ["fp32", "fp16", "bf16", "int8"]
+PRECISIONS = ["fp32", "fp16", "bf16", "fp8", "int8", "int4"]
 # What each precision means per engine family: (weights, activations). "int8" is weight-only or
 # block-quantised 8-bit; the activations column says what is known, not more.
 PRECISION_DESC = {
     "torchnative": {
         "fp32": ("float32", "float32"), "fp16": ("float16", "float16"), "bf16": ("bfloat16", "bfloat16"),
         "int8": ("int8 (GGUF Q8_0 blocks: 32 values + one fp16 scale, quantize_ of the float32 weights)", "float32"),
+        "int4": ("int4 (GGUF Q4_0 blocks: 32 values + one fp16 scale = 4.5 bits/weight, symmetric, quantize_ of the "
+                 "float32 weights; the embedding stays dense)", "float32"),
+        "fp8": ("fp8 weight-only: torch.float8_e4m3fn (E4M3, 8 bits/weight, no scale) for every nn.Linear weight "
+                "(lm_head included), upcast to float32 per call; embedding and norms float32; M1 has no fp8 "
+                "hardware, so this is storage emulation", "float32"),
     },
     "llamacpp": {
         "fp32": ("F32 GGUF", "f32"), "fp16": ("F16 GGUF", "per ggml kernel (not asserted by this harness)"),
         "bf16": ("BF16 GGUF", "per ggml kernel (not asserted by this harness)"),
         "int8": ("Q8_0 GGUF", "per ggml kernel (CPU vec_dot quantises activations to Q8_0; not asserted)"),
+        "int4": ("int4 (GGUF Q4_0: 32-value blocks + one fp16 scale = 4.5 bits/weight, symmetric, llama-quantize of the "
+                 "F32 GGUF; Q4_K_M, the common choice, is a different k-quant scheme and is not run)",
+                 "per ggml kernel (CPU vec_dot quantises activations to Q8_0; not asserted)"),
+        "fp8": ("F8_E4M3 GGUF (ggml type 43, E4M3, 8 bits/weight, no scale) for the 210 2-D linear weights; the tied "
+                "embedding/lm_head and 1-D norms stay F16/F32; made by make_f8_gguf.py from the F16 GGUF; no fp8 "
+                "hardware on M1, CPU dequantises per op",
+                "f32 (CPU ggml_vec_dot_f8_e4m3_f32)"),
     },
     "genai": {
         "fp32": ("float32", "float32"), "fp16": ("float16", "float16"), "bf16": ("bfloat16", "bfloat16"),
-        "int8": ("int8 weight-only (MatMulNBits, builder -p int8)", "builder default accuracy_level (not asserted)"),
+        "int8": ("int8 weight-only (MatMulNBits, builder -p int8, block 32, symmetric)",
+                 "int8 (builder CPU default accuracy_level 4: input A quantised to int8)"),
+        "int4": ("int4 weight-only (MatMulNBits 4-bit, builder -p int4, block 32, symmetric)",
+                 "int8 (builder CPU default accuracy_level 4: input A quantised to int8)"),
     },
     "litertlm": {"int8": ("8-bit (prebuilt .litertlm, about 1 byte per weight)", "unknown: engine default")},
     "static": {"fp32": ("float32", "float32")},
 }
-KV_FAMILY_PRECISIONS = {"torchnative": PRECISIONS, "llamacpp": PRECISIONS, "genai": ["fp32", "int8"],
+KV_FAMILY_PRECISIONS = {"torchnative": PRECISIONS, "llamacpp": PRECISIONS, "genai": ["fp32", "int8", "int4"],
                         "litertlm": ["int8"], "static": ["fp32"]}
 # bench_llama_cpp / converter / builder spellings of a precision
-GGUF_OUTTYPE = {"fp32": "f32", "fp16": "f16", "bf16": "bf16", "int8": "q8_0"}
-TORCH_DTYPE = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16", "int8": "float32"}
+GGUF_OUTTYPE = {"fp32": "f32", "fp16": "f16", "bf16": "bf16", "int8": "q8_0", "int4": "q4_0", "fp8": "f8_e4m3"}
+TORCH_DTYPE = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16", "int8": "float32", "int4": "float32",
+               "fp8": "float32"}
+QUANT_PRECISIONS = ("int8", "int4")  # torchnative quantize_ block formats (GGUF_OUTTYPE spelling)
 VERIFY_TOKENS = 32
 SCRATCH = os.path.join(L._ROOT, ".scratch", "bench-competitors")
 DEFAULT_BENCH_PY = os.path.join(L._CACHES, "bench-venv", "bin", "python")
@@ -450,7 +467,8 @@ class LiteRTRunner(StaticRunner):
 
 
 GGUF_NAMES = {"fp32": "SmolLM2-135M-F32.gguf", "fp16": "SmolLM2-135M-F16.gguf",
-              "bf16": "SmolLM2-135M-BF16.gguf", "int8": "SmolLM2-135M-Q8_0.gguf"}
+              "bf16": "SmolLM2-135M-BF16.gguf", "int8": "SmolLM2-135M-Q8_0.gguf", "int4": "SmolLM2-135M-Q4_0.gguf",
+              "fp8": "SmolLM2-135M-F8_E4M3.gguf"}
 
 
 def _gguf(snap, scratch, prec):
@@ -458,6 +476,27 @@ def _gguf(snap, scratch, prec):
     from the checkout under .caches; nothing of it is copied here) and cached in the scratch directory."""
     path = os.path.join(scratch, GGUF_NAMES[prec])
     if os.path.isfile(path):
+        return path
+    if prec == "int4":  # the converter has no q4_0 outtype: llama.cpp's own llama-quantize of the F32 GGUF
+        quant = os.path.join(L._CACHES, "llama.cpp", "build", "bin", "llama-quantize")
+        if not os.path.isfile(quant):
+            raise Refused(f"no int4 GGUF at {path} and no llama-quantize at {quant} to make it")
+        src = _gguf(snap, scratch, "fp32")
+        p = subprocess.run([quant, src, path + ".part", "Q4_0"], capture_output=True, text=True)
+        if p.returncode != 0 or not os.path.isfile(path + ".part"):
+            raise Refused(f"{quant} Q4_0 failed (exit {p.returncode}): {p.stderr.strip()[-300:]}")
+        os.replace(path + ".part", path)
+        return path
+    if prec == "fp8":  # neither the converter nor llama-quantize writes F8_E4M3: make_f8_gguf.py rewrites the F16 GGUF
+        gpy = os.path.join(L._CACHES, "llama.cpp-latest", "gguf-py")
+        if not os.path.isdir(gpy):
+            raise Refused(f"no fp8 GGUF at {path} and no gguf-py checkout at {gpy} to make it")
+        src = _gguf(snap, scratch, "fp16")
+        p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "make_f8_gguf.py"),
+                            src, path + ".part", gpy], capture_output=True, text=True)
+        if p.returncode != 0 or not os.path.isfile(path + ".part"):
+            raise Refused(f"make_f8_gguf.py failed (exit {p.returncode}): {p.stderr.strip()[-300:]}")
+        os.replace(path + ".part", path)
         return path
     conv = os.path.join(L._CACHES, "llama.cpp", "convert_hf_to_gguf.py")
     if not os.path.isfile(conv):
@@ -611,7 +650,7 @@ def genai_worker(task, prompt, tok, out):
 
     g = generator(len(prompt), ndec)  # warmup: the prompt and 8 steps
     first(g, prompt)
-    for _ in range(8):
+    for _ in range(min(8, ndec - 1)):
         step(g)
     ms, ttft5, toks = [], [], []
     for _ in range(reps):
@@ -769,12 +808,23 @@ def family(backend: str) -> str:
 def precision_refusal(backend: str, prec: str) -> Optional[str]:
     """Why this engine does not run this precision at all (None when it does or may)."""
     fam = family(backend)
-    if backend == "torchnative-cpu-compiled" and prec == "int8":
-        return (f"{backend}: the replay capture cannot trace a block-quantised (Q8_0) linear (measured 2026-12-14: "
+    if backend == "torchnative-cpu-compiled" and prec in QUANT_PRECISIONS:
+        return (f"{backend}: the replay capture cannot trace a block-quantised ({GGUF_OUTTYPE[prec].upper()}) linear (measured 2026-12-14: "
                 f"NotImplementedError 'this tensor is block-quantised; it has no dense storage for a kernel to read'); "
                 f"torchnative-cpu and -mps run int8 eagerly")
+    if backend == "torchnative-cpu-compiled" and prec == "fp8":
+        return (f"{backend}: the replay capture cannot read a float8_e4m3fn tensor (measured 2026-12-14: 'torch._C shim "
+                f"cannot read the raw bytes of a torch.float8_e4m3fn tensor's candle storage'); torchnative-cpu runs "
+                f"fp8 weight-only eagerly")
+    if backend == "torchnative-mps" and prec == "fp8":
+        return (f"{backend}: float8_e4m3fn cannot be moved to the Metal device's compute (measured 2026-12-14: "
+                f"RuntimeError 'aten.matmul.default: candle: Metal contiguous to_dtype F8E4M3 F32 not implemented'); "
+                f"M1 also has no fp8 hardware; torchnative-cpu runs fp8 weight-only")
     if prec in KV_FAMILY_PRECISIONS[fam]:
         return None
+    if fam == "genai" and prec == "fp8":
+        return (f"{backend}: onnxruntime-genai 0.20.0's model builder offers int4, int8, bf16, fp16 and fp32 only "
+                f"(-p choices); there is no fp8 precision to build, on any provider")
     if fam == "genai":
         return (f"{backend}: onnxruntime-genai 0.20.0's CPU provider cannot run its own {prec} model (measured "
                 f"2026-12-14: fp16 fails in a Cast node while loading, bf16 has no Where(bf16) kernel); "
@@ -1051,7 +1101,7 @@ def parse_args():
     p.add_argument("--model", choices=["smollm2-135m"], default="smollm2-135m")
     p.add_argument("--backends", default=",".join(ALL_BACKENDS))
     p.add_argument("--precisions", default=",".join(PRECISIONS),
-                   help="comma list of fp32,fp16,bf16,int8; an engine refuses (with the reason) a precision it lacks")
+                   help="comma list of fp32,fp16,bf16,int8,fp8,int4; an engine refuses (with the reason) a precision it lacks")
     p.add_argument("--prompt-lens", default="128,512")
     p.add_argument("--decode-tokens", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
@@ -1143,8 +1193,9 @@ def main() -> int:
                 try:
                     r = L.run_torchnative_task(
                         args.tn_python,
-                        {"model": args.model, "format": GGUF_OUTTYPE[prec] if prec == "int8" else "f32",
-                         "dtype": TORCH_DTYPE[prec], "device": dev, "mode": "quant" if prec == "int8" else "dense",
+                        {"model": args.model, "format": GGUF_OUTTYPE[prec] if prec in QUANT_PRECISIONS else "f32",
+                         "dtype": TORCH_DTYPE[prec], "device": dev,
+                         "mode": "quant" if prec in QUANT_PRECISIONS else "fp8w" if prec == "fp8" else "dense",
                          "prefill_lengths": lens, "decode_steps": args.decode_tokens,
                          "reps": args.repeats, "warmup": 1, "profile": False,
                          "kv_cache": "static" if compiled else "dynamic",
