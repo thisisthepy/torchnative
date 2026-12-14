@@ -198,7 +198,10 @@ class ExpertDiskCache:
             g, u, d = rest[0]
             gu = torch.cat([self._slice(f"{p}.{e}.{g}.weight")[:], self._slice(f"{p}.{e}.{u}.weight")[:]], dim=0)
             dn = self._slice(f"{p}.{e}.{d}.weight")[:]
-        return gu.to(dtype).contiguous(), dn.to(dtype).contiguous()
+        # Always copy into a fresh allocation: a slice read from safetensors can alias the file buffer at an
+        # arbitrary byte offset, and BLAS (MKL on x86) picks its kernel and summation order by pointer
+        # alignment, so an unaligned weight gives logits that differ in the last bits from the resident tier.
+        return (torch.empty(gu.shape, dtype=dtype).copy_(gu), torch.empty(dn.shape, dtype=dtype).copy_(dn))
 
     def get(self, name, e, dtype):
         key = (name, e)
