@@ -13,20 +13,35 @@ and printed as `SKIP <backend>: <reason>`; CPU is never substituted for an accel
   litert-cpu / litert-gpu            litert_torch.convert -> .tflite -> ai_edge_litert Interpreter
   onnxruntime-genai-cpu              onnxruntime-genai's model builder -> its Generator (KV cache)
   litert-kv-cpu                      a one-token step graph with a fixed-size KV cache -> Interpreter
+  litertlm-cpu / litertlm-gpu        LiteRT-LM (Google's LLM runtime; pip litert-lm-api) running the prebuilt
+                                     litert-community SmolLM2-135M .litertlm; CPU = XNNPACK, GPU = WebGPU
+                                     (Metal on macOS). Its own tokenizer and quantized weights (see below)
   llamacpp-cpu / llamacpp-metal      float32 GGUF -> llama-cpp-python (a pinned bench-only package)
   strata-metal, magnitude-metal      two GGUF engines that are applications, not libraries (issue: owner
                                      request 2026-12-14); always recorded as refused, with the reason below
 
 The same work for every backend (owner, 2026-12-13: a decode that recomputes the whole sequence
 is not the work torchnative does, so it is not a comparison). The KV-cached backends are
-torchnative-*, onnxruntime-genai-cpu, litert-kv-cpu and llamacpp-*; they share
+torchnative-*, onnxruntime-genai-cpu, litert-kv-cpu, litertlm-* and llamacpp-*; they share
   * the model and dtype: SmolLM2-135M, float32 weights of the same snapshot;
   * the prompt: the same token ids (the Hugging Face tokenizer's), 128 and 512 ids for prefill;
   * the generated length and the clock: the prompt and the first token are outside the clock,
     then decode_tokens - 1 single-token steps through the KV cache are timed (bench_llama_cpp's
     torchnative worker, step for step);
   * the thread count (--threads) and greedy argmax, graded against upstream float32 tokens.
-The older static backends (onnxruntime-cpu, litert-cpu) stay, labelled as not comparable.
+The older static backends (onnxruntime-cpu, litert-cpu) stay, labelled as not comparable
+(comparable_to_kv_cached_decode false) and are left out of every summary.
+
+LiteRT-LM (litertlm-cpu, litertlm-gpu; owner, 2026-12-14: LiteRT's real LLM path, not the plain converter):
+  * `uv pip install litert-lm-api==0.20.1` ships a macosx_12_0_arm64 wheel with the native runtime;
+    the model is litert-community/SmolLM2-135M-Instruct (SmolLM2_135M_Instruct.litertlm, about 143 MB,
+    so 8-bit weights, not float32), downloaded once into .caches/litertlm/. It is NOT the same weights
+    as the float32 rows, and the Instruct variant of the same base: labelled weights_differ, the way the
+    GGUF entries are labelled.
+  * It takes text, not token ids, and tokenizes itself, so the work is LiteRT-LM's own
+    litert_lm.Benchmark (the engine's own prefill and decode counters, prefill_tokens=S exactly,
+    decode_tokens=N): TTFT and prefill tok/s from the prefill pass, decode tok/s of N tokens after the
+    first. Not graded against upstream float32 tokens (different weights); the greedy text is recorded.
 
 onnxruntime-genai (ONNX Runtime's own generation loop; the KV cache is its past/present inputs):
   * `python -m onnxruntime_genai.models.builder -i <snapshot> -p fp32 -e cpu` writes the model
@@ -119,7 +134,7 @@ ALL_BACKENDS = [
     "torchnative-cpu", "torchnative-cpu-compiled", "torchnative-mps",
     "onnxruntime-cpu", "onnxruntime-coreml", "onnxruntime-qnn",
     "litert-cpu", "litert-gpu",
-    "onnxruntime-genai-cpu", "litert-kv-cpu",
+    "onnxruntime-genai-cpu", "litert-kv-cpu", "litertlm-cpu", "litertlm-gpu",
     "llamacpp-cpu", "llamacpp-metal",
     "strata-metal", "magnitude-metal",
 ]
@@ -572,6 +587,102 @@ def genai_worker(task, prompt, tok, out):
     return out
 
 
+LITERTLM_MODEL = "SmolLM2_135M_Instruct.litertlm"
+LITERTLM_REPO = "litert-community/SmolLM2-135M-Instruct"
+
+
+def litertlm_model_path():
+    """The prebuilt .litertlm in .caches/litertlm, downloaded once from Hugging Face (not committed)."""
+    d = os.path.join(L._CACHES, "litertlm")
+    path = os.path.join(d, LITERTLM_MODEL)
+    if os.path.isfile(path):
+        return path
+    import urllib.request
+    os.makedirs(d, exist_ok=True)
+    url = f"https://huggingface.co/{LITERTLM_REPO}/resolve/main/{LITERTLM_MODEL}"
+    try:
+        urllib.request.urlretrieve(url, path + ".part")
+    except Exception as e:  # noqa: BLE001
+        raise Refused(f"no {path} and the download of {url} failed: {type(e).__name__}: {e}")
+    os.replace(path + ".part", path)
+    return path
+
+
+def litertlm_worker(task, tok, out):
+    """LiteRT-LM through its Python package: its own Benchmark (prefill_tokens=S, decode_tokens=N)."""
+    backend = task["backend"]
+    try:
+        import litert_lm
+        from importlib.metadata import version
+    except ImportError as e:
+        raise Refused(f"{backend}: litert-lm-api is not installed in the bench venv ({e})")
+    reps, lens, ndec = int(task["reps"]), task["prompt_lens"], int(task["decode_tokens"])
+    gpu = backend.endswith("-gpu")
+    model = litertlm_model_path()
+    max_tokens = max(max(lens), 8) + ndec + 16
+
+    def bench(prefill, decode):
+        b = litert_lm.Backend.GPU() if gpu else litert_lm.Backend.CPU(thread_count=int(task["threads"]))
+        return litert_lm.Benchmark(model, b, prefill_tokens=prefill, decode_tokens=decode,
+                                   max_num_tokens=max_tokens)
+
+    out["kv_cache"] = "LiteRT-LM engine KV cache"
+    out["litert_lm_api"] = version("litert-lm-api")
+    out["model_file"] = {"repo": LITERTLM_REPO, "file": model, "bytes": os.path.getsize(model)}
+    out["quantization"] = "prebuilt .litertlm (about 1 byte per weight: 8-bit), activations per engine default"
+    out["backend_runtime"] = "XNNPACK on CPU" if not gpu else "WebGPU delegate (Metal on macOS)"
+    out["weights_differ"] = ("SmolLM2-135M-Instruct 8-bit .litertlm, LiteRT-LM's own tokenizer; the float32 rows "
+                             "run the base SmolLM2-135M snapshot, so tokens are not graded against them")
+    out["files"] = {"litertlm": model}
+    try:
+        def runs(prefill_tokens, decode_tokens):
+            """A fresh engine per setting (the counts are engine settings); one warmup run, then reps."""
+            with bench(prefill_tokens, decode_tokens) as bm:
+                bm.run()
+                return [bm.run() for _ in range(reps)]
+
+        prefill: Dict[str, Any] = {}
+        for S in lens:
+            rs = runs(S, 2)
+            if any(r.last_prefill_token_count != S for r in rs):
+                raise Refused(f"{backend}: prefilled {rs[-1].last_prefill_token_count} tokens, wanted {S}")
+            ms = [r.time_to_first_token_in_second * 1000.0 for r in rs]
+            tps = [r.last_prefill_tokens_per_second for r in rs]
+            prefill[str(S)] = {
+                "samples_ttft_ms": ms, "stats_ttft_ms": L._stats(ms), "median_ttft_ms": L._stats(ms)["median"],
+                "samples_prefill_tok_s": tps, "stats_prefill_tok_s": L._stats(tps),
+                "median_prefill_tok_s": L._stats(tps)["median"],
+            }
+        out["prefill"] = prefill
+        rs = runs(5, ndec)  # the 5-token prompt of the other rows
+        ttft5 = [r.time_to_first_token_in_second * 1000.0 for r in rs]
+        tps = [r.last_decode_tokens_per_second for r in rs]
+        counts = [r.last_decode_token_count for r in rs]
+        ms = [c / t * 1000.0 for c, t in zip(counts, tps)]
+        out["decode"] = {
+            "steps": ndec, "timed_steps": counts[-1], "comparable_to_kv_cached_decode": True,
+            "decode_clock": "LiteRT-LM BenchmarkInfo.last_decode_tokens_per_second (engine-side)",
+            "samples_ttft_prompt5_ms": ttft5, "median_ttft_prompt5_ms": L._stats(ttft5)["median"],
+            "samples_decode_ms": ms, "stats_decode_ms": L._stats(ms),
+            "samples_decode_tok_s": tps, "stats_decode_tok_s": L._stats(tps),
+            "median_decode_tok_s": L._stats(tps)["median"],
+        }
+        b = litert_lm.Backend.GPU() if gpu else litert_lm.Backend.CPU(thread_count=int(task["threads"]))
+        with litert_lm.Engine(model, backend=b) as eng:
+            with eng.create_session(apply_prompt_template=False,
+                                    sampler_config=litert_lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=0),
+                                    max_output_tokens=VERIFY_TOKENS) as sess:
+                sess.run_prefill([L.VERIFY_PROMPT])
+                text = sess.run_decode().texts[0]
+        out["verify"] = {"text_32": text, "tokens_32": [],
+                         "note": "text only: LiteRT-LM's tokenizer and weights differ from the float32 reference"}
+    except Refused:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise Refused(f"{backend}: LiteRT-LM failed: {type(e).__name__}: {str(e)[:300]}")
+    return out
+
+
 def _kv_decode(ms, ttft5, ndec):
     d = _timed_stats(ms, ndec - 1)
     return {
@@ -627,6 +738,8 @@ def worker_main(task: Dict[str, Any]) -> Dict[str, Any]:
             return llamacpp_worker(task, prompt, tok, out)
         if backend == "onnxruntime-genai-cpu":
             return genai_worker(task, prompt, tok, out)
+        if backend.startswith("litertlm-"):
+            return litertlm_worker(task, tok, out)
         cls = OnnxRunner if backend in ORT_PROVIDER else LiteRTRunner
         r = cls(torch, snap, backend, int(task["threads"]), scratch)
         np = r.np
@@ -963,7 +1076,10 @@ def main() -> int:
                 _record_refusal(results, b, r["refused"])
                 continue
             toks = r.get("verify", {}).get("tokens_32", [])
-        if ref_tokens is not None:
+        if b.startswith("litertlm-"):
+            r["agreement"] = {"grade": "not comparable: different weights (Instruct, 8-bit) and tokenizer",
+                              "oracle": "none; greedy text recorded under verify.text_32"}
+        elif ref_tokens is not None:
             div = first_divergence(ref_tokens[: len(toks)], toks)
             r["agreement"] = {"grade": "agrees" if div is None else "diverges", "first_divergence_index": div,
                               "compared_tokens": min(len(ref_tokens), len(toks)),
