@@ -189,6 +189,7 @@ SUITES = {
     "devices/mps/test_mpsindexput.py": BOTH,
     "devices/mps/test_mpsdiv.py": BOTH,
     "devices/mps/test_mpshalf.py": BOTH,
+    "devices/mps/test_mpscompile.py": BOTH,
     "devices/mps/test_mpsint32.py": BOTH,
     "devices/mps/test_mpsinplace.py": BOTH,
     "devices/mps/test_mpsrefuse.py": BOTH,

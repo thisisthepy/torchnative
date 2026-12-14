@@ -17,9 +17,15 @@
 //!
 //! **Where it is used, and why only there** (`eligible`):
 //!
-//! * no explicit mask. The kernels take a mask, but transformers passes
-//!   `attn_mask=None, is_causal=True` on an unpadded prefill and
-//!   `attn_mask=None` on a decode step; padded batches keep the unfused path.
+//! * an explicit mask on prefill (`L > 1`, #536), boolean or additive of the
+//!   query's dtype, `[B or 1, H or 1, L, S]`, not with `is_causal`. Eager
+//!   transformers passes `attn_mask=None, is_causal=True` on an unpadded
+//!   prefill, but the graph Dynamo traces of the same model builds the causal
+//!   mask explicitly, and that call took the unfused branch at about 35 times
+//!   the fused kernel's time (SmolLM2-135M, 512 tokens, M1: 17.7 vs 0.52 ms a
+//!   layer). A boolean mask becomes an additive one first (`true` keeps the
+//!   key, as upstream). Decode (`L == 1`) with a mask keeps the unfused path:
+//!   `sdpa_vector` takes no mask.
 //! * `is_causal` only when `L == S`. The kernel's causal mask is bottom-right
 //!   aligned (`ql_off = kl - ql` in `call_sdpa_full`); upstream's is top-left.
 //!   They are the same mask exactly when the query and key lengths agree.
@@ -46,11 +52,27 @@ pub fn eligible(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
-    has_mask: bool,
+    mask: Option<&Tensor>,
     is_causal: bool,
 ) -> bool {
-    if has_mask || !q.device().is_metal() {
+    if !q.device().is_metal() {
         return false;
+    }
+    if let Some(m) = mask {
+        let (qd, md) = (q.dims(), m.dims());
+        if is_causal
+            || qd.len() != 4
+            || qd[2] == 1
+            || !m.device().is_metal()
+            || !(m.dtype() == DType::U8 || m.dtype() == q.dtype())
+            || md.len() != 4
+            || !(md[0] == 1 || md[0] == qd[0])
+            || !(md[1] == 1 || md[1] == qd[1])
+            || md[2] != qd[2]
+            || md[3] != k.dims().get(2).copied().unwrap_or(0)
+        {
+            return false;
+        }
     }
     if !matches!(q.dtype(), DType::F32 | DType::F16 | DType::BF16)
         || k.dtype() != q.dtype()
@@ -78,7 +100,7 @@ pub fn eligible(
 }
 
 /// `softmax(scale * q k^T [+ causal]) v`, fused. Call only when `eligible`.
-pub fn attend(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, is_causal: bool) -> Result<Tensor> {
+pub fn attend(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: f32, is_causal: bool) -> Result<Tensor> {
     // `steel_attention` reads q, k and v through their batch/head/row strides
     // and needs only a unit last stride. `sdpa_vector` reads q densely and
     // k/v as `(batch * kv_heads + head) * head_stride + row * D`, so it needs
@@ -89,7 +111,24 @@ pub fn attend(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32, is_causal: bool) -
     let q = if decode { q.contiguous()? } else { readable(q, false)? };
     let k = readable(k, decode)?;
     let v = readable(v, decode)?;
-    q.apply_op3_no_bwd(&k, &v, &FusedSdpa { scale, is_causal })
+    // The kernel reads the mask from the start of its buffer with a unit last
+    // stride (`call_sdpa_full` takes no mask offset), and in the query's dtype.
+    let mask = match mask {
+        None => None,
+        Some(m) => {
+            let m = if m.dtype() == DType::U8 {
+                // `ln(1) = 0` keeps a key and `ln(0) = -inf` drops it: the
+                // additive mask in two element-wise kernels, with no constant
+                // tensors to upload from the host on every call.
+                m.to_dtype(q.dtype())?.log()?
+            } else {
+                m.clone()
+            };
+            let ok = m.layout().start_offset() == 0 && m.stride()[3] == 1;
+            Some(if ok { m } else { m.contiguous()? })
+        }
+    };
+    q.apply_op3_no_bwd(&k, &v, &FusedSdpa { scale, is_causal, mask })
 }
 
 fn readable(t: &Tensor, vector: bool) -> Result<Tensor> {
@@ -106,6 +145,8 @@ fn readable(t: &Tensor, vector: bool) -> Result<Tensor> {
 struct FusedSdpa {
     scale: f32,
     is_causal: bool,
+    /// Additive, the query's dtype, offset 0, unit last stride (`attend`).
+    mask: Option<Tensor>,
 }
 
 impl CustomOp3 for FusedSdpa {
@@ -172,6 +213,19 @@ impl CustomOp3 for FusedSdpa {
             .map_err(candle_core::MetalError::from)?;
         } else {
             let o_strides = Layout::contiguous(out_shape.clone()).stride().to_vec();
+            // The mask's storage stays read-locked for the encode. Broadcast
+            // axes (size 1) read with stride 0.
+            let held = self.mask.as_ref().map(|m| (m.storage_and_layout(), m.dims().to_vec()));
+            let (mask_type, mask_buffer, m_strides) = match &held {
+                None => (None, None, None),
+                Some(((guard, layout), dims)) => {
+                    let candle_core::Storage::Metal(ms) = &**guard else {
+                        candle_core::bail!("torchnative-metal-sdpa: the mask is not on Metal");
+                    };
+                    let st: Vec<usize> = (0..3).map(|i| if dims[i] == 1 { 0 } else { layout.stride()[i] }).collect();
+                    (Some(itype), Some(ms.buffer()), Some(st))
+                }
+            };
             call_sdpa_full(
                 device.metal_device(),
                 &encoder,
@@ -187,9 +241,9 @@ impl CustomOp3 for FusedSdpa {
                 v_l.start_offset() * size,
                 v.buffer(),
                 v_l.stride(),
-                None,
-                None,
-                None,
+                mask_type,
+                mask_buffer,
+                m_strides.as_deref(),
                 &output,
                 &o_strides,
                 self.scale,

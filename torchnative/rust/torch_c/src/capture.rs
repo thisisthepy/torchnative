@@ -3177,6 +3177,16 @@ fn note_fallback(reason: &str) {
 }
 
 fn profile_add(op: &str, started: std::time::Instant) {
+    // `TORCHNATIVE_REPLAY_PROFILE_SYNC=1`: drain the Metal queue after every
+    // node, so a row is the node's device time and not only its enqueue
+    // (#536, the `mps` prefill). Slows the replay; for diagnosis only.
+    #[cfg(target_vendor = "apple")]
+    {
+        static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SYNC.get_or_init(|| matches!(std::env::var("TORCHNATIVE_REPLAY_PROFILE_SYNC").as_deref(), Ok("1"))) {
+            let _ = crate::device::shim_metal_synchronize();
+        }
+    }
     let spent = started.elapsed().as_nanos() as u64;
     let mut table = REPLAY_PROFILE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     let row = table.entry(op.to_owned()).or_insert((0, 0));

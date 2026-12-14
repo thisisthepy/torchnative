@@ -18724,9 +18724,19 @@ def _install_dispatch_key_set(module) -> None:
             return "DispatchKeySet(CPU, ADInplaceOrView, AutogradCPU, AutocastCPU)"
         if device == "meta":
             return "DispatchKeySet(Meta, ADInplaceOrView, AutogradMeta)"
+        # mps and cuda (#536: Dynamo's fake tensors of a model on `mps`): the
+        # same rule, device only, in upstream's spelling as measured on
+        # wrappers of those devices (`_install_dispatch_keys_query` below)
+        # without the wrapper's own Python keys. Both are devices this shim
+        # has kernels behind now (Metal; CUDA wheels), so the refusal's reason
+        # no longer holds for them.
+        if device == "mps":
+            return "DispatchKeySet(MPS, ADInplaceOrView, AutogradMPS, AutocastMPS)"
+        if device == "cuda":
+            return "DispatchKeySet(CUDA, ADInplaceOrView, AutogradCUDA, AutocastCUDA)"
         raise NotImplementedError(
             f"torch._C._dispatch_key_set: this shim can describe the dispatch "
-            f"keys of a cpu or meta tensor and this one is on {device!r}. The "
+            f"keys of a cpu, meta, mps or cuda tensor and this one is on {device!r}. The "
             f"answer is used to decide whether two tensors dispatch alike, so a "
             f"guess here would be a silently wrong fake-tensor cache entry "
             f"rather than an error (bootstrap.py, docs/graph/EXPORT5.md §4)"
