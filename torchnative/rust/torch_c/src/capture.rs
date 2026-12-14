@@ -2325,6 +2325,18 @@ pub(crate) enum Kind {
     /// The `add` of `x * cos + rotate_half(x) * sin`, which runs the rotary
     /// embedding as one kernel.
     Rope(Rope),
+    /// A scaled dot-product attention whose key and value were each the
+    /// grouped-query repeat of a cache (`c[:, :, None].expand(..).reshape(..)`):
+    /// run with the caches themselves, which the kernel indexes by group.
+    GqaSdpa(GqaSdpa),
+}
+
+/// The caches an attention node reads in place of its repeated key and value.
+pub(crate) struct GqaSdpa {
+    /// The repeat chains folded away, in recorded order.
+    pub(crate) inner: Vec<usize>,
+    pub(crate) key: Ref,
+    pub(crate) value: Ref,
 }
 
 /// `x * cos + cat([-x[..., h:], x[..., :h]], -1) * sin` (the rotary position
@@ -2368,6 +2380,7 @@ pub(crate) struct Plan {
     pub(crate) fused: usize,
     pub(crate) fused_silu_mul: usize,
     pub(crate) fused_rope: usize,
+    pub(crate) gqa_sdpa: usize,
     pub(crate) view_only: usize,
     /// Of `view_only`: residual adds (`add` read by an RMSNorm) run without the dispatcher.
     pub(crate) fast_adds: usize,
@@ -2625,6 +2638,25 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         }
     }
 
+    // Attention over grouped-query caches, without the repeat copies.
+    let mut gqa_sdpa = 0usize;
+    for at in 0..n {
+        if !nodes[at].op.contains("scaled_dot_product") || !matches!(kinds[at], Kind::Plain) {
+            continue;
+        }
+        match match_gqa_sdpa(py, trace, &consumers, &returned, &kinds, at) {
+            Ok(Some(plan)) => {
+                for &inner in &plan.inner {
+                    kinds[inner] = Kind::Inner(at);
+                }
+                kinds[at] = Kind::GqaSdpa(plan);
+                gqa_sdpa += 1;
+            }
+            Ok(None) => {}
+            Err(reason) => refusals.push(format!("grouped-query attention at node {at}: {reason}")),
+        }
+    }
+
     // Views, and the nodes that are views for the replay's purposes.
     let mut view_only = 0usize;
     let mut maybe_noop_to = 0usize;
@@ -2701,7 +2733,118 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         view_only += 1;
         fast_adds += 1;
     }
-    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, view_only, fast_adds, maybe_noop_to }
+    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, gqa_sdpa, view_only, fast_adds, maybe_noop_to }
+}
+
+/// The caches behind the attention at `at`, `Ok(None)` when neither operand is
+/// a grouped-query repeat (nothing to do, nothing to report), or why not.
+///
+/// A repeat is `u = unsqueeze(c, 2)` (through full-range slices or aliases),
+/// `e = expand(u, [b, hk, r, s, d])`, `k = reshape(e, [b, hk * r, s, d])`: head
+/// `h` of `k` is head `h / r` of `c`, the rule the attention kernel applies
+/// itself when handed `c`. Each chain node must be read only by the next, and
+/// no node may write between the chain's first node and the attention, since
+/// the copy would have frozen the cache at the chain and `c` is read later.
+fn match_gqa_sdpa(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    at: usize,
+) -> Result<Option<GqaSdpa>, String> {
+    let nodes = &trace.nodes;
+    let shape = |r: Ref| trace.meta_of(r).map(|m| m.shape.clone());
+    // `Ok(None)`: this operand is not a repeat at all.
+    let chain = |operand: Ref, reader: usize| -> Result<Option<(Ref, Vec<usize>)>, String> {
+        let Ref::Node { node: k, output: 0 } = operand else { return Ok(None) };
+        if !matches!(nodes[k].op.as_str(), "aten.reshape.default" | "aten._unsafe_view.default" | "aten.view.default") {
+            return Ok(None);
+        }
+        let Some(Ref::Node { node: e, output: 0 }) = value_of(arg_at(&nodes[k], 0, "self")) else { return Ok(None) };
+        if nodes[e].op != "aten.expand.default" {
+            return Ok(None);
+        }
+        let mut folded = vec![k, e];
+        let mut at_node = value_of(arg_at(&nodes[e], 0, "self")).ok_or("the expand has no tensor operand")?;
+        let mut saw_unsqueeze = false;
+        let source = loop {
+            let Ref::Node { node: u, output: 0 } = at_node else { break at_node };
+            let op = nodes[u].op.as_str();
+            let full_slice = op == "aten.slice.Tensor"
+                && shape(at_node).is_some()
+                && value_of(arg_at(&nodes[u], 0, "self")).and_then(shape) == shape(at_node);
+            if op == "aten.unsqueeze.default" && !saw_unsqueeze {
+                if int_arg(py, arg_at(&nodes[u], 1, "dim")) != Some(2) {
+                    return Err(format!("unsqueeze node {u} is not at dim 2"));
+                }
+                saw_unsqueeze = true;
+            } else if !(full_slice || op == "aten.alias.default") {
+                break at_node;
+            }
+            folded.push(u);
+            at_node = value_of(arg_at(&nodes[u], 0, "self")).ok_or("a repeat link has no tensor operand")?;
+        };
+        if !saw_unsqueeze {
+            return Err(format!("the expand at node {e} does not repeat an unsqueezed cache"));
+        }
+        folded.sort_unstable();
+        // Each link read only by the next one, the last by the attention.
+        for &f in &folded {
+            if returned[f] || !matches!(kinds[f], Kind::Plain) {
+                return Err(format!("repeat node {f} is returned or already folded"));
+            }
+            let next = consumers[f].as_slice();
+            if next.len() != 1 || !(folded.contains(&next[0]) || next[0] == reader) {
+                return Err(format!("repeat node {f} is read outside its chain"));
+            }
+        }
+        let (Some(c), Some(es), Some(ks)) = (shape(source), shape(Ref::Node { node: e, output: 0 }), shape(operand)) else {
+            return Err("a repeat link is not a recorded tensor".to_owned());
+        };
+        let ok = c.len() == 4
+            && es.len() == 5
+            && ks.len() == 4
+            && es == vec![c[0], c[1], es[2], c[2], c[3]]
+            && ks == vec![c[0], c[1] * es[2], c[2], c[3]];
+        if !ok {
+            return Err(format!("the repeat {c:?} -> {es:?} -> {ks:?} is not a head repeat"));
+        }
+        if let Some(w) = (folded[0]..reader).find(|&i| {
+            is_mutating(&nodes[i].op) || MUTATES_WITHOUT_UNDERSCORE.contains(&nodes[i].op.as_str())
+        }) {
+            return Err(format!("node {w} ({}) writes between the repeat and the attention", nodes[w].op));
+        }
+        Ok(Some((source, folded)))
+    };
+    // Positional only: the replay swaps arguments 1 and 2.
+    if nodes[at].args.len() < 3 {
+        return Ok(None);
+    }
+    let (Some(key), Some(value)) = (value_of(arg_at(&nodes[at], 1, "key")), value_of(arg_at(&nodes[at], 2, "value"))) else {
+        return Ok(None);
+    };
+    let (key_chain, value_chain) = (chain(key, at)?, chain(value, at)?);
+    let (Some((key, mut inner)), Some((value, more))) = (key_chain, value_chain) else {
+        return Ok(None);
+    };
+    for (name, r) in [("key", key), ("value", value)] {
+        match trace.meta_of(r) {
+            Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu") => {}
+            Some(m) => return Err(format!("the {name} cache is torch.{} on {}", m.dtype.name(), m.device)),
+            None => return Err(format!("the {name} cache is not a recorded tensor")),
+        }
+    }
+    inner.extend(more);
+    inner.sort_unstable();
+    Ok(Some(GqaSdpa { inner, key, value }))
+}
+
+fn int_arg(py: Python<'_>, a: Option<&Arg>) -> Option<i64> {
+    match a {
+        Some(Arg::Literal(v)) => v.bind(py).extract::<i64>().ok(),
+        _ => None,
+    }
 }
 
 struct FoundRope {
@@ -3020,6 +3163,7 @@ static REPLAY_VIEW_ONLY: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static REPLAY_FUSED_RMS_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_SILU_MUL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_ROPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_GQA_SDPA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -3053,6 +3197,7 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("fused_rms_norm", take(&REPLAY_FUSED_RMS_NORM))?;
     out.set_item("fused_silu_mul", take(&REPLAY_FUSED_SILU_MUL))?;
     out.set_item("fused_rope", take(&REPLAY_FUSED_ROPE))?;
+    out.set_item("gqa_sdpa", take(&REPLAY_GQA_SDPA))?;
     out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
     let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
     out.set_item("fallback_reasons", PyList::new(py, reasons.iter())?)?;
@@ -3107,6 +3252,7 @@ impl PyCaptureTrace {
         out.set_item("fused_rms_norm", plan.fused)?;
         out.set_item("fused_silu_mul", plan.fused_silu_mul)?;
         out.set_item("fused_rope", plan.fused_rope)?;
+        out.set_item("gqa_sdpa", plan.gqa_sdpa)?;
         out.set_item("folded_into_fused", folded)?;
         out.set_item("view_only", plan.view_only)?;
         out.set_item("fast_residual_adds", plan.fast_adds)?;
@@ -3563,6 +3709,14 @@ impl PyCaptureTrace {
                     };
                     env.nodes.push(slots);
                 }
+                Some(Kind::GqaSdpa(fused)) => {
+                    // The attention operator itself, as recorded, handed the
+                    // caches: no fallback is needed, since every path of the
+                    // operator takes fewer key/value heads than query heads.
+                    REPLAY_GQA_SDPA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let slots = self.exec_node_with(py, &env, index, false, &[(1, fused.key), (2, fused.value)])?;
+                    env.nodes.push(slots);
+                }
                 Some(Kind::Rope(fused)) => {
                     let started = REPLAY_PROFILE
                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -3639,8 +3793,28 @@ impl PyCaptureTrace {
         index: usize,
         view_only: bool,
     ) -> PyResult<Vec<Py<PyAny>>> {
+        self.exec_node_with(py, env, index, view_only, &[])
+    }
+
+    /// `exec_node` with the positional arguments in `swap` read from other values.
+    fn exec_node_with(
+        &self,
+        py: Python<'_>,
+        env: &Env,
+        index: usize,
+        view_only: bool,
+        swap: &[(usize, Ref)],
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let node = &self.nodes[index];
-        let args: PyResult<Vec<_>> = node.args.iter().map(|a| a.materialise(py, env)).collect();
+        let args: PyResult<Vec<_>> = node
+            .args
+            .iter()
+            .enumerate()
+            .map(|(k, a)| match swap.iter().find(|(at, _)| *at == k) {
+                Some((_, r)) => env.get(py, *r),
+                None => a.materialise(py, env),
+            })
+            .collect();
         let args = PyTuple::new(py, args?)?;
         // No dictionary for a node recorded without keywords (most of them).
         let kwargs = if node.kwargs.is_empty() {
