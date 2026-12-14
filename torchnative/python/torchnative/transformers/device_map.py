@@ -326,7 +326,8 @@ def _out_hook(device):
 
 
 def dispatch_model(model, device_map, max_memory=None, expert_map=None, hot_experts=None,
-                   expert_budget=None, hotness=None, cold_device="cpu", overlap=False):
+                   expert_budget=None, hotness=None, cold_device="cpu", overlap=False,
+                   cold_cache_bytes=None, checkpoint=None):
     """Place `model` on devices per `device_map` and make its forward cross them.
 
     `device_map` is `"auto"`, a device (the whole model), or a dict of module-name
@@ -336,6 +337,8 @@ def dispatch_model(model, device_map, max_memory=None, expert_map=None, hot_expe
     Any of `expert_map`, `hot_experts`, `expert_budget` also tiers the MoE experts
     afterwards (`expert_tiers.py`): the experts of a block on an accelerator are
     split into hot (stay) and cold (moved to `cold_device`, computed there).
+    `cold_device="disk"` with `cold_cache_bytes=` and `checkpoint=` reads cold experts
+    from the checkpoint on first use instead (docs/api/TRANSFORMERS.md section 8.1).
     """
     tiering = expert_map is not None or hot_experts is not None or expert_budget is not None
     if tiering and expert_map is None:
@@ -398,5 +401,6 @@ def dispatch_model(model, device_map, max_memory=None, expert_map=None, hot_expe
     if tiering:
         from .expert_tiers import tier_experts
         tier_experts(model, expert_map, hot_experts=hot_experts, expert_budget=expert_budget,
-                     hotness=hotness, cold_device=cold_device, overlap=overlap)
+                     hotness=hotness, cold_device=cold_device, overlap=overlap,
+                     cold_cache_bytes=cold_cache_bytes, checkpoint=checkpoint)
     return model

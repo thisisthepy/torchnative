@@ -49,11 +49,32 @@ experts stored as an `nn.ModuleList`), a model with no experts, an unknown
 `expert_budget` together, `expert_budget` with `device_map="auto"`, an unavailable
 cold device, tiering a model twice.
 
-**Not done**: on-demand loading of cold experts from disk (the cold tier is
-resident in host memory), calibration inside `from_pretrained`, and tiering a
-block whose `Experts` module is itself split across devices by the `device_map`.
+**Disk tier** (`cold_device="disk"`, `cold_cache_bytes=N`). The cold experts are
+not kept at all: after the model is loaded their weights are dropped, and an expert
+is read from the checkpoint's safetensors on first use (a slice read of the one
+tensor, `safe_open`/`get_slice`, never the whole file), computed on the host, and
+kept in one LRU shared by every block, bounded by `cold_cache_bytes` (evicted least
+recently used first; the budget must hold one expert). Two checkpoint layouts can be
+sliced: per-expert tensors `<experts>.<e>.{gate_proj,up_proj,down_proj}.weight`
+(or `w1`/`w3`/`w2`; what `save_pretrained` writes and what hub checkpoints hold;
+`gate_up` is `cat([gate, up])`) and fused tensors `<experts>.gate_up_proj` /
+`<experts>.down_proj` sliced on dim 0. Any other layout, a missing expert, a shape
+that disagrees with the module, a quantised dtype, or a checkpoint that is not a
+local safetensors directory is refused by name before anything is dropped. Weights
+are cast to the module's dtype on load, so the math is the resident tier's.
+`model.torchnative_expert_cache` has `stats()` (`loads`, `hits`, `evictions`,
+`bytes_read`, `resident_bytes`). `from_pretrained` passes its own path; with
+`dispatch_model` pass `checkpoint=`.
+
+**Not done**: prefetching the next layer's experts, the peak host memory while the
+model is first loaded (the full model is read once, then the cold weights are
+dropped), calibration inside `from_pretrained`, and tiering a block whose
+`Experts` module is itself split across devices by the `device_map`.
 """
 
+import collections
+import json
+import os
 import types
 
 import torch
@@ -61,7 +82,7 @@ from torch import nn
 
 from .device_map import DeviceMapRefused, _check_available, _norm_device
 
-__all__ = ["tier_experts", "expert_hotness", "supported_experts_classes"]
+__all__ = ["tier_experts", "expert_hotness", "supported_experts_classes", "ExpertDiskCache"]
 
 # Classes whose source forward is the shared fused-expert loop (compared with
 # transformers 5.15.1's MixtralExperts.forward, text-equal).
@@ -71,6 +92,143 @@ _SUPPORTED = (
     "Dots1Experts", "Ernie4_5_MoeExperts", "GraniteMoeExperts", "HunYuanMoEV1Experts", "JambaExperts",
     "Lfm2MoeExperts", "MiniMaxM2Experts", "Mistral4Experts",
 )
+
+
+_PER_EXPERT_NAMES = (("gate_proj", "up_proj", "down_proj"), ("w1", "w3", "w2"))
+_FLOATS = (torch.float32, torch.float16, torch.bfloat16, torch.float64)
+
+
+class ExpertDiskCache:
+    """LRU of cold experts read on demand from a checkpoint's safetensors files.
+
+    One instance serves every experts module of a model; `get(name, e)` returns the
+    `(gate_up, down)` weights of expert `e` of module `name` on the host, in the
+    module's dtype, reading them on a miss and evicting least recently used experts
+    until the resident bytes fit `budget`.
+    """
+
+    def __init__(self, checkpoint, budget):
+        from safetensors import safe_open
+        self._safe_open = safe_open
+        self.root = str(checkpoint)
+        self.budget = int(budget)
+        self._weight_map = self._index()
+        self._plans = {}
+        self._files = {}
+        self._lru = collections.OrderedDict()  # (name, e) -> (gu, dn, nbytes)
+        self.resident_bytes = 0
+        self.loads = self.hits = self.evictions = self.bytes_read = 0
+
+    def _index(self):
+        r = self.root
+        if not os.path.isdir(r):
+            raise DeviceMapRefused(
+                f"cold_device=\"disk\" needs a local checkpoint directory, got {r!r}")
+        idx = os.path.join(r, "model.safetensors.index.json")
+        single = os.path.join(r, "model.safetensors")
+        if os.path.isfile(idx):
+            with open(idx) as f:
+                return dict(json.load(f)["weight_map"])
+        if os.path.isfile(single):
+            with self._open(single) as f:
+                return {k: "model.safetensors" for k in f.keys()}
+        raise DeviceMapRefused(f"cold_device=\"disk\" needs safetensors in {r!r} "
+                               f"(model.safetensors or model.safetensors.index.json); none found")
+
+    def _open(self, path):
+        return self._safe_open(path, framework="pt", device="cpu")
+
+    def _handle(self, fname):
+        if fname not in self._files:
+            self._files[fname] = self._open(os.path.join(self.root, fname))
+        return self._files[fname]
+
+    def _slice(self, key):
+        return self._handle(self._weight_map[key]).get_slice(key)
+
+    def plan(self, name, mod, num_experts, gu_shape, dn_shape):
+        """Find where `name`'s experts live in the checkpoint; refuse by name if they cannot be sliced."""
+        parts = name.split(".")
+        prefixes = [name] + [".".join(parts[i:]) for i in range(1, len(parts))] + ["model." + name]
+        keys = self._weight_map
+        for p in prefixes:
+            if p + ".gate_up_proj" in keys and p + ".down_proj" in keys:
+                gs, ds = self._slice(p + ".gate_up_proj").get_shape(), self._slice(p + ".down_proj").get_shape()
+                if list(gs) != [num_experts, *gu_shape] or list(ds) != [num_experts, *dn_shape]:
+                    raise DeviceMapRefused(
+                        f"checkpoint tensors {p}.gate_up_proj {list(gs)} and {p}.down_proj {list(ds)} do not match "
+                        f"experts module {name!r} ({num_experts} x {list(gu_shape)}, {num_experts} x {list(dn_shape)})")
+                self._plans[name] = ("fused", p)
+                self._check_dtype(name, self._slice(p + ".down_proj"))
+                return
+            for g, u, d in _PER_EXPERT_NAMES:
+                want = [f"{p}.{e}.{n}.weight" for e in range(num_experts) for n in (g, u, d)]
+                if want[0] in keys:
+                    missing = [k for k in want if k not in keys]
+                    if missing:
+                        raise DeviceMapRefused(
+                            f"checkpoint {self.root!r} lacks {len(missing)} expert tensors of {name!r}, "
+                            f"first {missing[0]!r}; it cannot be sliced per expert")
+                    i, h = gu_shape[0] // 2, gu_shape[1]
+                    for k, shp in ((want[0], [i, h]), (want[1], [i, h]), (want[2], list(dn_shape))):
+                        got = list(self._slice(k).get_shape())
+                        if got != shp:
+                            raise DeviceMapRefused(f"checkpoint tensor {k!r} has shape {got}, "
+                                                   f"experts module {name!r} needs {shp}")
+                    self._plans[name] = ("per_expert", p, (g, u, d))
+                    self._check_dtype(name, self._slice(want[0]))
+                    return
+        raise DeviceMapRefused(
+            f"experts module {name!r} ({type(mod).__name__}) is not in the checkpoint {self.root!r} as "
+            f"per-expert tensors (<experts>.<e>.gate_proj/up_proj/down_proj.weight or w1/w3/w2) or as fused "
+            f"gate_up_proj/down_proj; cold_device=\"disk\" cannot slice it")
+
+    def _check_dtype(self, name, sl):
+        dt = sl.get_dtype()
+        if dt not in ("F32", "F16", "BF16", "F64"):
+            raise DeviceMapRefused(f"checkpoint dtype {dt} of experts module {name!r} is not a float type; "
+                                   f"cold_device=\"disk\" reads only float weights")
+
+    def _read(self, name, e, dtype):
+        kind, p, *rest = self._plans[name]
+        if kind == "fused":
+            gu = self._slice(p + ".gate_up_proj")[e:e + 1][0]
+            dn = self._slice(p + ".down_proj")[e:e + 1][0]
+        else:
+            g, u, d = rest[0]
+            gu = torch.cat([self._slice(f"{p}.{e}.{g}.weight")[:], self._slice(f"{p}.{e}.{u}.weight")[:]], dim=0)
+            dn = self._slice(f"{p}.{e}.{d}.weight")[:]
+        # Always copy into a fresh allocation: a slice read from safetensors can alias the file buffer at an
+        # arbitrary byte offset, and BLAS (MKL on x86) picks its kernel and summation order by pointer
+        # alignment, so an unaligned weight gives logits that differ in the last bits from the resident tier.
+        return (torch.empty(gu.shape, dtype=dtype).copy_(gu), torch.empty(dn.shape, dtype=dtype).copy_(dn))
+
+    def get(self, name, e, dtype):
+        key = (name, e)
+        hit = self._lru.get(key)
+        if hit is not None:
+            self._lru.move_to_end(key)
+            self.hits += 1
+            return hit[0], hit[1]
+        gu, dn = self._read(name, e, dtype)
+        nb = gu.numel() * gu.element_size() + dn.numel() * dn.element_size()
+        self.loads += 1
+        self.bytes_read += nb
+        while self._lru and self.resident_bytes + nb > self.budget:
+            _, (_, _, ob) = self._lru.popitem(last=False)
+            self.resident_bytes -= ob
+            self.evictions += 1
+        self._lru[key] = (gu, dn, nb)
+        self.resident_bytes += nb
+        return gu, dn
+
+    def stats(self):
+        return {"loads": self.loads, "hits": self.hits, "evictions": self.evictions,
+                "bytes_read": self.bytes_read, "resident_bytes": self.resident_bytes,
+                "resident_experts": len(self._lru), "budget": self.budget}
+
+    def reset_stats(self):
+        self.loads = self.hits = self.evictions = self.bytes_read = 0
 
 
 def supported_experts_classes():
@@ -133,8 +291,7 @@ def expert_hotness(model, *args, **kwargs):
     read from the router's top-k indices at the experts module's input.
     """
     found, _ = _experts_modules(model)
-    counts = {n: torch.zeros(m.gate_up_proj.shape[0] if hasattr(m, "gate_up_proj") else m.hot_gate_up.shape[0]
-                             + m.cold_gate_up.shape[0], dtype=torch.long) for n, m in found.items()}
+    counts = {n: torch.zeros(m.gate_up_proj.shape[0] if hasattr(m, "gate_up_proj") else m._tn_num_experts, dtype=torch.long) for n, m in found.items()}
     handles = []
     for n, m in found.items():
         def hook(module, a, kw, _n=n):
@@ -217,7 +374,10 @@ def _forward(self, hidden_states, top_k_index, top_k_weights):
                 gu, dn = self.hot_gate_up[hot_slot[e]], self.hot_down[hot_slot[e]]
             else:
                 cur = cur.to(cold_dev)
-                gu, dn = self.cold_gate_up[cold_slot[e]], self.cold_down[cold_slot[e]]
+                if self._tn_disk is not None:
+                    gu, dn = self._tn_disk.get(self._tn_name, e, hidden_states.dtype)
+                else:
+                    gu, dn = self.cold_gate_up[cold_slot[e]], self.cold_down[cold_slot[e]]
             gate, up = nn.functional.linear(cur, gu).chunk(2, dim=-1)
             out = nn.functional.linear(self.act_fn(gate) * up, dn)
             if not is_hot and self._tn_overlap:
@@ -234,13 +394,16 @@ def _forward(self, hidden_states, top_k_index, top_k_weights):
 
 
 def tier_experts(model, expert_map="auto", hot_experts=None, expert_budget=None, hotness=None,
-                 cold_device="cpu", overlap=False):
+                 cold_device="cpu", overlap=False, cold_cache_bytes=None, checkpoint=None):
     """Demote the cold experts of every MoE block that is on an accelerator to `cold_device`.
 
     Call after `dispatch_model` (or let `dispatch_model(..., expert_map=...)` do it).
     With `expert_map="auto"` a block already on `cold_device` is left whole (nothing to
     demote); an explicit dict always tiers the blocks it names (and leaves none hot in
-    the others). Returns the model; `model.torchnative_expert_map` is
+    the others). `cold_device="disk"` keeps no cold weights: they are read from
+    `checkpoint` (a local safetensors directory) on first use into an LRU of
+    `cold_cache_bytes`, and every block is tiered whatever its device (module docstring).
+    Returns the model; `model.torchnative_expert_map` is
     `{experts_module: {"hot": [...], "cold": [...], "device": "mps", "cold_device": "cpu"}}`.
     """
     found, refused = _experts_modules(model)
@@ -259,8 +422,19 @@ def tier_experts(model, expert_map="auto", hot_experts=None, expert_budget=None,
         raise DeviceMapRefused(f"expert_map={expert_map!r} is not supported; use \"auto\" or a dict")
     if expert_map == "auto" and hot_experts is None and expert_budget is None:
         raise DeviceMapRefused("expert_map=\"auto\" needs hot_experts=N or expert_budget=bytes")
-    cold_dev = _norm_device(cold_device)
-    _check_available(cold_dev)
+    disk = isinstance(cold_device, str) and cold_device == "disk"
+    if disk:
+        if cold_cache_bytes is None or int(cold_cache_bytes) <= 0:
+            raise DeviceMapRefused("cold_device=\"disk\" needs cold_cache_bytes=N (the LRU budget in bytes)")
+        if checkpoint is None:
+            raise DeviceMapRefused("cold_device=\"disk\" needs the checkpoint directory (checkpoint=path; "
+                                   "from_pretrained passes its own)")
+        cold_dev = torch.device("cpu")  # cold experts are computed on the host
+    else:
+        if cold_cache_bytes is not None or checkpoint is not None:
+            raise DeviceMapRefused("cold_cache_bytes and checkpoint only apply with cold_device=\"disk\"")
+        cold_dev = _norm_device(cold_device)
+        _check_available(cold_dev)
     for n, m in found.items():
         _check_layout(n, m)
     dev_of = {}
@@ -270,7 +444,15 @@ def tier_experts(model, expert_map="auto", hot_experts=None, expert_budget=None,
             raise DeviceMapRefused(f"experts module {n!r} is split across {sorted(map(str, devs))}; "
                                    f"name it as one device_map key")
         dev_of[n] = next(iter(devs))
-    hot = _choose(found, expert_map, hot_experts, expert_budget, hotness, dev_of, cold_dev)
+    hot = _choose(found, expert_map, hot_experts, expert_budget, hotness, dev_of, None if disk else cold_dev)
+    cache = None
+    if disk:
+        cache = ExpertDiskCache(checkpoint, cold_cache_bytes)
+        for n, m in found.items():
+            cache.plan(n, m, m.gate_up_proj.shape[0], tuple(m.gate_up_proj.shape[1:]), tuple(m.down_proj.shape[1:]))
+        if int(cold_cache_bytes) < max(_per_expert_bytes(m) for m in found.values()):
+            raise DeviceMapRefused(f"cold_cache_bytes={int(cold_cache_bytes)} does not hold one expert "
+                                   f"({max(_per_expert_bytes(m) for m in found.values())} bytes)")
     report = {}
     for n, ids in hot.items():
         m = found[n]
@@ -279,19 +461,21 @@ def tier_experts(model, expert_map="auto", hot_experts=None, expert_budget=None,
         dev = dev_of[n]
         rg = m.gate_up_proj.requires_grad
         gu, dn = m.gate_up_proj.data, m.down_proj.data
-        new = {
-            "hot_gate_up": gu[ids].to(dev), "hot_down": dn[ids].to(dev),
-            "cold_gate_up": gu[cold_ids].to(cold_dev), "cold_down": dn[cold_ids].to(cold_dev),
-        }
+        new = {"hot_gate_up": gu[ids].to(dev), "hot_down": dn[ids].to(dev)}
+        if not disk:
+            new.update(cold_gate_up=gu[cold_ids].to(cold_dev), cold_down=dn[cold_ids].to(cold_dev))
         del m._parameters["gate_up_proj"], m._parameters["down_proj"], gu, dn
         for k, v in new.items():
             m.register_parameter(k, nn.Parameter(v.contiguous(), requires_grad=rg))
         m._tn_num_experts = e
         m._tn_cold_device = cold_dev
         m._tn_overlap = bool(overlap)
+        m._tn_disk, m._tn_name = cache, n
         m._tn_hot_slot = {x: i for i, x in enumerate(ids)}
         m._tn_cold_slot = {x: i for i, x in enumerate(cold_ids)}
         m.forward = types.MethodType(_forward, m)
-        report[n] = {"hot": ids, "cold": cold_ids, "device": str(dev), "cold_device": str(cold_dev)}
+        report[n] = {"hot": ids, "cold": cold_ids, "device": str(dev), "cold_device": "disk" if disk else str(cold_dev)}
+    if disk:
+        model.__dict__["torchnative_expert_cache"] = cache
     model.__dict__["torchnative_expert_map"] = report
     return model

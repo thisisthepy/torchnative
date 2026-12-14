@@ -157,6 +157,24 @@ def _refuse_unsupported(cls_name, kwargs):
 # --------------------------------------------------------------------------
 
 
+def _local_checkpoint(path, kwargs):
+    """The local directory of a checkpoint for `cold_device="disk"`: the path itself, or the cached snapshot of a hub id."""
+    import os
+
+    if path is not None and os.path.isdir(str(path)):
+        return str(path)
+    try:
+        from huggingface_hub import snapshot_download
+
+        return snapshot_download(str(path), local_files_only=True, revision=kwargs.get("revision"),
+                                 cache_dir=kwargs.get("cache_dir"))
+    except Exception:
+        from .device_map import DeviceMapRefused
+
+        raise DeviceMapRefused(f"cold_device=\"disk\" needs a local checkpoint directory; {path!r} is not one "
+                               f"and is not in the local hub cache") from None
+
+
 def _build(name):
     upstream = _auto_classes().get(name)
     if upstream is None:
@@ -175,7 +193,7 @@ def _build(name):
         device_map = kwargs.pop("device_map", None)
         max_memory = kwargs.pop("max_memory", None)
         tier_kw = {k: kwargs.pop(k) for k in ("expert_map", "hot_experts", "expert_budget", "hotness",
-                                              "cold_device", "overlap") if k in kwargs}
+                                              "cold_device", "overlap", "cold_cache_bytes") if k in kwargs}
         if device_map is None:
             if tier_kw:
                 raise UnsupportedArgument(
@@ -195,6 +213,9 @@ def _build(name):
             raise _dm.DeviceMapRefused(
                 f"device_map={device_map!r} is not supported; use \"auto\", a device or a "
                 f"dict of module prefix to device (docs/api/TRANSFORMERS.md section 8)")
+        if tier_kw.get("cold_device") == "disk":
+            tier_kw["checkpoint"] = _local_checkpoint(args[0] if args else kwargs.get("pretrained_model_name_or_path"),
+                                                      kwargs)
         model = super(subclass, cls).from_pretrained(*args, **kwargs)
         return _dm.dispatch_model(model, device_map, max_memory=max_memory, **tier_kw)
 

@@ -287,6 +287,138 @@ def test_mps_hot_and_cpu_cold_tokens_equal_cpu_reference():
     assert torch.equal(_gen(m), _state["ref"])
 
 
+# ---- disk tier: cold experts read from the checkpoint on demand (issue #531, stage 2b) ----
+
+_EXPERT_BYTES = (2 * 24 * 32 + 32 * 24) * 4  # gate_up (2I, H) + down (H, I), float32
+
+
+def _disk(budget_experts, hot=2, **kw):
+    """Load the checkpoint with `hot` experts resident per block, the rest on disk, an LRU of `budget_experts`."""
+    _ckpt()
+    return tf.AutoModelForCausalLM.from_pretrained(
+        _state["path"], dtype=torch.float32, device_map="cpu", hot_experts=hot, cold_device="disk",
+        cold_cache_bytes=budget_experts * _EXPERT_BYTES, **kw).eval()
+
+
+def test_disk_tier_tokens_and_logits_equal_the_reference_and_evict():
+    m = _disk(2)
+    cache = m.torchnative_expert_cache
+    for blk in m.model.layers:
+        ex = blk.mlp.experts
+        assert not hasattr(ex, "cold_gate_up") and not hasattr(ex, "gate_up_proj")
+        assert ex.hot_gate_up.shape[0] == 2
+    assert m.torchnative_expert_map[_EXP.format(0)]["cold_device"] == "disk"
+    assert cache.stats()["loads"] == 0, "nothing is read before the first forward"
+    ids = torch.tensor(_IDS)
+    with torch.no_grad():
+        logits = m(ids).logits
+    assert torch.equal(logits, _state["logits"]), "disk tier logits must be bit-equal to the eager reference"
+    cache.reset_stats()
+    assert torch.equal(_gen(m), _state["ref"])
+    st = cache.stats()
+    assert st["evictions"] > 0 and st["loads"] >= st["evictions"], st
+    assert st["resident_bytes"] <= 2 * _EXPERT_BYTES and st["resident_experts"] <= 2, st
+    assert st["bytes_read"] == st["loads"] * _EXPERT_BYTES, st
+
+
+def test_a_large_cache_loads_each_cold_expert_once_and_never_evicts():
+    m = _disk(3 * 8)
+    cache = m.torchnative_expert_cache
+    assert torch.equal(_gen(m), _state["ref"])
+    first = cache.stats()
+    assert first["evictions"] == 0 and 0 < first["loads"] <= 3 * 6, first
+    assert torch.equal(_gen(m), _state["ref"])
+    second = cache.stats()
+    assert second["loads"] == first["loads"] and second["hits"] > first["hits"], (first, second)
+
+
+def test_a_tiny_cache_reads_more_than_a_large_one():
+    small, large = _disk(1), _disk(24)
+    for m in (small, large):
+        assert torch.equal(_gen(m), _state["ref"])
+    a, b = small.torchnative_expert_cache.stats(), large.torchnative_expert_cache.stats()
+    assert a["loads"] > b["loads"] and a["evictions"] > 0 == b["evictions"], (a, b)
+
+
+def test_overlap_with_the_disk_tier_equals_the_reference_tokens():
+    assert torch.equal(_gen(_disk(2, overlap=True)), _state["ref"])
+
+
+def test_lru_evicts_the_least_recently_used_expert():
+    _ckpt()
+    c = et.ExpertDiskCache(_state["path"], 2 * _EXPERT_BYTES)
+    c.plan(_EXP.format(0), None, 8, (48, 32), (32, 24))
+    n = _EXP.format(0)
+    for e in (0, 1, 0, 2):  # 0 loaded, 1 loaded, 0 hit (now newest), 2 loaded and evicts 1
+        c.get(n, e, torch.float32)
+    assert (c.loads, c.hits, c.evictions) == (3, 1, 1)
+    c.get(n, 0, torch.float32)
+    assert c.hits == 2, "expert 0 stayed resident"
+    c.get(n, 1, torch.float32)
+    assert c.loads == 4 and c.evictions == 2, "expert 1 was evicted and is read again"
+    base = _model().model.layers[0].mlp.experts
+    for e in (0, 1, 5, 7):
+        gu, dn = c.get(n, e, torch.float32)
+        assert torch.equal(gu, base.gate_up_proj[e]) and torch.equal(dn, base.down_proj[e])
+
+
+def test_fused_checkpoint_layout_is_sliced_too():
+    _ckpt()
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    base = _model().model.layers[0].mlp.experts
+    d = tempfile.mkdtemp(prefix="experttiers-fused-", dir=os.environ.get("TMPDIR"))
+    try:
+        save_file({"model.layers.0.mlp.experts.gate_up_proj": base.gate_up_proj.detach().contiguous(),
+                   "model.layers.0.mlp.experts.down_proj": base.down_proj.detach().contiguous()},
+                  os.path.join(d, "model.safetensors"))
+        c = et.ExpertDiskCache(d, 2 * _EXPERT_BYTES)
+        c.plan(_EXP.format(0), None, 8, (48, 32), (32, 24))
+        for e in (0, 3, 7):
+            gu, dn = c.get(_EXP.format(0), e, torch.float32)
+            assert torch.equal(gu, base.gate_up_proj[e]) and torch.equal(dn, base.down_proj[e])
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_disk_tier_refusals_by_name():
+    _ckpt()
+    path = _state["path"]
+    _refused(lambda: tf.AutoModelForCausalLM.from_pretrained(
+        path, dtype=torch.float32, device_map="cpu", hot_experts=2, cold_device="disk"), "cold_cache_bytes")
+    _refused(lambda: tf.AutoModelForCausalLM.from_pretrained(
+        path, dtype=torch.float32, device_map="cpu", hot_experts=2, cold_device="disk",
+        cold_cache_bytes=_EXPERT_BYTES - 1), "does not hold one expert")
+    _refused(lambda: dm.dispatch_model(_model(), "cpu", hot_experts=2, cold_device="disk",
+                                       cold_cache_bytes=_EXPERT_BYTES), "checkpoint")
+    _refused(lambda: dm.dispatch_model(_model(), "cpu", hot_experts=2, cold_cache_bytes=_EXPERT_BYTES),
+             "only apply with")
+    _refused(lambda: dm.dispatch_model(_model(), "cpu", hot_experts=2, cold_device="disk",
+                                       cold_cache_bytes=_EXPERT_BYTES, checkpoint=path + "-missing"),
+             "local checkpoint directory")
+    # a checkpoint that lacks one expert tensor cannot be sliced
+    from safetensors.torch import load_file, save_file
+    d = tempfile.mkdtemp(prefix="experttiers-broken-", dir=os.environ.get("TMPDIR"))
+    try:
+        sd = load_file(os.path.join(path, "model.safetensors"))
+        del sd["model.layers.1.mlp.experts.3.up_proj.weight"]
+        save_file(sd, os.path.join(d, "model.safetensors"))
+        m = _model()
+        _refused(lambda: dm.dispatch_model(m, "cpu", hot_experts=2, cold_device="disk",
+                                           cold_cache_bytes=_EXPERT_BYTES, checkpoint=d),
+                 "model.layers.1.mlp.experts.3.up_proj.weight", "cannot be sliced")
+        assert hasattr(m.model.layers[1].mlp.experts, "gate_up_proj"), "a refusal leaves the model untouched"
+        sd = load_file(os.path.join(path, "model.safetensors"))
+        sd = {k: v for k, v in sd.items() if ".mlp.experts." not in k}
+        save_file(sd, os.path.join(d, "model.safetensors"))
+        _refused(lambda: dm.dispatch_model(_model(), "cpu", hot_experts=2, cold_device="disk",
+                                           cold_cache_bytes=_EXPERT_BYTES, checkpoint=d), "cannot slice")
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items(), key=lambda kv: kv[1].__code__.co_firstlineno
                                        if callable(kv[1]) and hasattr(kv[1], "__code__") else 0)
