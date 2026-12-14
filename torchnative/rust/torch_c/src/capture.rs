@@ -2332,6 +2332,10 @@ pub(crate) enum Kind {
     /// The same pure call as node `.0` (`CSE_OPS`, same operands, no write
     /// reaching either): its results are node `.0`'s, and nothing runs.
     Same(usize),
+    /// A `cat` of one tensor and empty ones (the `DynamicCache` prefill:
+    /// `cat([empty, k])`), where no write reaches the result or the tensor:
+    /// its value is the tensor's, which is handed on without the copy.
+    Alias(Ref),
 }
 
 /// The caches an attention node reads in place of its repeated key and value.
@@ -2933,6 +2937,41 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
                     seen.insert(key, index);
                 }
             }
+        }
+    }
+
+    // A cat of one tensor with empty ones (#536: 60 copies of the keys and
+    // values a 512-token SmolLM2-135M prefill puts in its cache).
+    for (index, node) in nodes.iter().enumerate() {
+        if node.op != "aten.cat.default" || !matches!(kinds[index], Kind::Plain) || written[index] {
+            continue;
+        }
+        let Some(Arg::List(items)) = arg_at(node, 0, "tensors") else { continue };
+        let mut full: Option<Ref> = None;
+        let mut ok = true;
+        for item in items {
+            let Some(r) = value_of(Some(item)) else { ok = false; break };
+            match trace.meta_of(r) {
+                Some(m) if m.shape.iter().product::<usize>() == 0 => {}
+                Some(_) if full.is_none() => full = Some(r),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let Some(src) = full.filter(|_| ok) else { continue };
+        let out = match node.outputs.first() {
+            Some(Slot::Tensor(m)) => m,
+            _ => continue,
+        };
+        // A node's own result, the same shape, nothing writing to it: then the
+        // copy is not observable by anything this trace or its caller does
+        // (the source is not returned, so the caller holds only the result).
+        let fresh = matches!(src, Ref::Node { node: s, .. } if !returned[s] && !root_written(src));
+        if fresh && trace.meta_of(src) == Some(out) {
+            kinds[index] = Kind::Alias(src);
+            same += 1;
         }
     }
 
@@ -3924,6 +3963,9 @@ impl PyCaptureTrace {
                 if let Kind::Same(first) = plan.kinds[index] {
                     last[first] = last[first].max(index);
                 }
+                if let Kind::Alias(Ref::Node { node: src, .. }) = plan.kinds[index] {
+                    last[src] = last[src].max(index);
+                }
                 for &read in &seen {
                     if read < last.len() {
                         last[read] = last[read].max(at);
@@ -4013,6 +4055,11 @@ impl PyCaptureTrace {
             let kind = plan.map(|p| &p.kinds[index]);
             match kind {
                 Some(Kind::Inner(_)) => env.nodes.push(Vec::new()),
+                Some(Kind::Alias(src)) => {
+                    REPLAY_SAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let v = env.get(py, *src)?.unbind();
+                    env.nodes.push(vec![v]);
+                }
                 Some(Kind::Same(first)) => {
                     REPLAY_SAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let outs: Vec<Py<PyAny>> = env.nodes[*first].iter().map(|o| o.clone_ref(py)).collect();
