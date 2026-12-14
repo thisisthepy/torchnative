@@ -2640,7 +2640,11 @@ impl<'py> Blend<'py> {
             return Err("the records return different values".to_owned());
         }
         for (k, (x, y)) in a.const_objects.iter().zip(&b.const_objects).enumerate() {
-            if !x.bind(py).is(y.bind(py)) || a.consts[k] != b.consts[k] {
+            // An empty tensor has no values to read: the empty key/value a
+            // `DynamicCache` makes afresh for every forward (60 of them in
+            // SmolLM2-135M) is the same constant at any length.
+            let empty = a.consts[k].shape.iter().product::<usize>() == 0;
+            if a.consts[k] != b.consts[k] || !(empty || x.bind(py).is(y.bind(py))) {
                 return Err(format!("constant {k} is a different object"));
             }
         }
