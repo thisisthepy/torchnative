@@ -55,7 +55,7 @@ llama.cpp (the one competitor with a KV cache, so its decode IS comparable with 
   * llamacpp-cpu offloads no layer; llamacpp-metal offloads all of them and refuses unless
     the installed build reports GPU offload support.
 
-Strata (github.com/Niko1221/Strata, MIT, Apple Silicon "Metal engine", docs/MAC.md) and Magnitude
+Strata (github.com/Niko1221/Strata, MIT, Apple Silicon "Metal engine", its Mac guide) and Magnitude
 (github.com/magnitudedev/magnitude, Apache-2.0, a Rust engine with a `llama` family) were read from their
 own READMEs and docs. Both are installed as an app or by a `curl | sh` installer into the home folder
 (not a Python package, nothing to pin in requirements-competitors.txt), both serve an OpenAI-compatible
