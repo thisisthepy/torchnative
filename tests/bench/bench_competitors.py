@@ -26,7 +26,8 @@ Precision axis (owner, 2026-12-14: performance is compared per precision, never 
   `precision: {label, weights, activations}` (activations only as far as known). A table is printed per
   precision and only its own rows are compared. An engine that lacks a precision is recorded as refused
   with the reason: torchnative (cpu, mps, cpu-compiled): fp32/fp16/bf16 via model dtype, int8 = quantize_
-  Q8_0 blocks (not on cpu-compiled); llama.cpp: F32/F16/BF16/Q8_0 GGUFs from its own converter;
+  Q8_0 blocks (not on cpu-compiled); fp8 is refused
+  (no fp8 matmul in torchnative, see precision_refusal); llama.cpp: F32/F16/BF16/Q8_0 GGUFs from its own converter;
   onnxruntime-genai: fp32 and int8 (its CPU provider cannot run its fp16/bf16 models); LiteRT-LM: int8
   only (the single litert-community file; labelled weights_differ); the static ONNX/LiteRT and
   litert-kv-cpu schemes: fp32 only. The float32 reference tokens grade only the fp32 tables; below
@@ -178,9 +179,6 @@ PRECISION_DESC = {
         "int8": ("int8 (GGUF Q8_0 blocks: 32 values + one fp16 scale, quantize_ of the float32 weights)", "float32"),
         "int4": ("int4 (GGUF Q4_0 blocks: 32 values + one fp16 scale = 4.5 bits/weight, symmetric, quantize_ of the "
                  "float32 weights; the embedding stays dense)", "float32"),
-        "fp8": ("fp8 weight-only: torch.float8_e4m3fn (E4M3, 8 bits/weight, no scale) for every nn.Linear weight "
-                "(lm_head included), upcast to float32 per call; embedding and norms float32; M1 has no fp8 "
-                "hardware, so this is storage emulation", "float32"),
     },
     "llamacpp": {
         "fp32": ("F32 GGUF", "f32"), "fp16": ("F16 GGUF", "per ggml kernel (not asserted by this harness)"),
@@ -812,14 +810,10 @@ def precision_refusal(backend: str, prec: str) -> Optional[str]:
         return (f"{backend}: the replay capture cannot trace a block-quantised ({GGUF_OUTTYPE[prec].upper()}) linear (measured 2026-12-14: "
                 f"NotImplementedError 'this tensor is block-quantised; it has no dense storage for a kernel to read'); "
                 f"torchnative-cpu and -mps run int8 eagerly")
-    if backend == "torchnative-cpu-compiled" and prec == "fp8":
-        return (f"{backend}: the replay capture cannot read a float8_e4m3fn tensor (measured 2026-12-14: 'torch._C shim "
-                f"cannot read the raw bytes of a torch.float8_e4m3fn tensor's candle storage'); torchnative-cpu runs "
-                f"fp8 weight-only eagerly")
-    if backend == "torchnative-mps" and prec == "fp8":
-        return (f"{backend}: float8_e4m3fn cannot be moved to the Metal device's compute (measured 2026-12-14: "
-                f"RuntimeError 'aten.matmul.default: candle: Metal contiguous to_dtype F8E4M3 F32 not implemented'); "
-                f"M1 also has no fp8 hardware; torchnative-cpu runs fp8 weight-only")
+    if backend.startswith("torchnative") and prec == "fp8":
+        return (f"{backend}: torchnative has no fp8 matmul: a float8_e4m3fn x float8 product returns float8 without "
+                f"promoting, and the bench does not emulate it (upcasting the weight every call would measure the "
+                f"emulation, not torchnative)")
     if prec in KV_FAMILY_PRECISIONS[fam]:
         return None
     if fam == "genai" and prec == "fp8":
@@ -1195,7 +1189,7 @@ def main() -> int:
                         args.tn_python,
                         {"model": args.model, "format": GGUF_OUTTYPE[prec] if prec in QUANT_PRECISIONS else "f32",
                          "dtype": TORCH_DTYPE[prec], "device": dev,
-                         "mode": "quant" if prec in QUANT_PRECISIONS else "fp8w" if prec == "fp8" else "dense",
+                         "mode": "quant" if prec in QUANT_PRECISIONS else "dense",
                          "prefill_lengths": lens, "decode_steps": args.decode_tokens,
                          "reps": args.repeats, "warmup": 1, "profile": False,
                          "kv_cache": "static" if compiled else "dynamic",

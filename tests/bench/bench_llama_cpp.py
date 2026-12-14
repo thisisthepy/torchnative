@@ -380,23 +380,6 @@ def _fold_replay_stats(into: Dict[str, Any], stats: Dict[str, Any]) -> None:
             into[key] = into.get(key, 0) + value
 
 
-class _Fp8Linear:
-    """Built lazily as an nn.Module subclass (torch is imported inside the worker)."""
-
-    def __new__(cls, lin, torch):
-        class Fp8Linear(torch.nn.Module):
-            def __init__(self, lin):
-                super().__init__()
-                self.in_features, self.out_features = lin.in_features, lin.out_features
-                self.w8 = lin.weight.detach().to(torch.float8_e4m3fn)  # plain attribute, as QuantizedLinear.weight
-                self.bias = lin.bias
-
-            def forward(self, x):
-                return torch.nn.functional.linear(x, self.w8.to(x.dtype), self.bias)
-
-        return Fp8Linear(lin)
-
-
 def worker_main(task_json: str) -> None:
     os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
     task = json.loads(task_json)
@@ -472,20 +455,6 @@ def worker_main(task_json: str) -> None:
             ).to(device_name)
             q_report = tn_quant.quantize_(model, format=format_key)
             out["quant_report"] = str(q_report)
-        elif mode == "fp8w":
-            # fp8 weight-only: every nn.Linear weight is stored as float8_e4m3fn and upcast to the
-            # activation dtype inside forward (a float8 matmul returns float8 and does not promote,
-            # so a whole-model fp8 forward is not a language model). Embedding and norms stay float32.
-            model = AutoModelForCausalLM.from_pretrained(
-                snap_path, dtype=WDT, attn_implementation="sdpa"
-            ).to(device_name)
-            n8 = 0
-            for parent in list(model.modules()):
-                for cname, child in list(parent.named_children()):
-                    if isinstance(child, torch.nn.Linear):
-                        setattr(parent, cname, _Fp8Linear(child, torch))
-                        n8 += 1
-            out["fp8_linears"] = n8
         elif mode == "exact_gguf_blocks":
             if not gguf_path or not os.path.isfile(gguf_path):
                 raise FileNotFoundError(f"GGUF file missing: {gguf_path}")
