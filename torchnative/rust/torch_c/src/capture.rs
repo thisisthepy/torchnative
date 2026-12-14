@@ -2960,6 +2960,11 @@ fn match_gqa_sdpa(
     Ok(Some(GqaSdpa { inner, key, value }))
 }
 
+/// Devices the fused kernels run on: the host's, and `mps` (`fused_metal`).
+fn fused_device(label: &str) -> bool {
+    label.starts_with("cpu") || (cfg!(target_vendor = "apple") && label.starts_with("mps"))
+}
+
 fn int_arg(py: Python<'_>, a: Option<&Arg>) -> Option<i64> {
     match a {
         Some(Arg::Literal(v)) => v.bind(py).extract::<i64>().ok(),
@@ -3088,7 +3093,7 @@ fn match_rope(
     let cos = other_of(m1, x).ok_or_else(|| format!("product node {m1} does not multiply x by a tensor"))?;
     for (name, reference) in [("x", x), ("cos", cos), ("sin", sin)] {
         match trace.meta_of(reference) {
-            Some(meta) if meta.dtype == TorchDType::Float32 && meta.device.starts_with("cpu") => {
+            Some(meta) if meta.dtype == TorchDType::Float32 && fused_device(&meta.device) => {
                 if meta.shape.len() != 4 {
                     return Err(format!("the {name} is {}-D, and the fused kernel takes 4-D", meta.shape.len()));
                 }
@@ -3147,7 +3152,7 @@ fn match_silu_mul(
     }
     for (name, reference) in [("gate", gate), ("up", up)] {
         match trace.meta_of(reference) {
-            Some(meta) if meta.dtype == TorchDType::Float32 && meta.device.starts_with("cpu") => {}
+            Some(meta) if meta.dtype == TorchDType::Float32 && fused_device(&meta.device) => {}
             Some(meta) => {
                 return Err(format!(
                     "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",
@@ -3257,7 +3262,7 @@ fn match_rms_norm(
 
     for (name, reference) in [("input", x), ("weight", weight)] {
         match trace.meta_of(reference) {
-            Some(meta) if meta.dtype == TorchDType::Float32 && meta.device.starts_with("cpu") => {}
+            Some(meta) if meta.dtype == TorchDType::Float32 && fused_device(&meta.device) => {}
             Some(meta) => {
                 return Err(format!(
                     "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",

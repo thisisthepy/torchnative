@@ -11586,6 +11586,16 @@ pub(crate) fn rms_norm_f32_fused(
         (Ok(xt), Ok(wt)) => (xt, wt),
         _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
     };
+    #[cfg(target_vendor = "apple")]
+    if xt.device().is_metal() {
+        return match crate::fused_metal::rms_norm(&xt, &wt, eps) {
+            Err(why) => Ok(Err(why)),
+            Ok(done) => {
+                let out = done.map_err(|e| candle_err("crate::fused_metal::rms_norm (fused, Metal)", e))?;
+                Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+            }
+        };
+    }
     if !xt.device().is_cpu() || !wt.device().is_cpu() {
         return Ok(Err("an operand is not on the host".to_owned()));
     }
@@ -11666,6 +11676,16 @@ pub(crate) fn silu_mul_f32_fused(
         (Ok(gt), Ok(ut)) => (gt, ut),
         _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
     };
+    #[cfg(target_vendor = "apple")]
+    if gt.device().is_metal() {
+        return match crate::fused_metal::silu_mul(&gt, &ut) {
+            Err(why) => Ok(Err(why)),
+            Ok(done) => {
+                let out = done.map_err(|e| candle_err("crate::fused_metal::silu_mul (fused, Metal)", e))?;
+                Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+            }
+        };
+    }
     if !gt.device().is_cpu() || !ut.device().is_cpu() {
         return Ok(Err("an operand is not on the host".to_owned()));
     }
@@ -11719,6 +11739,16 @@ pub(crate) fn rope_f32_fused(
         (Ok(a), Ok(b), Ok(c)) => (a, b, c),
         _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
     };
+    #[cfg(target_vendor = "apple")]
+    if xt.device().is_metal() {
+        return match crate::fused_metal::rope(&xt, &ct, &st) {
+            Err(why) => Ok(Err(why)),
+            Ok(done) => {
+                let out = done.map_err(|e| candle_err("crate::fused_metal::rope (fused, Metal)", e))?;
+                Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+            }
+        };
+    }
     let dims = xt.dims().to_vec();
     if dims.len() != 4 || ct.dims().len() != 4 || st.dims().len() != 4 {
         return Ok(Err("an operand is not 4-D".to_owned()));

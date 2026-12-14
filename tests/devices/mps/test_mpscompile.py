@@ -13,6 +13,11 @@ one kernel per element and the unfused attention. Claims:
   `backend="replay"` captures once, replays after, and answers what the same
   module answers uncompiled. Killed by either refusal coming back (the forward
   then raises CompileRefused) or by a replay that drifts from eager.
+* *the replay's fused kernels run on mps*: RMSNorm, the rotary embedding and
+  `silu(g) * u` written as a Llama writes them are each one Metal kernel in a
+  replay (the counters say so) and agree with eager within float32 rounding
+  (the fused kernel rounds once, the graph after every op). Killed by a
+  matcher that refuses mps or a kernel that indexes a strided operand wrong.
 * *a device tensor's storage is a handle*: `untyped_storage()` of an `mps`
   tensor has the storage's identity (shared by a view) and refuses its bytes.
 """
@@ -96,6 +101,49 @@ def test_a_module_on_mps_is_captured_replayed_and_answers_eagers_values():
     for got in outs:
         assert (got - want).abs().max().item() < 1e-5, (got - want).abs().max().item()
     print(f"    mpscompile: an mps attention block captured once, replayed twice, within 1e-5 of eager ({stats})")
+
+
+def test_rms_norm_rope_and_silu_mul_are_fused_on_mps_and_agree():
+    torch = _need()
+    import torchnative.compile as C
+
+    def rotate_half(x):
+        return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.randn(64) * 0.1 + 1)
+            self.q = torch.nn.Linear(64, 64)
+            self.g = torch.nn.Linear(64, 96)
+            self.u = torch.nn.Linear(64, 96)
+
+        def forward(self, x, cos, sin):
+            v = x.pow(2).mean(-1, keepdim=True)
+            h = self.w * (x * torch.rsqrt(v + 1e-5))
+            q = self.q(h).view(1, -1, 4, 16).transpose(1, 2)
+            q = q * cos + rotate_half(q) * sin
+            return q.transpose(1, 2).reshape(1, -1, 64), torch.nn.functional.silu(self.g(h)) * self.u(h)
+
+    torch.manual_seed(1)
+    ref = Block().eval().to("mps")
+    m = Block().eval().to("mps")
+    m.load_state_dict(ref.state_dict())
+    C.attach_to_module(m, backend="replay")
+    x = torch.randn(1, 21, 64, device="mps")
+    ang = torch.randn(1, 1, 21, 8)
+    cos, sin = torch.cat((ang.cos(), ang.cos()), -1).to("mps"), torch.cat((ang.sin(), ang.sin()), -1).to("mps")
+    with torch.no_grad():
+        want = [t.cpu() for t in ref(x, cos, sin)]
+        m(x, cos, sin)
+        torch._C._capture_replay_counters(True)
+        got = [t.cpu() for t in m(x, cos, sin)]
+    n = torch._C._capture_replay_counters(True)
+    assert n["fused_rms_norm"] == 1 and n["fused_rope"] == 1 and n["fused_silu_mul"] == 1, n
+    assert n["fused_fallbacks"] == 0, n["fallback_reasons"]
+    worst = max((a - b).abs().max().item() for a, b in zip(got, want))
+    assert worst < 2e-5, worst
+    print(f"    mpscompile: rms_norm, rope, silu_mul fused on mps, max |diff| {worst:.2e}")
 
 
 def test_an_mps_tensors_storage_is_a_handle_with_its_identity():

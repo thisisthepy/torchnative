@@ -54,6 +54,8 @@ mod qgemm;
 mod reduced;
 mod rng;
 #[cfg(target_vendor = "apple")]
+mod fused_metal;
+#[cfg(target_vendor = "apple")]
 mod sdpa_metal;
 mod sdpa_decode;
 mod skinny_gemm;
