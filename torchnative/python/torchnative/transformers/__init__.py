@@ -172,7 +172,25 @@ def _build(name):
             from torchnative.gguf import hf as _gguf_hf
 
             return _gguf_hf.from_pretrained(cls, *args, **kwargs)
-        return super(subclass, cls).from_pretrained(*args, **kwargs)
+        device_map = kwargs.pop("device_map", None)
+        max_memory = kwargs.pop("max_memory", None)
+        if device_map is None:
+            if max_memory is not None:
+                raise UnsupportedArgument(
+                    f"torchnative.transformers.{name}.from_pretrained: `max_memory=` "
+                    f"only applies with `device_map=\"auto\"`.")
+            return super(subclass, cls).from_pretrained(*args, **kwargs)
+        # Upstream's device_map needs `accelerate`, which is not a dependency
+        # (SPEC S6.13). Load on the host, then place; see device_map.py.
+        from . import device_map as _dm
+
+        if isinstance(device_map, str) and device_map not in ("auto", "cpu", "mps", "cuda", "npu") \
+                and ":" not in device_map:
+            raise _dm.DeviceMapRefused(
+                f"device_map={device_map!r} is not supported; use \"auto\", a device or a "
+                f"dict of module prefix to device (docs/api/TRANSFORMERS.md section 8)")
+        model = super(subclass, cls).from_pretrained(*args, **kwargs)
+        return _dm.dispatch_model(model, device_map, max_memory=max_memory)
 
     def from_config(cls, *args, **kwargs):
         _refuse_unsupported(name, kwargs)
@@ -263,6 +281,20 @@ def load_layer_subset(pretrained_model_name_or_path, layers, **kwargs):
     from torchnative.transformers.layer_subset import load_layer_subset as _load
 
     return _load(pretrained_model_name_or_path, layers, **kwargs)
+
+
+def dispatch_model(model, device_map, max_memory=None):
+    """Place a loaded model across devices (issue #531); see `device_map.py`."""
+    from .device_map import dispatch_model as _d
+
+    return _d(model, device_map, max_memory=max_memory)
+
+
+def infer_device_map(model, max_memory=None):
+    """The `"auto"` map as a dict of module prefix to device string."""
+    from .device_map import infer_device_map as _i
+
+    return _i(model, max_memory=max_memory)
 
 
 def covered():
