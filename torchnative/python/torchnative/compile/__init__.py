@@ -399,7 +399,8 @@ def _replay_backend(gm, example_inputs):
 
     Recording costs about what the eager graph costs, so a record per prompt
     length put that cost into every new prompt's first token (#536). When the
-    graph has one integer input, its records at two lengths are blended
+    graph's integer inputs are all `p * n + q` of one of them, its records at
+    two lengths are blended
     (`CaptureTrace.blend`: every integer that differs is fitted as `p * n + q`)
     once a third length's real record agrees with the blend at that length;
     from then on a new length replays a blend, recording nothing. Any
@@ -418,11 +419,15 @@ def _replay_backend(gm, example_inputs):
         return (held.trace, held.many, held.numbers, held.width) if type(held) is _Record else (held[0], held[1], {}, None)
 
     def from_blend(key):
-        """A record at the single integer of `key` made from the blend, or None."""
-        (pos, n_a, rec_a), (_, n_b, rec_b) = state["blend"]
-        n = key[0][1]
-        if key[0][0] != pos:
+        """A record at `key` made from the blend, or None when `key` is not on its line."""
+        (keys_a, n_a, rec_a), (keys_b, n_b, rec_b), drive = state["blend"]
+        if tuple(i for i, _ in key) != tuple(i for i, _ in keys_a):
             return None
+        n = key[drive][1]
+        # Every other integer input must be the same p * n + q of the driving one.
+        for (_, va), (_, vb), (_, v) in zip(keys_a, keys_b, key):
+            if _fit(va, vb, n_a, n_b, n) != v:
+                return None
         ta, many, nums_a, width = parts(rec_a)
         tb, _, nums_b, _ = parts(rec_b)
         numbers = {}
@@ -437,19 +442,28 @@ def _replay_backend(gm, example_inputs):
         return _Record(trace, many, numbers, width) if numbers else (trace, many)
 
     def try_blend(key):
-        """After a new single-integer record: blend the first two, check the newest."""
-        if state["blend"] is not None or state["blend_refused"] is not None or len(key) != 1:
+        """After a new integer record: blend the first two of its kind, check the newest."""
+        if state["blend"] is not None or state["blend_refused"] is not None or not key:
             return
-        pos = key[0][0]
-        singles = [(k[0][1], r) for k, r in state["records"].items() if len(k) == 1 and k[0][0] == pos]
-        if len(singles) < 3:
+        where = tuple(i for i, _ in key)
+        same = [(k, r) for k, r in state["records"].items() if tuple(i for i, _ in k) == where]
+        if len(same) < 3:
             return
-        (n_a, rec_a), (n_b, rec_b), (n_c, rec_c) = singles[0], singles[1], singles[-1]
+        (k_a, rec_a), (k_b, rec_b), (k_c, rec_c) = same[0], same[1], same[-1]
+        # The integer that drives the others: the first the two records differ in.
+        drive = next((j for j, ((_, x), (_, y)) in enumerate(zip(k_a, k_b)) if x != y), None)
+        if drive is None:
+            return
+        n_a, n_b, n_c = k_a[drive][1], k_b[drive][1], k_c[drive][1]
         why = None
+        if any(_fit(x, y, n_a, n_b, n_c) != z for (_, x), (_, y), (_, z) in zip(k_a, k_b, k_c)):
+            why = "the integer inputs are not p * n + q of one of them"
         ta, many, nums_a, _ = parts(rec_a)
         tb, _, nums_b, _ = parts(rec_b)
         tc, many_c, nums_c, _ = parts(rec_c)
-        if many != many_c or set(nums_a) != set(nums_b) or set(nums_a) != set(nums_c):
+        if why is not None:
+            pass
+        elif many != many_c or set(nums_a) != set(nums_b) or set(nums_a) != set(nums_c):
             why = "the records return different kinds of values"
         elif any(_fit(nums_a[i], nums_b[i], n_a, n_b, n_c) != nums_c[i] for i in nums_a):
             why = "an integer output is not p * n + q of the integer input"
@@ -459,7 +473,7 @@ def _replay_backend(gm, example_inputs):
             except ValueError as exc:
                 why = str(exc)
         if why is None:
-            state["blend"] = ((pos, n_a, rec_a), (pos, n_b, rec_b))
+            state["blend"] = ((k_a, n_a, rec_a), (k_b, n_b, rec_b), drive)
         else:
             state["blend_refused"] = why
             _REPLAY_STATS["reasons"].append(f"records at different lengths are not one program with sizes in it: {why}")
@@ -499,7 +513,7 @@ def _replay_backend(gm, example_inputs):
                     return held.replay(tensors)
                 out = held[0].replay(tensors)
                 return tuple(out) if held[1] else out[0]
-            if state["blend"] is not None and len(key) == 1:
+            if state["blend"] is not None:
                 held = state["blended"].get(key)
                 if held is None:
                     held = from_blend(key)
