@@ -311,6 +311,71 @@ fn quantized_linear_py(
     Ok(out)
 }
 
+/// Rows from which `_quantized_linear` dequantises the weight and runs the
+/// dense GEMM instead of QMatMul (issue #541). `TORCHNATIVE_QPREFILL_ROWS`
+/// overrides it; `0` turns the dense route off.
+fn prefill_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("TORCHNATIVE_QPREFILL_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(32)
+    })
+}
+
+/// `q.dequantize(cpu)` split by rows across the barrier pool: the same
+/// `to_float` per block, so the same floats. Q8_0 and Q4_0 here; any other
+/// format takes candle's own single-threaded `dequantize`.
+fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Result<candle_core::Tensor> {
+    use candle_core::quantized::k_quants::{BlockQ4_0, BlockQ8_0, GgmlType};
+    fn run<T: GgmlType + Sync>(bytes: &[u8], rows: usize, cols: usize) -> Option<Vec<f32>> {
+        let size = std::mem::size_of::<T>();
+        let per_row = cols / T::BLCK_SIZE;
+        if cols % T::BLCK_SIZE != 0
+            || bytes.len() != rows * per_row * size
+            || (bytes.as_ptr() as usize) % std::mem::align_of::<T>() != 0
+        {
+            return None;
+        }
+        // SAFETY: length and alignment checked above; the blocks are plain
+        // `repr(C)` data that `QTensor::data` handed out as bytes.
+        let blocks: &[T] = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, rows * per_row) };
+        let mut out = vec![0f32; rows * cols];
+        let pool = candle_core::utils::barrier_pool();
+        let parts = pool.n_workers() + 1;
+        let per = rows.div_ceil(parts);
+        let out_ptr = out.as_mut_ptr() as usize;
+        pool.execute(|tid| {
+            let start = (tid * per).min(rows);
+            let end = rows.min(start + per);
+            if start < end {
+                // SAFETY: each worker writes its own rows of `out`, which outlives `execute`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start * cols), (end - start) * cols)
+                };
+                T::to_float(&blocks[start * per_row..end * per_row], dst);
+            }
+        });
+        Some(out)
+    }
+    let bytes = q.data()?;
+    let out = match q.dtype() {
+        GgmlDType::Q8_0 => run::<BlockQ8_0>(&bytes, rows, cols),
+        GgmlDType::Q4_0 => run::<BlockQ4_0>(&bytes, rows, cols),
+        _ => None,
+    };
+    match out {
+        Some(out) => candle_core::Tensor::from_vec(out, (rows, cols), &Device::Cpu),
+        None => q.dequantize(&Device::Cpu),
+    }
+}
+
+fn prefill_dense(rows: usize, q: &QTensor) -> bool {
+    let threshold = prefill_rows();
+    threshold != 0
+        && rows >= threshold
+        && q.device().is_cpu()
+        && !matches!(q.dtype(), GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
+}
+
 /// The node name a capture records `_C._quantized_linear` under.
 pub(crate) const QUANTIZED_LINEAR_OP: &str = "torchnative.quantized_linear";
 
@@ -379,8 +444,27 @@ fn quantized_linear(
     // clone and a match for every quantised format. It is *not* cheap for
     // F32/F16/BF16, where it dequantises -- but those are the control path,
     // not the shipping one.
-    let mm = QMatMul::from_arc(Arc::clone(q)).map_err(|e| candle_err(OP, e))?;
-    let mut out = mm.forward(&x).map_err(|e| candle_err(OP, e))?;
+    let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
+    let mut out = if prefill_dense(rows, q) {
+        // Issue #541: a prefill multiplies many activation rows by the same
+        // weight. QMatMul quantises every row and runs an integer dot per
+        // (row, column); the dense GEMM (Accelerate's on Apple) is 3-4x faster
+        // at 128 rows, and dequantising the weight costs about one such GEMM,
+        // so from `prefill_rows()` rows the weight is dequantised once and the
+        // activation is not quantised at all. The result is not the decode
+        // path's bits (no activation rounding), which is the trade the issue
+        // asked for; tokens are checked by the bench.
+        let w = dequantize_parallel(q, out_features, in_features).map_err(|e| candle_err(OP, e))?;
+        let x2 = x.reshape((rows, in_features)).map_err(|e| candle_err(OP, e))?;
+        let mut dims = x.dims().to_vec();
+        *dims.last_mut().unwrap() = out_features;
+        x2.matmul(&w.t().map_err(|e| candle_err(OP, e))?)
+            .and_then(|o| o.reshape(dims))
+            .map_err(|e| candle_err(OP, e))?
+    } else {
+        let mm = QMatMul::from_arc(Arc::clone(q)).map_err(|e| candle_err(OP, e))?;
+        mm.forward(&x).map_err(|e| candle_err(OP, e))?
+    };
 
     if let Some(bias) = bias.as_ref() {
         let b = bias.tensor()?;
