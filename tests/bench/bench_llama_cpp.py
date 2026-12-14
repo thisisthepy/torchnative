@@ -435,8 +435,10 @@ def worker_main(task_json: str) -> None:
         )
     elif model_key == "smollm2-135m":
         if mode == "dense":
+            # `dtype` (bench_competitors --precisions): float16 / bfloat16
+            # weights loaded as such; float32 by default.
             model = AutoModelForCausalLM.from_pretrained(
-                snap_path, dtype=torch.float32, attn_implementation="sdpa"
+                snap_path, dtype=getattr(torch, task.get("dtype") or "float32"), attn_implementation="sdpa"
             ).to(device_name)
         elif mode == "quant":
             # Load dense float32, move to device FIRST, then quantize_

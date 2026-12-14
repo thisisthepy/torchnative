@@ -111,6 +111,16 @@ ORT_PROVIDER = {
     "onnxruntime-qnn": "QNNExecutionProvider",
 }
 VERIFY_TOKENS = 32
+# --precisions: what each one means per backend family. torchnative loads the
+# weights in that dtype or quantises them with `torchnative.quant.quantize_`;
+# llama.cpp runs a GGUF of that type (Q8_0 / Q4_0 for int8 / int4). The ONNX
+# Runtime and LiteRT paths of this bench export float32 only and record the
+# others as refused rather than guessing a quantisation recipe for them.
+PRECISIONS = ["fp32", "fp16", "bf16", "int8", "int4"]
+TN_PRECISION = {"fp32": ("dense", "f32", "float32"), "fp16": ("dense", "f32", "float16"),
+                "bf16": ("dense", "f32", "bfloat16"), "int8": ("quant", "q8_0", None),
+                "int4": ("quant", "q4_0", None)}
+GGUF_TYPE = {"fp32": "f32", "fp16": "f16", "bf16": "bf16", "int8": "q8_0", "int4": "q4_0"}
 SCRATCH = os.path.join(L._ROOT, ".scratch", "bench-competitors")
 DEFAULT_BENCH_PY = os.path.join(L._CACHES, "bench-venv", "bin", "python")
 DEFAULT_TN_PY = os.path.join(L._CACHES, "spike-venv", "bin", "python")
@@ -385,6 +395,33 @@ def _f32_gguf(snap, scratch):
     return path
 
 
+def _gguf(snap, scratch, precision):
+    """The GGUF of `precision`: the converter's own output type where it has one
+    (f32, f16, bf16, q8_0), Q4_0 by `llama-quantize` from the float32 file."""
+    if precision == "fp32":
+        return _f32_gguf(snap, scratch)
+    kind = GGUF_TYPE[precision]
+    path = os.path.join(scratch, f"smollm2-135m-{kind}.gguf")
+    if os.path.isfile(path):
+        return path
+    tmp = path + ".part"
+    if kind == "q4_0":
+        qbin = os.path.join(L._CACHES, "llama.cpp", "build", "bin", "llama-quantize")
+        if not os.path.isfile(qbin):
+            raise Refused(f"no {qbin} to make a Q4_0 GGUF")
+        p = subprocess.run([qbin, _f32_gguf(snap, scratch), tmp, "Q4_0"], capture_output=True, text=True)
+    else:
+        conv = os.path.join(L._CACHES, "llama.cpp", "convert_hf_to_gguf.py")
+        if not os.path.isfile(conv):
+            raise Refused(f"no converter at {conv} to make a {kind} GGUF")
+        p = subprocess.run([sys.executable, conv, snap, "--outtype", kind, "--outfile", tmp],
+                           capture_output=True, text=True)
+    if p.returncode != 0 or not os.path.isfile(tmp):
+        raise Refused(f"making the {kind} GGUF failed (exit {p.returncode}): {(p.stderr or p.stdout).strip()[-300:]}")
+    os.replace(tmp, path)
+    return path
+
+
 def llamacpp_worker(task, prompt, tok, out):
     """llama.cpp through llama-cpp-python: the same ids in, greedy argmax out, KV cache on."""
     backend = task["backend"]
@@ -398,7 +435,7 @@ def llamacpp_worker(task, prompt, tok, out):
     offload = bool(llama_cpp.llama_supports_gpu_offload())
     if backend == "llamacpp-metal" and not offload:
         raise Refused(f"{backend}: this llama-cpp-python build reports no GPU offload support")
-    gguf = _f32_gguf(L.SMOLLM2_SNAP, task["scratch"])
+    gguf = _gguf(L.SMOLLM2_SNAP, task["scratch"], task.get("precision", "fp32"))
     n_ctx = max(max(lens), len(prompt) + ndec) + 8
     llm = llama_cpp.Llama(model_path=gguf, n_ctx=n_ctx, n_batch=n_ctx, n_threads=threads,
                           n_threads_batch=threads, n_gpu_layers=-1 if backend == "llamacpp-metal" else 0,
@@ -806,6 +843,8 @@ def parse_args():
     p.add_argument("--prompt-lens", default="128,512")
     p.add_argument("--decode-tokens", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--precisions", default="fp32",
+                   help=f"comma list of {PRECISIONS}; results other than fp32 are keyed backend@precision")
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--max-load", type=float, default=2.0)
     p.add_argument("--max-foreign-cpu", type=float, default=50.0,
@@ -836,13 +875,18 @@ def main() -> int:
         sys.stderr.write(f"unknown backends {unknown}; choose from {ALL_BACKENDS}\n")
         return 2
     lens = [int(x) for x in args.prompt_lens.split(",")]
+    precisions = [x.strip() for x in args.precisions.split(",") if x.strip()]
+    bad = [x for x in precisions if x not in PRECISIONS]
+    if bad:
+        sys.stderr.write(f"unknown precisions {bad}; choose from {PRECISIONS}\n")
+        return 2
     scratch = os.path.join(SCRATCH, args.model)
     os.makedirs(scratch, exist_ok=True)
 
     meta: Dict[str, Any] = {
         "root": L._ROOT, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "prompt_lens": lens, "decode_tokens": args.decode_tokens, "repeats": args.repeats,
-        "threads": args.threads, "verify_prompt": L.VERIFY_PROMPT, "verify_tokens": VERIFY_TOKENS,
+        "threads": args.threads, "precisions": precisions, "verify_prompt": L.VERIFY_PROMPT, "verify_tokens": VERIFY_TOKENS,
         "reference": "upstream torch float32, transformers generate, greedy, eager attention",
         "host": host_info(), "bench_python": args.bench_python, "tn_python": args.tn_python,
     }
@@ -863,7 +907,11 @@ def main() -> int:
                 ref_tokens = ref["tokens"]
                 meta["bench_torch_version"] = ref["torch_version"]
 
-    for b in backends:
+    for b, prec in [(b, x) for x in precisions for b in backends]:
+        key = b if prec == "fp32" else f"{b}@{prec}"
+        if prec != "fp32" and not (b.startswith("torchnative") or b.startswith("llamacpp-")):
+            _record_refusal(results, key, f"{b}: this bench exports float32 only for this backend")
+            continue
         if b.startswith("torchnative"):
             # `torchnative-cpu-compiled` (issue #505): the same worker and the same
             # loop, the module attached with `torchnative.compile(model,
@@ -871,32 +919,33 @@ def main() -> int:
             compiled = b.endswith("-compiled")
             dev = b.split("-")[1]
             if lens != L.PREFILL_LENGTHS or args.decode_tokens != L.DECODE_STEPS:
-                _record_refusal(results, b, f"bench_llama_cpp's worker fixes prompt lengths {L.PREFILL_LENGTHS} "
+                _record_refusal(results, key, f"bench_llama_cpp's worker fixes prompt lengths {L.PREFILL_LENGTHS} "
                                             f"and {L.DECODE_STEPS} decode steps; got {lens} and {args.decode_tokens}")
                 continue
             if not os.path.isfile(args.tn_python):
-                _record_refusal(results, b, f"no interpreter at {args.tn_python}")
+                _record_refusal(results, key, f"no interpreter at {args.tn_python}")
                 continue
             foreign_before = _settled_foreign_cpu(args.max_foreign_cpu)
             try:
                 r = L.run_torchnative_task(
                     args.tn_python,
-                    {"model": args.model, "format": "f32", "device": dev, "mode": "dense",
+                    {"model": args.model, "format": TN_PRECISION[prec][1], "device": dev, "mode": TN_PRECISION[prec][0],
+                     "dtype": TN_PRECISION[prec][2],
                      "reps": args.repeats, "warmup": 1, "profile": False,
                      "kv_cache": "static" if compiled else "dynamic",
                      "compile": "replay" if compiled else None},
                     args.threads, L._DEFAULT_GGUF_VENV)
             except Exception as e:  # noqa: BLE001
-                _record_refusal(results, b, f"worker failed: {e}")
+                _record_refusal(results, key, f"worker failed: {e}")
                 continue
             if not r.get("is_shim"):
-                _record_refusal(results, b, "worker did not run the shim (torch._C has no _aten_implemented)")
+                _record_refusal(results, key, "worker did not run the shim (torch._C has no _aten_implemented)")
                 continue
             r["foreign_cpu_before"], r["foreign_cpu_after"] = foreign_before, _foreign_cpu()
             if compiled:
                 stats = r.get("replay_stats_decode_steps") or {}
                 if stats.get("eager") or stats.get("refused") or not stats.get("replayed"):
-                    _record_refusal(results, b, f"the worker did not replay every timed decode step: {stats}")
+                    _record_refusal(results, key, f"the worker did not replay every timed decode step: {stats}")
                     continue
                 r["kv_cache"] = f"static cache of {L.STATIC_CACHE_LEN}, written in place"
                 for section in ("replay_stats_prefill", "replay_stats_decode_other"):
@@ -911,18 +960,18 @@ def main() -> int:
             toks = r.get("verify", {}).get("tokens_128", [])[:VERIFY_TOKENS]
         else:
             if not os.path.isfile(args.bench_python):
-                _record_refusal(results, b, f"no bench venv interpreter at {args.bench_python}")
+                _record_refusal(results, key, f"no bench venv interpreter at {args.bench_python}")
                 continue
             foreign_before = _settled_foreign_cpu(args.max_foreign_cpu)
             before = list(os.getloadavg())
             r = _run_worker(args.bench_python, {
                 "backend": b, "reps": args.repeats, "prompt_lens": lens, "decode_tokens": args.decode_tokens,
-                "threads": args.threads, "scratch": scratch}, shim=False)
+                "threads": args.threads, "scratch": scratch, "precision": prec}, shim=False)
             if "refused" not in r:
                 r["load_before"], r["load_after"] = before, list(os.getloadavg())
                 r["foreign_cpu_before"], r["foreign_cpu_after"] = foreign_before, _foreign_cpu()
             if "refused" in r:
-                _record_refusal(results, b, r["refused"])
+                _record_refusal(results, key, r["refused"])
                 continue
             toks = r.get("verify", {}).get("tokens_32", [])
         if ref_tokens is not None:
@@ -937,8 +986,8 @@ def main() -> int:
         # and says so, rather than reading as a clean number (#283, 2026-12-09:
         # the competitors ran while the host load climbed to 7.35 unrecorded).
         r["alone"] = _alone(r, args.max_foreign_cpu)
-        results[b] = r
-        print(f"done {b}: " + (f"decode median tok/s {r['decode'].get('median_decode_tok_s')}"
+        results[key] = r
+        print(f"done {key}: " + (f"decode median tok/s {r['decode'].get('median_decode_tok_s')}"
                                  if "decode" in r else "no decode"))
 
     meta["host"]["uptime_end"] = _uptime()
