@@ -2545,6 +2545,166 @@ impl PyCaptureTrace {
     }
 }
 
+/// The walk behind `blend` and `agrees`: two traces of one program, recorded
+/// at sizes `n_a` and `n_b`, merged into the trace at size `n`. `strict`
+/// (`agrees`) refuses any integer the two disagree on.
+struct Blend<'py> {
+    py: Python<'py>,
+    n_a: i64,
+    n_b: i64,
+    n: i64,
+    strict: bool,
+}
+
+impl<'py> Blend<'py> {
+    fn int(&self, a: i64, b: i64, what: &dyn Fn() -> String) -> Result<i64, String> {
+        if a == b {
+            return Ok(a);
+        }
+        if self.strict {
+            return Err(format!("{} is {a} in one record and {b} in the other", what()));
+        }
+        let d = self.n_b - self.n_a;
+        if d == 0 || (b - a) % d != 0 {
+            return Err(format!("{} is {a} at {} and {b} at {}: not a * n + b with integers", what(), self.n_a, self.n_b));
+        }
+        let slope = (b - a) / d;
+        Ok(a + slope * (self.n - self.n_a))
+    }
+
+    fn usize(&self, a: usize, b: usize, what: &dyn Fn() -> String) -> Result<usize, String> {
+        let v = self.int(a as i64, b as i64, what)?;
+        usize::try_from(v).map_err(|_| format!("{} is negative at {}", what(), self.n))
+    }
+
+    fn meta(&self, a: &TensorMeta, b: &TensorMeta, what: &dyn Fn() -> String) -> Result<TensorMeta, String> {
+        if a.dtype != b.dtype || a.device != b.device || a.shape.len() != b.shape.len() {
+            return Err(format!("{} differs in dtype, device or rank", what()));
+        }
+        let shape = a
+            .shape
+            .iter()
+            .zip(&b.shape)
+            .enumerate()
+            .map(|(k, (&x, &y))| self.usize(x, y, &|| format!("{} dim {k}", what())))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(TensorMeta { shape, dtype: a.dtype, device: a.device.clone() })
+    }
+
+    fn arg(&self, a: &Arg, b: &Arg, what: &dyn Fn() -> String) -> Result<Arg, String> {
+        match (a, b) {
+            (Arg::Value(x), Arg::Value(y)) if x == y => Ok(Arg::Value(*x)),
+            (Arg::List(x), Arg::List(y)) | (Arg::Tuple(x), Arg::Tuple(y)) if x.len() == y.len() => {
+                let items = x
+                    .iter()
+                    .zip(y)
+                    .enumerate()
+                    .map(|(k, (p, q))| self.arg(p, q, &|| format!("{}[{k}]", what())))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(if matches!(a, Arg::List(_)) { Arg::List(items) } else { Arg::Tuple(items) })
+            }
+            (Arg::Literal(x), Arg::Literal(y)) => {
+                let (x, y) = (x.bind(self.py), y.bind(self.py));
+                let exact_int = |o: &Bound<'_, PyAny>| o.is_exact_instance_of::<pyo3::types::PyInt>();
+                if exact_int(x) && exact_int(y) {
+                    let (p, q) = match (x.extract::<i64>(), y.extract::<i64>()) {
+                        (Ok(p), Ok(q)) => (p, q),
+                        _ => return Err(format!("{} is an integer past 64 bits", what())),
+                    };
+                    if p == q {
+                        return Ok(Arg::Literal(x.clone().unbind()));
+                    }
+                    let v = self.int(p, q, what)?;
+                    return Ok(Arg::Literal(v.into_pyobject(self.py).map_err(|e| e.to_string())?.into_any().unbind()));
+                }
+                let same = x.get_type().is(&y.get_type()) && x.eq(y).unwrap_or(false);
+                if same {
+                    Ok(Arg::Literal(x.clone().unbind()))
+                } else {
+                    Err(format!("{} differs ({} vs {})", what(), x.repr().map(|r| r.to_string()).unwrap_or_default(), y.repr().map(|r| r.to_string()).unwrap_or_default()))
+                }
+            }
+            _ => Err(format!("{} differs in kind", what())),
+        }
+    }
+
+    fn trace(&mut self, a: &PyCaptureTrace, b: &PyCaptureTrace) -> Result<PyCaptureTrace, String> {
+        let py = self.py;
+        if a.nodes.len() != b.nodes.len() || a.inputs.len() != b.inputs.len() || a.consts.len() != b.consts.len() {
+            return Err(format!(
+                "the records differ in size ({} / {} nodes, {} / {} inputs, {} / {} constants)",
+                a.nodes.len(), b.nodes.len(), a.inputs.len(), b.inputs.len(), a.consts.len(), b.consts.len()
+            ));
+        }
+        if a.outputs != b.outputs || a.in_place != b.in_place {
+            return Err("the records return different values".to_owned());
+        }
+        for (k, (x, y)) in a.const_objects.iter().zip(&b.const_objects).enumerate() {
+            if !x.bind(py).is(y.bind(py)) || a.consts[k] != b.consts[k] {
+                return Err(format!("constant {k} is a different object"));
+            }
+        }
+        let inputs = a
+            .inputs
+            .iter()
+            .zip(&b.inputs)
+            .enumerate()
+            .map(|(k, (x, y))| self.meta(x, y, &|| format!("input {k}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut nodes = Vec::with_capacity(a.nodes.len());
+        for (i, (x, y)) in a.nodes.iter().zip(&b.nodes).enumerate() {
+            if x.op != y.op || x.sequence != y.sequence || x.args.len() != y.args.len() || x.kwargs.len() != y.kwargs.len() || x.outputs.len() != y.outputs.len() {
+                return Err(format!("node {i} is {} in one record and {} in the other", x.op, y.op));
+            }
+            let args = x
+                .args
+                .iter()
+                .zip(&y.args)
+                .enumerate()
+                .map(|(k, (p, q))| self.arg(p, q, &|| format!("node {i} ({}) argument {k}", x.op)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut kwargs = Vec::with_capacity(x.kwargs.len());
+            for ((name, p), (other, q)) in x.kwargs.iter().zip(&y.kwargs) {
+                if name != other {
+                    return Err(format!("node {i} ({}) has keyword {name} in one record and {other} in the other", x.op));
+                }
+                kwargs.push((name.clone(), self.arg(p, q, &|| format!("node {i} ({}) keyword {name}", x.op))?));
+            }
+            let outputs = x
+                .outputs
+                .iter()
+                .zip(&y.outputs)
+                .enumerate()
+                .map(|(k, (p, q))| match (p, q) {
+                    (Slot::Tensor(p), Slot::Tensor(q)) => self.meta(p, q, &|| format!("node {i} ({}) result {k}", x.op)).map(Slot::Tensor),
+                    (Slot::Other, Slot::Other) => Ok(Slot::Other),
+                    _ => Err(format!("node {i} ({}) result {k} differs in kind", x.op)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            nodes.push(Node { op: x.op.clone(), args, kwargs, outputs, sequence: x.sequence });
+        }
+        Ok(PyCaptureTrace {
+            nodes,
+            inputs,
+            consts: a.consts.clone(),
+            const_objects: a.const_objects.iter().map(|o| o.clone_ref(py)).collect(),
+            const_stamps: a.const_stamps.clone(),
+            unattributed_at: a.unattributed_at,
+            outputs: a.outputs.clone(),
+            in_place: a.in_place,
+            release_after: std::sync::OnceLock::new(),
+            plan: std::sync::OnceLock::new(),
+        })
+    }
+}
+
+fn blend_traces(py: Python<'_>, a: &PyCaptureTrace, b: &PyCaptureTrace, n_a: i64, n_b: i64, n: i64) -> Result<PyCaptureTrace, String> {
+    if n_a == n_b {
+        return Err("the two records were made at the same size".to_owned());
+    }
+    Blend { py, n_a, n_b, n, strict: false }.trace(a, b)
+}
+
 /// Read the recorded graph once and decide how each node is issued: RMSNorm
 /// chains become one kernel where the whole chain is recognised and nothing
 /// outside it reads an intermediate, `t`/`view`/`reshape`/`_unsafe_view` nodes
@@ -3378,6 +3538,25 @@ impl Env {
 impl PyCaptureTrace {
     fn __len__(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// This trace at the size `n`, from it (recorded at `n_self`) and `other`,
+    /// the same graph recorded at `n_other` (issue #536: a prompt length
+    /// should not cost a new record). The two must be the same program: the
+    /// same ops on the same references, equal literals but for integers, the
+    /// same constants. Every integer the two disagree on (a literal, a list
+    /// entry, a recorded shape) is `a * n + b` with `a`, `b` integers fitted
+    /// from the pair; one that does not fit, or anything else that differs,
+    /// is a `ValueError` naming it. Whether the fit is the program's rule is
+    /// not proven by two points: `agrees` against a third record is.
+    fn blend(&self, py: Python<'_>, other: PyRef<'_, PyCaptureTrace>, n_self: i64, n_other: i64, n: i64) -> PyResult<PyCaptureTrace> {
+        blend_traces(py, self, &other, n_self, n_other, n).map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    /// `None` when `other` is this program exactly (ops, references, literals,
+    /// recorded metadata, constants), else the first difference in words.
+    fn agrees(&self, py: Python<'_>, other: PyRef<'_, PyCaptureTrace>) -> Option<String> {
+        Blend { py, n_a: 0, n_b: 1, n: 0, strict: true }.trace(self, &other).err()
     }
 
     /// What a replay does with this trace's nodes (issue #536): how many are

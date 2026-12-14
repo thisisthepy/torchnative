@@ -332,19 +332,32 @@ def _eager_backend(gm, example_inputs):
 #: What `backend="replay"` did, per compiled graph (issue #505): `captured` and
 #: `refused` count graphs, `replayed` and `eager` count calls, and `reasons`
 #: holds each refusal's own words. Read by `replay_stats()`.
-_REPLAY_STATS = {"captured": 0, "refused": 0, "replayed": 0, "eager": 0, "integer_records": 0, "reasons": []}
+_REPLAY_STATS = {"captured": 0, "refused": 0, "replayed": 0, "eager": 0, "integer_records": 0, "blended": 0, "reasons": []}
 
 
 def replay_stats(reset=False):
     """A copy of `backend="replay"`'s counters; `reset=True` zeroes them after."""
     out = {k: (list(v) if isinstance(v, list) else v) for k, v in _REPLAY_STATS.items()}
     if reset:
-        _REPLAY_STATS.update(captured=0, refused=0, replayed=0, eager=0, integer_records=0, reasons=[])
+        _REPLAY_STATS.update(captured=0, refused=0, replayed=0, eager=0, integer_records=0, blended=0, reasons=[])
     return out
 
 
 #: Records one graph keeps for different integer inputs (prompt lengths, mostly).
 _REPLAY_INT_RECORDS = 16
+
+#: Records made from the blend of two (`CaptureTrace.blend`) one graph keeps,
+#: the oldest dropped first: each is a few milliseconds to make again.
+_REPLAY_BLENDED = 64
+
+
+def _fit(a, b, n_a, n_b, n):
+    """`a` at `n_a` and `b` at `n_b` as `p * n + q` with integers, at `n`; None if not."""
+    if a == b:
+        return a
+    if (b - a) % (n_b - n_a):
+        return None
+    return a + (b - a) // (n_b - n_a) * (n - n_a)
 
 
 class _Record:
@@ -383,13 +396,73 @@ def _replay_backend(gm, example_inputs):
     holds the number it was made with, so there is one record per combination
     of integers (at most `_REPLAY_INT_RECORDS`; further combinations run
     eagerly and say so).
+
+    Recording costs about what the eager graph costs, so a record per prompt
+    length put that cost into every new prompt's first token (#536). When the
+    graph has one integer input, its records at two lengths are blended
+    (`CaptureTrace.blend`: every integer that differs is fitted as `p * n + q`)
+    once a third length's real record agrees with the blend at that length;
+    from then on a new length replays a blend, recording nothing. Any
+    difference the blend cannot fit leaves the graph on one record per length,
+    and the reason is kept.
     """
     import torch
 
     C = torch._C
     # One record per combination of integer graph inputs: `()` for a graph whose
     # inputs are all tensors, which is the only key such a graph ever has.
-    state = {"records": {}, "refused": None, "plain": None, "full": False}
+    state = {"records": {}, "refused": None, "plain": None, "full": False,
+             "blend": None, "blend_refused": None, "blended": {}}
+
+    def parts(held):
+        return (held.trace, held.many, held.numbers, held.width) if type(held) is _Record else (held[0], held[1], {}, None)
+
+    def from_blend(key):
+        """A record at the single integer of `key` made from the blend, or None."""
+        (pos, n_a, rec_a), (_, n_b, rec_b) = state["blend"]
+        n = key[0][1]
+        if key[0][0] != pos:
+            return None
+        ta, many, nums_a, width = parts(rec_a)
+        tb, _, nums_b, _ = parts(rec_b)
+        numbers = {}
+        for i, v in nums_a.items():
+            numbers[i] = _fit(v, nums_b[i], n_a, n_b, n)
+            if numbers[i] is None:
+                return None
+        try:
+            trace = ta.blend(tb, n_a, n_b, n)
+        except ValueError:
+            return None
+        return _Record(trace, many, numbers, width) if numbers else (trace, many)
+
+    def try_blend(key):
+        """After a new single-integer record: blend the first two, check the newest."""
+        if state["blend"] is not None or state["blend_refused"] is not None or len(key) != 1:
+            return
+        pos = key[0][0]
+        singles = [(k[0][1], r) for k, r in state["records"].items() if len(k) == 1 and k[0][0] == pos]
+        if len(singles) < 3:
+            return
+        (n_a, rec_a), (n_b, rec_b), (n_c, rec_c) = singles[0], singles[1], singles[-1]
+        why = None
+        ta, many, nums_a, _ = parts(rec_a)
+        tb, _, nums_b, _ = parts(rec_b)
+        tc, many_c, nums_c, _ = parts(rec_c)
+        if many != many_c or set(nums_a) != set(nums_b) or set(nums_a) != set(nums_c):
+            why = "the records return different kinds of values"
+        elif any(_fit(nums_a[i], nums_b[i], n_a, n_b, n_c) != nums_c[i] for i in nums_a):
+            why = "an integer output is not p * n + q of the integer input"
+        else:
+            try:
+                why = tc.agrees(ta.blend(tb, n_a, n_b, n_c))
+            except ValueError as exc:
+                why = str(exc)
+        if why is None:
+            state["blend"] = ((pos, n_a, rec_a), (pos, n_b, rec_b))
+        else:
+            state["blend_refused"] = why
+            _REPLAY_STATS["reasons"].append(f"records at different lengths are not one program with sizes in it: {why}")
 
     def refuse(reason):
         state["refused"] = reason
@@ -426,6 +499,21 @@ def _replay_backend(gm, example_inputs):
                     return held.replay(tensors)
                 out = held[0].replay(tensors)
                 return tuple(out) if held[1] else out[0]
+            if state["blend"] is not None and len(key) == 1:
+                held = state["blended"].get(key)
+                if held is None:
+                    held = from_blend(key)
+                    if held is not None:
+                        if len(state["blended"]) >= _REPLAY_BLENDED:
+                            state["blended"].pop(next(iter(state["blended"])))
+                        state["blended"][key] = held
+                        _REPLAY_STATS["blended"] += 1
+                if held is not None:
+                    _REPLAY_STATS["replayed"] += 1
+                    if type(held) is _Record:
+                        return held.replay(tensors)
+                    out = held[0].replay(tensors)
+                    return tuple(out) if held[1] else out[0]
             if len(state["records"]) >= _REPLAY_INT_RECORDS:
                 if not state["full"]:
                     state["full"] = True
@@ -467,6 +555,7 @@ def _replay_backend(gm, example_inputs):
             state["records"][key] = record
             if key:
                 _REPLAY_STATS["integer_records"] += 1
+                try_blend(key)
         _REPLAY_STATS["captured"] += 1
         return out
 
