@@ -16,9 +16,21 @@ and printed as `SKIP <backend>: <reason>`; CPU is never substituted for an accel
   litertlm-cpu / litertlm-gpu        LiteRT-LM (Google's LLM runtime; pip litert-lm-api) running the prebuilt
                                      litert-community SmolLM2-135M .litertlm; CPU = XNNPACK, GPU = WebGPU
                                      (Metal on macOS). Its own tokenizer and quantized weights (see below)
-  llamacpp-cpu / llamacpp-metal      float32 GGUF -> llama-cpp-python (a pinned bench-only package)
+  llamacpp-cpu / llamacpp-metal      GGUF (F32, F16, BF16 or Q8_0) -> llama-cpp-python (a pinned bench-only package)
   strata-metal, magnitude-metal      two GGUF engines that are applications, not libraries (issue: owner
                                      request 2026-12-14); always recorded as refused, with the reason below
+
+Precision axis (owner, 2026-12-14: performance is compared per precision, never across precisions):
+  --precisions fp32,fp16,bf16,int8 runs every engine at every precision it genuinely supports and the
+  result is `models -> <model> -> <precision> -> <backend> -> row`; each row records
+  `precision: {label, weights, activations}` (activations only as far as known). A table is printed per
+  precision and only its own rows are compared. An engine that lacks a precision is recorded as refused
+  with the reason: torchnative (cpu, mps, cpu-compiled): fp32/fp16/bf16 via model dtype, int8 = quantize_
+  Q8_0 blocks (not on cpu-compiled); llama.cpp: F32/F16/BF16/Q8_0 GGUFs from its own converter;
+  onnxruntime-genai: fp32 and int8 (its CPU provider cannot run its fp16/bf16 models); LiteRT-LM: int8
+  only (the single litert-community file; labelled weights_differ); the static ONNX/LiteRT and
+  litert-kv-cpu schemes: fp32 only. The float32 reference tokens grade only the fp32 tables; below
+  fp32 a divergence is expected and says so.
 
 The same work for every backend (owner, 2026-12-13: a decode that recomputes the whole sequence
 is not the work torchnative does, so it is not a comparison). The KV-cached backends are
@@ -113,7 +125,7 @@ torch float32 greedy tokens on the same prompt; otherwise the first divergence i
 Run (never in the gate; measurements run alone, AGENTS.md rule 8):
   uv venv .caches/bench-venv --python 3.13
   uv pip install --python .caches/bench-venv/bin/python -r tests/bench/requirements-competitors.txt
-  .caches/spike-venv/bin/python tests/bench/bench_competitors.py --backends onnxruntime-cpu,litert-cpu,torchnative-cpu
+  .caches/spike-venv/bin/python tests/bench/bench_competitors.py --backends onnxruntime-cpu,litert-cpu,torchnative-cpu --precisions fp32
 
 Everything it makes goes to .scratch/bench-competitors/ (git-ignored). No U+2014 anywhere.
 """
@@ -157,6 +169,31 @@ ORT_PROVIDER = {
     "onnxruntime-coreml": "CoreMLExecutionProvider",
     "onnxruntime-qnn": "QNNExecutionProvider",
 }
+PRECISIONS = ["fp32", "fp16", "bf16", "int8"]
+# What each precision means per engine family: (weights, activations). "int8" is weight-only or
+# block-quantised 8-bit; the activations column says what is known, not more.
+PRECISION_DESC = {
+    "torchnative": {
+        "fp32": ("float32", "float32"), "fp16": ("float16", "float16"), "bf16": ("bfloat16", "bfloat16"),
+        "int8": ("int8 (GGUF Q8_0 blocks: 32 values + one fp16 scale, quantize_ of the float32 weights)", "float32"),
+    },
+    "llamacpp": {
+        "fp32": ("F32 GGUF", "f32"), "fp16": ("F16 GGUF", "per ggml kernel (not asserted by this harness)"),
+        "bf16": ("BF16 GGUF", "per ggml kernel (not asserted by this harness)"),
+        "int8": ("Q8_0 GGUF", "per ggml kernel (CPU vec_dot quantises activations to Q8_0; not asserted)"),
+    },
+    "genai": {
+        "fp32": ("float32", "float32"), "fp16": ("float16", "float16"), "bf16": ("bfloat16", "bfloat16"),
+        "int8": ("int8 weight-only (MatMulNBits, builder -p int8)", "builder default accuracy_level (not asserted)"),
+    },
+    "litertlm": {"int8": ("8-bit (prebuilt .litertlm, about 1 byte per weight)", "unknown: engine default")},
+    "static": {"fp32": ("float32", "float32")},
+}
+KV_FAMILY_PRECISIONS = {"torchnative": PRECISIONS, "llamacpp": PRECISIONS, "genai": ["fp32", "int8"],
+                        "litertlm": ["int8"], "static": ["fp32"]}
+# bench_llama_cpp / converter / builder spellings of a precision
+GGUF_OUTTYPE = {"fp32": "f32", "fp16": "f16", "bf16": "bf16", "int8": "q8_0"}
+TORCH_DTYPE = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16", "int8": "float32"}
 VERIFY_TOKENS = 32
 SCRATCH = os.path.join(L._ROOT, ".scratch", "bench-competitors")
 DEFAULT_BENCH_PY = os.path.join(L._CACHES, "bench-venv", "bin", "python")
@@ -412,22 +449,24 @@ class LiteRTRunner(StaticRunner):
         return step
 
 
-F32_GGUF = "SmolLM2-135M-F32.gguf"
+GGUF_NAMES = {"fp32": "SmolLM2-135M-F32.gguf", "fp16": "SmolLM2-135M-F16.gguf",
+              "bf16": "SmolLM2-135M-BF16.gguf", "int8": "SmolLM2-135M-Q8_0.gguf"}
 
 
-def _f32_gguf(snap, scratch):
-    """The float32 GGUF of the snapshot, converted once and cached in the scratch directory."""
-    path = os.path.join(scratch, F32_GGUF)
+def _gguf(snap, scratch, prec):
+    """The GGUF of the snapshot at this precision, converted once (llama.cpp's own converter, run
+    from the checkout under .caches; nothing of it is copied here) and cached in the scratch directory."""
+    path = os.path.join(scratch, GGUF_NAMES[prec])
     if os.path.isfile(path):
         return path
     conv = os.path.join(L._CACHES, "llama.cpp", "convert_hf_to_gguf.py")
     if not os.path.isfile(conv):
-        raise Refused(f"no float32 GGUF at {path} and no converter at {conv} to make it")
+        raise Refused(f"no {prec} GGUF at {path} and no converter at {conv} to make it")
     tmp = path + ".part"
-    p = subprocess.run([sys.executable, conv, snap, "--outtype", "f32", "--outfile", tmp],
+    p = subprocess.run([sys.executable, conv, snap, "--outtype", GGUF_OUTTYPE[prec], "--outfile", tmp],
                        capture_output=True, text=True)
     if p.returncode != 0 or not os.path.isfile(tmp):
-        raise Refused(f"{conv} --outtype f32 failed (exit {p.returncode}): {p.stderr.strip()[-300:]}")
+        raise Refused(f"{conv} --outtype {GGUF_OUTTYPE[prec]} failed (exit {p.returncode}): {p.stderr.strip()[-300:]}")
     os.replace(tmp, path)
     return path
 
@@ -445,7 +484,8 @@ def llamacpp_worker(task, prompt, tok, out):
     offload = bool(llama_cpp.llama_supports_gpu_offload())
     if backend == "llamacpp-metal" and not offload:
         raise Refused(f"{backend}: this llama-cpp-python build reports no GPU offload support")
-    gguf = _f32_gguf(L.SMOLLM2_SNAP, task["scratch"])
+    prec = task["precision"]
+    gguf = _gguf(L.SMOLLM2_SNAP, task["scratch"], prec)
     n_ctx = max(max(lens), len(prompt) + ndec) + 8
     llm = llama_cpp.Llama(model_path=gguf, n_ctx=n_ctx, n_batch=n_ctx, n_threads=threads,
                           n_threads_batch=threads, n_gpu_layers=-1 if backend == "llamacpp-metal" else 0,
@@ -455,7 +495,7 @@ def llamacpp_worker(task, prompt, tok, out):
     out["gpu_offload_supported"] = offload
     out["n_gpu_layers"] = -1 if backend == "llamacpp-metal" else 0
     out["system_info"] = llama_cpp.llama_print_system_info().decode("utf-8", "replace").strip()
-    out["files"] = {"gguf": gguf, "gguf_bytes": os.path.getsize(gguf)}
+    out["files"] = {"gguf": gguf, "gguf_bytes": os.path.getsize(gguf), "gguf_outtype": GGUF_OUTTYPE[prec]}
 
     n_vocab = llm.n_vocab()
 
@@ -508,7 +548,7 @@ def llamacpp_worker(task, prompt, tok, out):
 
 
 def genai_worker(task, prompt, tok, out):
-    """ONNX Runtime through onnxruntime-genai: its builder's float32 model, its KV-cached loop."""
+    """ONNX Runtime through onnxruntime-genai: its builder's model at the task precision, its KV-cached loop."""
     backend = task["backend"]
     try:
         import onnxruntime_genai as og
@@ -517,11 +557,12 @@ def genai_worker(task, prompt, tok, out):
         raise Refused(f"{backend}: onnxruntime-genai is not installed in the bench venv ({e})")
     import numpy as np
     reps, lens, ndec = int(task["reps"]), task["prompt_lens"], int(task["decode_tokens"])
-    d = os.path.join(task["scratch"], f"genai-smollm2-135m-fp32-cpu-{og.__version__}")
+    prec = task["precision"]
+    d = os.path.join(task["scratch"], f"genai-smollm2-135m-{prec}-cpu-{og.__version__}")
     cfg_path = os.path.join(d, "genai_config.json")
     if not os.path.isfile(cfg_path):
         p = subprocess.run([sys.executable, "-m", "onnxruntime_genai.models.builder", "-i", L.SMOLLM2_SNAP,
-                            "-o", d, "-p", "fp32", "-e", "cpu", "-c", os.path.join(task["scratch"], "genai-cache")],
+                            "-o", d, "-p", prec, "-e", "cpu", "-c", os.path.join(task["scratch"], "genai-cache")],
                            capture_output=True, text=True)
         if p.returncode != 0 or not os.path.isfile(cfg_path):
             raise Refused(f"{backend}: the model builder failed (exit {p.returncode}): {p.stderr.strip()[-300:]}")
@@ -533,7 +574,7 @@ def genai_worker(task, prompt, tok, out):
     model = og.Model(d)
     out["kv_cache"] = "onnxruntime-genai past/present key values"
     out["onnxruntime_genai"], out["onnxruntime"] = og.__version__, onnxruntime.__version__
-    out["conversion"] = "onnxruntime_genai.models.builder -p fp32 -e cpu"
+    out["conversion"] = f"onnxruntime_genai.models.builder -p {prec} -e cpu"
     out["files"] = {"model_dir": d}
 
     def generator(n_prompt, n_new):
@@ -616,6 +657,8 @@ def litertlm_worker(task, tok, out):
         from importlib.metadata import version
     except ImportError as e:
         raise Refused(f"{backend}: litert-lm-api is not installed in the bench venv ({e})")
+    if task.get("precision", "int8") != "int8":
+        raise Refused(precision_refusal(backend, task["precision"]))
     reps, lens, ndec = int(task["reps"]), task["prompt_lens"], int(task["decode_tokens"])
     gpu = backend.endswith("-gpu")
     model = litertlm_model_path()
@@ -709,6 +752,39 @@ def check_padding(r, N, prompt, torch):
     if rel > 1e-4:
         raise Refused(f"{r.backend}: logits[{t}] of the padded run at N={N} differ from upstream unpadded "
                       f"by relative {rel:.2e} (> 1e-4)")
+
+
+def family(backend: str) -> str:
+    if backend.startswith("torchnative"):
+        return "torchnative"
+    if backend.startswith("llamacpp-"):
+        return "llamacpp"
+    if backend == "onnxruntime-genai-cpu":
+        return "genai"
+    if backend.startswith("litertlm-"):
+        return "litertlm"
+    return "static"
+
+
+def precision_refusal(backend: str, prec: str) -> Optional[str]:
+    """Why this engine does not run this precision at all (None when it does or may)."""
+    fam = family(backend)
+    if backend == "torchnative-cpu-compiled" and prec == "int8":
+        return (f"{backend}: the replay capture cannot trace a block-quantised (Q8_0) linear (measured 2026-12-14: "
+                f"NotImplementedError 'this tensor is block-quantised; it has no dense storage for a kernel to read'); "
+                f"torchnative-cpu and -mps run int8 eagerly")
+    if prec in KV_FAMILY_PRECISIONS[fam]:
+        return None
+    if fam == "genai":
+        return (f"{backend}: onnxruntime-genai 0.20.0's CPU provider cannot run its own {prec} model (measured "
+                f"2026-12-14: fp16 fails in a Cast node while loading, bf16 has no Where(bf16) kernel); "
+                f"the builder's {prec} targets CUDA/WebGPU/DML")
+    if fam == "litertlm":
+        return (f"{backend}: the only SmolLM2-135M LiteRT-LM file is the 8-bit {LITERTLM_REPO} "
+                f"{LITERTLM_MODEL}; litert-community publishes no {prec} build of it, and the "
+                f"engine takes no on-the-fly conversion")
+    return (f"{backend}: this scheme is implemented here for float32 only (the static-shape graph is "
+            f"exported from the float32 reference), so {prec} is not run")
 
 
 def worker_main(task: Dict[str, Any]) -> Dict[str, Any]:
@@ -857,8 +933,10 @@ def _run_worker(python_bin: str, task: Dict[str, Any], shim: bool) -> Dict[str, 
                           capture_output=True, text=True, env=env, cwd=L._ROOT)
     lines = [x for x in proc.stdout.splitlines() if x.startswith("@@JSON@@")]
     if proc.returncode != 0 or not lines:
-        return {"refused": f"{task['backend']}: worker exit {proc.returncode}: "
-                           f"{(proc.stderr or proc.stdout)[-400:].strip()}"}
+        text = (proc.stderr or proc.stdout).strip()
+        last = text.splitlines()[-1] if text else "no output"  # the exception line, which names the reason
+        return {"refused": f"{task['backend']}: worker exit {proc.returncode}: {last[:300]} "
+                           f"[stderr tail: {text[-300:]}]"}
     return json.loads(lines[-1][len("@@JSON@@"):])
 
 
@@ -941,13 +1019,39 @@ def _alone(r: Dict[str, Any], max_foreign_cpu: float) -> bool:
 
 def _record_refusal(res: Dict[str, Any], backend: str, why: str) -> None:
     res[backend] = {"refused": why if why.startswith(backend) else f"{backend}: {why}"}
-    print(f"SKIP {backend}: {res[backend]['refused'].split(': ', 1)[-1]}")
+    print(f"SKIP {backend}: {res[backend]['refused'].split(': ', 1)[-1].split(' [stderr tail', 1)[0]}")
+
+
+def _cell(r: Dict[str, Any], section: str, key: str) -> str:
+    v = (r.get(section) or {}).get(key)
+    return "-" if v is None else f"{v:.1f}"
+
+
+def print_summary(model: str, by_prec: Dict[str, Dict[str, Any]], lens: List[int]) -> None:
+    """One table per precision: only rows of the same precision sit together, so every comparison
+    in it is like for like. A row whose weights are another checkpoint says so."""
+    for prec, rs in by_prec.items():
+        print(f"\n== {model} @ {prec} (compare rows inside this table only) ==")
+        head = f"{'backend':26} " + " ".join(f"pf{S:<4}tok/s" for S in lens) + "  decode tok/s  kv  note"
+        print(head)
+        for b, r in rs.items():
+            if "refused" in r:
+                print(f"{b:26} REFUSED: {r['refused'].split(': ', 1)[-1].split(' [stderr tail', 1)[0][:130]}")
+                continue
+            pf = " ".join(f"{_cell((r.get('prefill') or {}), str(S), 'median_prefill_tok_s'):>11}" for S in lens)
+            dec = r.get("decode") or {}
+            kv = "kv" if dec.get("comparable_to_kv_cached_decode", not str(r.get("kv_cache", "")).startswith("none")) else "no-kv"
+            note = r.get("weights_differ_label") or ("" if r.get("alone") else "not alone")
+            d = dec.get("median_decode_tok_s")
+            print(f"{b:26} {pf}  {('-' if d is None else format(d, '.1f')):>12}  {kv:5} {note}")
 
 
 def parse_args():
     p = argparse.ArgumentParser(description="torchnative vs ONNX Runtime vs LiteRT (bench-only, D11 #283)")
     p.add_argument("--model", choices=["smollm2-135m"], default="smollm2-135m")
     p.add_argument("--backends", default=",".join(ALL_BACKENDS))
+    p.add_argument("--precisions", default=",".join(PRECISIONS),
+                   help="comma list of fp32,fp16,bf16,int8; an engine refuses (with the reason) a precision it lacks")
     p.add_argument("--prompt-lens", default="128,512")
     p.add_argument("--decode-tokens", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
@@ -991,7 +1095,12 @@ def main() -> int:
         "reference": "upstream torch float32, transformers generate, greedy, eager attention",
         "host": host_info(), "bench_python": args.bench_python, "tn_python": args.tn_python,
     }
-    results: Dict[str, Any] = {}
+    precisions = [x.strip() for x in args.precisions.split(",") if x.strip()]
+    bad = [x for x in precisions if x not in PRECISIONS]
+    if bad:
+        sys.stderr.write(f"unknown precisions {bad}; choose from {PRECISIONS}\n")
+        return 2
+    by_prec: Dict[str, Dict[str, Any]] = {}
 
     need_ref = bool(backends)
     ref_tokens: Optional[List[int]] = None
@@ -1008,100 +1117,113 @@ def main() -> int:
                 ref_tokens = ref["tokens"]
                 meta["bench_torch_version"] = ref["torch_version"]
 
-    for b in backends:
-        if b in APP_ENGINES:
-            binary, why = APP_ENGINES[b]
-            found = shutil.which(binary)
-            _record_refusal(results, b, why + (f" ({binary} found at {found}, still refused)" if found
-                                               else f" ({binary} is not installed here)"))
-            continue
-        if b.startswith("torchnative"):
-            # `torchnative-cpu-compiled` (issue #505): the same worker and the same
-            # loop, the module attached with `torchnative.compile(model,
-            # backend="replay")` and stepping through a StaticCache.
-            compiled = b.endswith("-compiled")
-            dev = b.split("-")[1]
-            if lens != L.PREFILL_LENGTHS or args.decode_tokens != L.DECODE_STEPS:
-                _record_refusal(results, b, f"bench_llama_cpp's worker fixes prompt lengths {L.PREFILL_LENGTHS} "
-                                            f"and {L.DECODE_STEPS} decode steps; got {lens} and {args.decode_tokens}")
+    for prec in precisions:
+        results = by_prec.setdefault(prec, {})
+        for b in backends:
+            if b in APP_ENGINES:
+                binary, why = APP_ENGINES[b]
+                found = shutil.which(binary)
+                _record_refusal(results, b, why + (f" ({binary} found at {found}, still refused)" if found
+                                                   else f" ({binary} is not installed here)"))
                 continue
-            if not os.path.isfile(args.tn_python):
-                _record_refusal(results, b, f"no interpreter at {args.tn_python}")
+            why_not = precision_refusal(b, prec)
+            if why_not:
+                _record_refusal(results, b, why_not)
                 continue
-            foreign_before = _settled_foreign_cpu(args.max_foreign_cpu)
-            try:
-                r = L.run_torchnative_task(
-                    args.tn_python,
-                    {"model": args.model, "format": "f32", "device": dev, "mode": "dense",
-                     "reps": args.repeats, "warmup": 1, "profile": False,
-                     "kv_cache": "static" if compiled else "dynamic",
-                     "compile": "replay" if compiled else None},
-                    args.threads, L._DEFAULT_GGUF_VENV)
-            except Exception as e:  # noqa: BLE001
-                _record_refusal(results, b, f"worker failed: {e}")
-                continue
-            if not r.get("is_shim"):
-                _record_refusal(results, b, "worker did not run the shim (torch._C has no _aten_implemented)")
-                continue
-            r["foreign_cpu_before"], r["foreign_cpu_after"] = foreign_before, _foreign_cpu()
-            if compiled:
-                stats = r.get("replay_stats_decode_steps") or {}
-                if stats.get("eager") or stats.get("refused") or not stats.get("replayed"):
-                    _record_refusal(results, b, f"the worker did not replay every timed decode step: {stats}")
+            if b.startswith("torchnative"):
+                # `torchnative-cpu-compiled` (issue #505): the same worker and the same
+                # loop, the module attached with `torchnative.compile(model,
+                # backend="replay")` and stepping through a StaticCache.
+                compiled = b.endswith("-compiled")
+                dev = b.split("-")[1]
+                if not os.path.isfile(args.tn_python):
+                    _record_refusal(results, b, f"no interpreter at {args.tn_python}")
                     continue
-                r["kv_cache"] = f"static cache of {L.STATIC_CACHE_LEN}, written in place"
-                for section in ("replay_stats_prefill", "replay_stats_decode_other"):
-                    seen = r.get(section) or {}
-                    if seen.get("eager") or seen.get("refused"):
-                        # The decode number stands (every timed step was replayed);
-                        # calls of this section ran eagerly and the result says so.
-                        print(f"NOTE {b}: {section}: {seen.get('eager')} calls ran eagerly, "
-                              f"not replayed: {seen.get('reasons')}")
-            else:
-                r["kv_cache"] = "dynamic cache (transformers default)"
-            toks = r.get("verify", {}).get("tokens_128", [])[:VERIFY_TOKENS]
-        else:
-            if not os.path.isfile(args.bench_python):
-                _record_refusal(results, b, f"no bench venv interpreter at {args.bench_python}")
-                continue
-            foreign_before = _settled_foreign_cpu(args.max_foreign_cpu)
-            before = list(os.getloadavg())
-            r = _run_worker(args.bench_python, {
-                "backend": b, "reps": args.repeats, "prompt_lens": lens, "decode_tokens": args.decode_tokens,
-                "threads": args.threads, "scratch": scratch}, shim=False)
-            if "refused" not in r:
-                r["load_before"], r["load_after"] = before, list(os.getloadavg())
+                foreign_before = _settled_foreign_cpu(args.max_foreign_cpu)
+                try:
+                    r = L.run_torchnative_task(
+                        args.tn_python,
+                        {"model": args.model, "format": GGUF_OUTTYPE[prec] if prec == "int8" else "f32",
+                         "dtype": TORCH_DTYPE[prec], "device": dev, "mode": "quant" if prec == "int8" else "dense",
+                         "prefill_lengths": lens, "decode_steps": args.decode_tokens,
+                         "reps": args.repeats, "warmup": 1, "profile": False,
+                         "kv_cache": "static" if compiled else "dynamic",
+                         "compile": "replay" if compiled else None},
+                        args.threads, L._DEFAULT_GGUF_VENV)
+                except Exception as e:  # noqa: BLE001
+                    _record_refusal(results, b, f"worker failed: {e}")
+                    continue
+                if not r.get("is_shim"):
+                    _record_refusal(results, b, "worker did not run the shim (torch._C has no _aten_implemented)")
+                    continue
                 r["foreign_cpu_before"], r["foreign_cpu_after"] = foreign_before, _foreign_cpu()
-            if "refused" in r:
-                _record_refusal(results, b, r["refused"])
-                continue
-            toks = r.get("verify", {}).get("tokens_32", [])
-        if b.startswith("litertlm-"):
-            r["agreement"] = {"grade": "not comparable: different weights (Instruct, 8-bit) and tokenizer",
-                              "oracle": "none; greedy text recorded under verify.text_32"}
-        elif ref_tokens is not None:
-            div = first_divergence(ref_tokens[: len(toks)], toks)
-            r["agreement"] = {"grade": "agrees" if div is None else "diverges", "first_divergence_index": div,
-                              "compared_tokens": min(len(ref_tokens), len(toks)),
-                              "oracle": "upstream torch float32 greedy"}
-        else:
-            r["agreement"] = {"grade": "not measured: reference unavailable"}
-        # Every backend carries the load and the other processes' CPU around its own run; a
-        # run with other processes above --max-foreign-cpu was not measured alone (AGENTS.md rule 8)
-        # and says so, rather than reading as a clean number (#283, 2026-12-09:
-        # the competitors ran while the host load climbed to 7.35 unrecorded).
-        r["alone"] = _alone(r, args.max_foreign_cpu)
-        results[b] = r
-        print(f"done {b}: " + (f"decode median tok/s {r['decode'].get('median_decode_tok_s')}"
-                                 if "decode" in r else "no decode"))
+                if compiled:
+                    stats = r.get("replay_stats_decode_steps") or {}
+                    if stats.get("eager") or stats.get("refused") or not stats.get("replayed"):
+                        _record_refusal(results, b, f"the worker did not replay every timed decode step: {stats}")
+                        continue
+                    r["kv_cache"] = f"static cache of {L.STATIC_CACHE_LEN}, written in place"
+                    for section in ("replay_stats_prefill", "replay_stats_decode_other"):
+                        seen = r.get(section) or {}
+                        if seen.get("eager") or seen.get("refused"):
+                            # The decode number stands (every timed step was replayed);
+                            # calls of this section ran eagerly and the result says so.
+                            print(f"NOTE {b}: {section}: {seen.get('eager')} calls ran eagerly, "
+                                  f"not replayed: {seen.get('reasons')}")
+                else:
+                    r["kv_cache"] = "dynamic cache (transformers default)"
+                toks = r.get("verify", {}).get("tokens_128", [])[:VERIFY_TOKENS]
+            else:
+                if not os.path.isfile(args.bench_python):
+                    _record_refusal(results, b, f"no bench venv interpreter at {args.bench_python}")
+                    continue
+                foreign_before = _settled_foreign_cpu(args.max_foreign_cpu)
+                before = list(os.getloadavg())
+                r = _run_worker(args.bench_python, {
+                    "backend": b, "precision": prec, "reps": args.repeats, "prompt_lens": lens, "decode_tokens": args.decode_tokens,
+                    "threads": args.threads, "scratch": scratch}, shim=False)
+                if "refused" not in r:
+                    r["load_before"], r["load_after"] = before, list(os.getloadavg())
+                    r["foreign_cpu_before"], r["foreign_cpu_after"] = foreign_before, _foreign_cpu()
+                if "refused" in r:
+                    _record_refusal(results, b, r["refused"])
+                    continue
+                toks = r.get("verify", {}).get("tokens_32", [])
+            w, act = PRECISION_DESC[family(b)][prec]
+            r["precision"] = {"label": prec, "weights": w, "activations": act}
+            if b.startswith("litertlm-"):
+                r["weights_differ_label"] = "weights differ: Instruct variant, 8-bit, LiteRT-LM's own tokenizer"
+            if b.startswith("litertlm-"):
+                r["agreement"] = {"grade": "not comparable: different weights (Instruct, 8-bit) and tokenizer",
+                                  "oracle": "none; greedy text recorded under verify.text_32"}
+            elif ref_tokens is not None:
+                div = first_divergence(ref_tokens[: len(toks)], toks)
+                r["agreement"] = {"grade": "agrees" if div is None else "diverges", "first_divergence_index": div,
+                                  "compared_tokens": min(len(ref_tokens), len(toks)),
+                                  "oracle": "upstream torch float32 greedy"
+                                            + ("" if prec == "fp32" else f" (precision is {prec}: divergence from float32 is expected, "
+                                                                          "the tokens are not a same-precision oracle)")}
+            else:
+                r["agreement"] = {"grade": "not measured: reference unavailable"}
+            # Every backend carries the load and the other processes' CPU around its own run; a
+            # run with other processes above --max-foreign-cpu was not measured alone (AGENTS.md rule 8)
+            # and says so, rather than reading as a clean number (#283, 2026-12-09:
+            # the competitors ran while the host load climbed to 7.35 unrecorded).
+            r["alone"] = _alone(r, args.max_foreign_cpu)
+            results[b] = r
+            print(f"done {b}: " + (f"decode median tok/s {r['decode'].get('median_decode_tok_s')}"
+                                     if "decode" in r else "no decode"))
 
     meta["host"]["uptime_end"] = _uptime()
     meta["host"]["loadavg_end"] = os.getloadavg()
-    meta["not_alone"] = sorted(k for k, v in results.items() if "refused" not in v and not v.get("alone"))
+    meta["precisions"] = precisions
+    meta["not_alone"] = sorted(f"{prec}/{k}" for prec, rs in by_prec.items() for k, v in rs.items()
+                               if "refused" not in v and not v.get("alone"))
     meta["reference_tokens"] = ref_tokens
     out_path = args.out if os.path.isabs(args.out) else os.path.join(L._ROOT, args.out)
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump({"metadata": meta, "models": {args.model: results}}, f, indent=2)
+        json.dump({"metadata": meta, "models": {args.model: by_prec}}, f, indent=2)
+    print_summary(args.model, by_prec, lens)
     print(f"wrote {out_path}")
     return 0
 
