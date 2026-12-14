@@ -3164,6 +3164,7 @@ static REPLAY_FUSED_RMS_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::
 static REPLAY_FUSED_SILU_MUL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_ROPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_GQA_SDPA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_QUANTIZED_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -3198,6 +3199,7 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("fused_silu_mul", take(&REPLAY_FUSED_SILU_MUL))?;
     out.set_item("fused_rope", take(&REPLAY_FUSED_ROPE))?;
     out.set_item("gqa_sdpa", take(&REPLAY_GQA_SDPA))?;
+    out.set_item("quantized_linear", take(&REPLAY_QUANTIZED_LINEAR))?;
     out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
     let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
     out.set_item("fallback_reasons", PyList::new(py, reasons.iter())?)?;
@@ -3838,6 +3840,10 @@ impl PyCaptureTrace {
             Some(out) => {
                 REPLAY_VIEW_ONLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 out.into_bound(py)
+            }
+            None if node.op == crate::quant::QUANTIZED_LINEAR_OP => {
+                REPLAY_QUANTIZED_LINEAR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::quant::quantized_linear_call(py, &args)?.into_bound(py)
             }
             None => {
                 REPLAY_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

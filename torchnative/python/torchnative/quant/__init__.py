@@ -29,6 +29,9 @@ it does not calibrate, and it has no importance matrix. Every scale comes from
 the block it belongs to and nothing else.
 """
 
+import itertools
+import weakref
+
 import torch
 
 __all__ = [
@@ -97,6 +100,28 @@ def FORMATS():
     return list(_STATIC_FORMATS)
 
 
+# Under `torch.compile` a block-quantised weight cannot be traced: dynamo makes a
+# fake tensor of every tensor it reads, and a quantised tensor has no dense
+# storage to describe (issue #540). So a compiled forward does not read
+# `qweight` at all. It calls the custom op below with the layer's handle, an int
+# that dynamo treats as a constant, and the op looks the layer up when it runs.
+# What runs is `_C._quantized_linear`, which a capture records as one node, so
+# the replay back end replays the quantised product itself.
+_LAYERS = weakref.WeakValueDictionary()
+_HANDLES = itertools.count(1)
+
+
+@torch.library.custom_op("torchnative::quantized_linear", mutates_args=())
+def _quantized_linear_op(x: torch.Tensor, handle: int) -> torch.Tensor:
+    layer = _LAYERS[handle]
+    return torch._C._quantized_linear(x, layer.qweight, layer.bias)
+
+
+@_quantized_linear_op.register_fake
+def _(x, handle):
+    return x.new_empty((*x.shape[:-1], _LAYERS[handle].out_features))
+
+
 class QuantizedLinear(torch.nn.Module):
     """`nn.Linear` with a block-quantised weight.
 
@@ -136,6 +161,8 @@ class QuantizedLinear(torch.nn.Module):
         # returns a plain `torch.Tensor` and never a `Parameter`.
         self.qweight = qweight
         self.bias = bias
+        self._handle = next(_HANDLES)
+        _LAYERS[self._handle] = self
 
     @classmethod
     def from_linear(cls, mod, fmt):
@@ -237,6 +264,8 @@ class QuantizedLinear(torch.nn.Module):
         return result
 
     def forward(self, x):
+        if torch.compiler.is_compiling():
+            return _quantized_linear_op(x, self._handle)
         if self.qweight is None:
             raise RuntimeError(
                 "QuantizedLinear was asked to run before its weight arrived. "

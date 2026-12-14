@@ -615,6 +615,39 @@ def test_attention_over_repeated_caches_reads_the_caches_without_the_copies_bit_
           "a write between the repeat and the attention is refused by name")
 
 
+def test_a_block_quantised_linear_is_recorded_and_replayed_bit_equal():
+    """Issue #540: under `backend="replay"` a `QuantizedLinear` (q8_0, q4_0) is captured instead of refused,
+    recorded as one `torchnative.quantized_linear` node, and replayed against fresh inputs bit-equal
+    (`torch.equal`) to eager. Dropping the record would hand back the recorded result and fail on the second
+    input; dynamo reading `qweight` would refuse the capture."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, C = got
+    from torchnative.quant import quantize_
+
+    for fmt in ("q8_0", "q4_0"):
+        torch.manual_seed(8)
+        m = torch.nn.Sequential(torch.nn.Linear(64, 128), torch.nn.SiLU(), torch.nn.Linear(128, 64)).eval()
+        quantize_(m, fmt)
+        C.replay_stats(reset=True)
+        C.attach_to_module(m, backend="replay")
+        with torch.no_grad():
+            m(torch.randn(1, 64))
+            torch._C._capture_replay_counters(True)
+            x = torch.randn(1, 64)
+            have = m(x)
+            counters = torch._C._capture_replay_counters(True)
+            want = torch._C._quantized_linear(
+                torch.nn.functional.silu(torch._C._quantized_linear(x, m[0].qweight, m[0].bias)), m[2].qweight, m[2].bias)
+        stats = C.replay_stats()
+        assert stats["refused"] == 0 and stats["replayed"] >= 1, stats
+        assert counters["quantized_linear"] == 2, counters
+        assert torch.equal(have, want), f"{fmt}: the replay is not bit-equal to eager"
+    print("ok   compile_replay: block-quantised linears (q8_0, q4_0) are recorded and replayed, bit-equal to eager")
+
+
 def test_a_residual_add_read_by_an_rmsnorm_runs_without_the_dispatcher_bit_equal():
     """Issue #536 step 2: `h = a + b` followed by `rmsnorm(h)` runs the add kernel itself without the
     dispatcher; `torch.equal` to eager. It is not folded into the norm's kernel (h is also the next

@@ -283,9 +283,44 @@ fn quantized_from_blob(
 /// (docs/numerics/DTYPE.md §6.2), so widening would have to happen somewhere; doing it
 /// silently here would hide a cost from whoever is measuring. Refused by name
 /// until there is a measurement to put next to it.
+///
+/// Inside a capture region the call is recorded as one node named
+/// [`QUANTIZED_LINEAR_OP`] (issue #540): it does not pass through the aten
+/// dispatcher, so without this a replay would hand back the recorded result.
+/// The replay runs it again through [`quantized_linear_call`].
 #[pyfunction]
 #[pyo3(name = "_quantized_linear")]
 #[pyo3(signature = (input, weight, bias = None))]
+fn quantized_linear_py(
+    py: Python<'_>,
+    input: Bound<'_, PyAny>,
+    weight: Bound<'_, PyAny>,
+    bias: Option<Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let out = quantized_linear(
+        py,
+        input.extract()?,
+        weight.extract()?,
+        bias.as_ref().map(|b| b.extract()).transpose()?,
+    )?;
+    if crate::capture::is_active() {
+        let none = py.None().into_bound(py);
+        let args = pyo3::types::PyTuple::new(py, [input, weight, bias.unwrap_or(none)])?;
+        crate::capture::record(py, QUANTIZED_LINEAR_OP, &args, None, &out);
+    }
+    Ok(out)
+}
+
+/// The node name a capture records `_C._quantized_linear` under.
+pub(crate) const QUANTIZED_LINEAR_OP: &str = "torchnative.quantized_linear";
+
+/// A recorded [`QUANTIZED_LINEAR_OP`] node run again from its arguments.
+pub(crate) fn quantized_linear_call(py: Python<'_>, args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Py<PyAny>> {
+    let bias = args.get_item(2)?;
+    let bias = if bias.is_none() { None } else { Some(bias.extract()?) };
+    quantized_linear(py, args.get_item(0)?.extract()?, args.get_item(1)?.extract()?, bias)
+}
+
 fn quantized_linear(
     py: Python<'_>,
     input: PyTensorBase,
@@ -413,7 +448,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_nbytes, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_blob, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_from_blob, m)?)?;
-    m.add_function(wrap_pyfunction!(quantized_linear, m)?)?;
+    m.add_function(wrap_pyfunction!(quantized_linear_py, m)?)?;
     Ok(())
 }
 
