@@ -48,8 +48,9 @@ to one device, and an explicit map that separates them is refused by name.
 a parameter left unassigned, tied parameters on two devices, and an
 unavailable device.
 
-**Not done**: disk offload, on-demand loading, expert tiers (the MoE half of
-#531), and quantised linears across devices (S2.5 refuses those by name).
+**Expert tiers** (the MoE half of #531) are in `expert_tiers.py`.
+
+**Not done**: disk offload, on-demand loading, and quantised linears across devices (S2.5 refuses those by name).
 """
 
 import torch
@@ -215,8 +216,13 @@ def _accelerators(max_memory):
     return out
 
 
-def infer_device_map(model, max_memory=None):
-    """The `"auto"` policy: fill the first accelerator by budget, the rest on cpu."""
+def infer_device_map(model, max_memory=None, size_of=None):
+    """The `"auto"` policy: fill the first accelerator by budget, the rest on cpu.
+
+    `size_of(name, tensor)` overrides the bytes a tensor counts for (expert tiers
+    count only the hot experts of a block).
+    """
+    size_of = size_of or (lambda n, t: _nbytes(t))
     accs = _accelerators(max_memory)
     if not accs:
         return {"": "cpu"}
@@ -267,7 +273,7 @@ def infer_device_map(model, max_memory=None):
             size = 0
             for n, t in tensors:
                 if id(t) not in spent:
-                    size += _nbytes(t)
+                    size += size_of(n, t)
             if used + size <= budget:
                 group_dev = dev
                 used += size
@@ -319,13 +325,37 @@ def _out_hook(device):
     return hook
 
 
-def dispatch_model(model, device_map, max_memory=None):
+def dispatch_model(model, device_map, max_memory=None, expert_map=None, hot_experts=None,
+                   expert_budget=None, hotness=None, cold_device="cpu", overlap=False):
     """Place `model` on devices per `device_map` and make its forward cross them.
 
     `device_map` is `"auto"`, a device (the whole model), or a dict of module-name
     prefix to device. Returns the same model, with `model.torchnative_device_map`
     set to the resolved prefix map. Call once; a second call re-places it.
+
+    Any of `expert_map`, `hot_experts`, `expert_budget` also tiers the MoE experts
+    afterwards (`expert_tiers.py`): the experts of a block on an accelerator are
+    split into hot (stay) and cold (moved to `cold_device`, computed there).
     """
+    tiering = expert_map is not None or hot_experts is not None or expert_budget is not None
+    if tiering and expert_map is None:
+        expert_map = "auto"
+    if tiering and isinstance(device_map, str) and device_map == "auto":
+        if hot_experts is None:
+            raise DeviceMapRefused("with device_map=\"auto\", expert tiers need hot_experts=N "
+                                   "(expert_budget and an explicit expert_map need an explicit device_map)")
+        from . import expert_tiers as _et
+        found, _ = _et._experts_modules(model)
+        shrink = {}
+        for en, em in found.items():
+            if hasattr(em, "gate_up_proj"):
+                _et._check_layout(en, em)
+                e = em.gate_up_proj.shape[0]
+                for pn in ("gate_up_proj", "down_proj"):
+                    shrink[en + "." + pn] = min(hot_experts, e) / e
+        device_map = infer_device_map(
+            model, max_memory,
+            size_of=lambda n, t: int(_nbytes(t) * shrink.get(n, 1.0)))
     if isinstance(device_map, (str, torch.device, int)) and str(device_map) != "auto":
         device_map = {"": device_map}
     elif isinstance(device_map, str):
@@ -365,4 +395,8 @@ def dispatch_model(model, device_map, max_memory=None):
     handles.append(model.register_forward_hook(_out_hook(main), with_kwargs=True))
     model._torchnative_dm_handles = handles
     model.__dict__[_ATTR] = {k: str(v) for k, v in units.items()}
+    if tiering:
+        from .expert_tiers import tier_experts
+        tier_experts(model, expert_map, hot_experts=hot_experts, expert_budget=expert_budget,
+                     hotness=hotness, cold_device=cold_device, overlap=overlap)
     return model
