@@ -2322,6 +2322,32 @@ pub(crate) enum Kind {
     RmsNorm(RmsNorm),
     /// The `mul` of `silu(gate) * up`, which runs the pair as one kernel.
     SiluMul(SiluMul),
+    /// The `add` of `x * cos + rotate_half(x) * sin`, which runs the rotary
+    /// embedding as one kernel.
+    Rope(Rope),
+    /// A scaled dot-product attention whose key and value were each the
+    /// grouped-query repeat of a cache (`c[:, :, None].expand(..).reshape(..)`):
+    /// run with the caches themselves, which the kernel indexes by group.
+    GqaSdpa(GqaSdpa),
+}
+
+/// The caches an attention node reads in place of its repeated key and value.
+pub(crate) struct GqaSdpa {
+    /// The repeat chains folded away, in recorded order.
+    pub(crate) inner: Vec<usize>,
+    pub(crate) key: Ref,
+    pub(crate) value: Ref,
+}
+
+/// `x * cos + cat([-x[..., h:], x[..., :h]], -1) * sin` (the rotary position
+/// embedding of Llama-style attention), matched in the recorded graph.
+pub(crate) struct Rope {
+    /// The six nodes folded in, in recorded order: the two slices, neg, cat
+    /// and the two products.
+    pub(crate) inner: Vec<usize>,
+    pub(crate) x: Ref,
+    pub(crate) cos: Ref,
+    pub(crate) sin: Ref,
 }
 
 /// `silu(g)` read only by `mul(silu, u)` (either operand order): the MLP gate's
@@ -2353,6 +2379,8 @@ pub(crate) struct Plan {
     pub(crate) refusals: Vec<String>,
     pub(crate) fused: usize,
     pub(crate) fused_silu_mul: usize,
+    pub(crate) fused_rope: usize,
+    pub(crate) gqa_sdpa: usize,
     pub(crate) view_only: usize,
     /// Of `view_only`: residual adds (`add` read by an RMSNorm) run without the dispatcher.
     pub(crate) fast_adds: usize,
@@ -2592,6 +2620,43 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         }
     }
 
+    // Rotary position embedding, found from its `neg`.
+    let mut fused_rope = 0usize;
+    for ng in 0..n {
+        if nodes[ng].op != "aten.neg.default" || !matches!(kinds[ng], Kind::Plain) {
+            continue;
+        }
+        match match_rope(py, trace, &consumers, &returned, &kinds, ng) {
+            Ok(found) => {
+                for &inner in &found.plan.inner {
+                    kinds[inner] = Kind::Inner(found.last);
+                }
+                kinds[found.last] = Kind::Rope(found.plan);
+                fused_rope += 1;
+            }
+            Err(reason) => refusals.push(format!("rotary candidate at node {ng}: {reason}")),
+        }
+    }
+
+    // Attention over grouped-query caches, without the repeat copies.
+    let mut gqa_sdpa = 0usize;
+    for at in 0..n {
+        if !nodes[at].op.contains("scaled_dot_product") || !matches!(kinds[at], Kind::Plain) {
+            continue;
+        }
+        match match_gqa_sdpa(py, trace, &consumers, &returned, &kinds, at) {
+            Ok(Some(plan)) => {
+                for &inner in &plan.inner {
+                    kinds[inner] = Kind::Inner(at);
+                }
+                kinds[at] = Kind::GqaSdpa(plan);
+                gqa_sdpa += 1;
+            }
+            Ok(None) => {}
+            Err(reason) => refusals.push(format!("grouped-query attention at node {at}: {reason}")),
+        }
+    }
+
     // Views, and the nodes that are views for the replay's purposes.
     let mut view_only = 0usize;
     let mut maybe_noop_to = 0usize;
@@ -2668,7 +2733,259 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         view_only += 1;
         fast_adds += 1;
     }
-    Plan { kinds, refusals, fused, fused_silu_mul, view_only, fast_adds, maybe_noop_to }
+    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, gqa_sdpa, view_only, fast_adds, maybe_noop_to }
+}
+
+/// The caches behind the attention at `at`, `Ok(None)` when neither operand is
+/// a grouped-query repeat (nothing to do, nothing to report), or why not.
+///
+/// A repeat is `u = unsqueeze(c, 2)` (through full-range slices or aliases),
+/// `e = expand(u, [b, hk, r, s, d])`, `k = reshape(e, [b, hk * r, s, d])`: head
+/// `h` of `k` is head `h / r` of `c`, the rule the attention kernel applies
+/// itself when handed `c`. Each chain node must be read only by the next, and
+/// no node may write between the chain's first node and the attention, since
+/// the copy would have frozen the cache at the chain and `c` is read later.
+fn match_gqa_sdpa(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    at: usize,
+) -> Result<Option<GqaSdpa>, String> {
+    let nodes = &trace.nodes;
+    let shape = |r: Ref| trace.meta_of(r).map(|m| m.shape.clone());
+    // `Ok(None)`: this operand is not a repeat at all.
+    let chain = |operand: Ref, reader: usize| -> Result<Option<(Ref, Vec<usize>)>, String> {
+        let Ref::Node { node: k, output: 0 } = operand else { return Ok(None) };
+        if !matches!(nodes[k].op.as_str(), "aten.reshape.default" | "aten._unsafe_view.default" | "aten.view.default") {
+            return Ok(None);
+        }
+        let Some(Ref::Node { node: e, output: 0 }) = value_of(arg_at(&nodes[k], 0, "self")) else { return Ok(None) };
+        if nodes[e].op != "aten.expand.default" {
+            return Ok(None);
+        }
+        let mut folded = vec![k, e];
+        let mut at_node = value_of(arg_at(&nodes[e], 0, "self")).ok_or("the expand has no tensor operand")?;
+        let mut saw_unsqueeze = false;
+        let source = loop {
+            let Ref::Node { node: u, output: 0 } = at_node else { break at_node };
+            let op = nodes[u].op.as_str();
+            let full_slice = op == "aten.slice.Tensor"
+                && shape(at_node).is_some()
+                && value_of(arg_at(&nodes[u], 0, "self")).and_then(shape) == shape(at_node);
+            if op == "aten.unsqueeze.default" && !saw_unsqueeze {
+                if int_arg(py, arg_at(&nodes[u], 1, "dim")) != Some(2) {
+                    return Err(format!("unsqueeze node {u} is not at dim 2"));
+                }
+                saw_unsqueeze = true;
+            } else if !(full_slice || op == "aten.alias.default") {
+                break at_node;
+            }
+            folded.push(u);
+            at_node = value_of(arg_at(&nodes[u], 0, "self")).ok_or("a repeat link has no tensor operand")?;
+        };
+        if !saw_unsqueeze {
+            return Err(format!("the expand at node {e} does not repeat an unsqueezed cache"));
+        }
+        folded.sort_unstable();
+        // Each link read only by the next one, the last by the attention.
+        for &f in &folded {
+            if returned[f] || !matches!(kinds[f], Kind::Plain) {
+                return Err(format!("repeat node {f} is returned or already folded"));
+            }
+            let next = consumers[f].as_slice();
+            if next.len() != 1 || !(folded.contains(&next[0]) || next[0] == reader) {
+                return Err(format!("repeat node {f} is read outside its chain"));
+            }
+        }
+        let (Some(c), Some(es), Some(ks)) = (shape(source), shape(Ref::Node { node: e, output: 0 }), shape(operand)) else {
+            return Err("a repeat link is not a recorded tensor".to_owned());
+        };
+        let ok = c.len() == 4
+            && es.len() == 5
+            && ks.len() == 4
+            && es == vec![c[0], c[1], es[2], c[2], c[3]]
+            && ks == vec![c[0], c[1] * es[2], c[2], c[3]];
+        if !ok {
+            return Err(format!("the repeat {c:?} -> {es:?} -> {ks:?} is not a head repeat"));
+        }
+        if let Some(w) = (folded[0]..reader).find(|&i| {
+            is_mutating(&nodes[i].op) || MUTATES_WITHOUT_UNDERSCORE.contains(&nodes[i].op.as_str())
+        }) {
+            return Err(format!("node {w} ({}) writes between the repeat and the attention", nodes[w].op));
+        }
+        Ok(Some((source, folded)))
+    };
+    // Positional only: the replay swaps arguments 1 and 2.
+    if nodes[at].args.len() < 3 {
+        return Ok(None);
+    }
+    let (Some(key), Some(value)) = (value_of(arg_at(&nodes[at], 1, "key")), value_of(arg_at(&nodes[at], 2, "value"))) else {
+        return Ok(None);
+    };
+    let (key_chain, value_chain) = (chain(key, at)?, chain(value, at)?);
+    let (Some((key, mut inner)), Some((value, more))) = (key_chain, value_chain) else {
+        return Ok(None);
+    };
+    for (name, r) in [("key", key), ("value", value)] {
+        match trace.meta_of(r) {
+            Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu") => {}
+            Some(m) => return Err(format!("the {name} cache is torch.{} on {}", m.dtype.name(), m.device)),
+            None => return Err(format!("the {name} cache is not a recorded tensor")),
+        }
+    }
+    inner.extend(more);
+    inner.sort_unstable();
+    Ok(Some(GqaSdpa { inner, key, value }))
+}
+
+fn int_arg(py: Python<'_>, a: Option<&Arg>) -> Option<i64> {
+    match a {
+        Some(Arg::Literal(v)) => v.bind(py).extract::<i64>().ok(),
+        _ => None,
+    }
+}
+
+struct FoundRope {
+    plan: Rope,
+    last: usize,
+}
+
+/// The rotary embedding around the `neg` at `ng`, or why not.
+fn match_rope(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    ng: usize,
+) -> Result<FoundRope, String> {
+    let nodes = &trace.nodes;
+    let sole = |from: usize, want: &str| -> Result<usize, String> {
+        if returned[from] {
+            return Err(format!("the trace returns the result of node {from}"));
+        }
+        match consumers[from].as_slice() {
+            [one] if nodes[*one].op == want && matches!(kinds[*one], Kind::Plain) => Ok(*one),
+            [one] if nodes[*one].op == want => Err(format!("node {one} is already folded")),
+            [one] => Err(format!("node {from} is read by {} ({one}), not {want}", nodes[*one].op)),
+            many => Err(format!("node {from} is read by {} nodes, not one {want}", many.len())),
+        }
+    };
+    let int = |a: Option<&Arg>| -> Option<i64> {
+        match a {
+            Some(Arg::Literal(v)) => v.bind(py).extract::<i64>().ok(),
+            _ => None,
+        }
+    };
+    // `slice(x, -1, start, end, 1)` over the last dim, as `(x, start, end)` resolved against it.
+    let last_dim_slice = |i: usize| -> Result<(Ref, usize, usize), String> {
+        let node = &nodes[i];
+        if node.op != "aten.slice.Tensor" || !matches!(kinds[i], Kind::Plain) {
+            return Err(format!("node {i} is {}, not a plain aten.slice.Tensor", node.op));
+        }
+        let x = value_of(arg_at(node, 0, "self")).ok_or("a slice has no tensor operand")?;
+        let shape = &trace.meta_of(x).ok_or("a slice reads no recorded tensor")?.shape;
+        let rank = shape.len() as i64;
+        let dim = int(arg_at(node, 1, "dim")).unwrap_or(0);
+        if rank == 0 || (dim != -1 && dim != rank - 1) {
+            return Err(format!("slice node {i} is not over the last dim"));
+        }
+        let extent = shape[shape.len() - 1] as i64;
+        let clamp = |v: i64| -> i64 { if v < 0 { (v + extent).max(0) } else { v.min(extent) } };
+        let start = clamp(int(arg_at(node, 2, "start")).unwrap_or(0));
+        let end = clamp(int(arg_at(node, 3, "end")).unwrap_or(extent));
+        if int(arg_at(node, 4, "step")).unwrap_or(1) != 1 {
+            return Err(format!("slice node {i} has a step"));
+        }
+        Ok((x, start as usize, end as usize))
+    };
+    let x2 = node_of(arg_at(&nodes[ng], 0, "self")).ok_or("the neg does not read a node")?;
+    let (x, lo2, hi2) = last_dim_slice(x2)?;
+    if sole(x2, "aten.neg.default")? != ng {
+        return Err(format!("slice node {x2} is not read by the neg"));
+    }
+    let cat = sole(ng, "aten.cat.default")?;
+    let x1 = match arg_at(&nodes[cat], 0, "tensors") {
+        Some(Arg::List(items)) | Some(Arg::Tuple(items)) => match items.as_slice() {
+            [first, second] if node_of(Some(first)) == Some(ng) => {
+                node_of(Some(second)).ok_or("the cat's second operand is not a node")?
+            }
+            _ => return Err(format!("cat node {cat} is not cat([neg, x1])")),
+        },
+        _ => return Err(format!("cat node {cat} has no tensor list")),
+    };
+    let (x_again, lo1, hi1) = last_dim_slice(x1)?;
+    if x_again != x {
+        return Err("the two halves are slices of different tensors".to_owned());
+    }
+    if sole(x1, "aten.cat.default")? != cat {
+        return Err(format!("slice node {x1} is not read by the cat"));
+    }
+    let extent = *trace.meta_of(x).and_then(|m| m.shape.last()).ok_or("x has no last dim")?;
+    let rank = trace.meta_of(x).map(|m| m.shape.len()).unwrap_or(0) as i64;
+    let cat_dim = int(arg_at(&nodes[cat], 1, "dim")).unwrap_or(0);
+    if cat_dim != -1 && cat_dim != rank - 1 {
+        return Err(format!("cat node {cat} is not over the last dim"));
+    }
+    let half = extent / 2;
+    if extent % 2 != 0 || (lo1, hi1, lo2, hi2) != (0, half, half, extent) {
+        return Err(format!(
+            "the halves are [{lo1}:{hi1}] and [{lo2}:{hi2}] of {extent}, not [0:{half}] and [{half}:{extent}]"
+        ));
+    }
+    let other_of = |m: usize, mine: Ref| -> Option<Ref> {
+        let (a, b) = (value_of(arg_at(&nodes[m], 0, "self")), value_of(arg_at(&nodes[m], 1, "other")));
+        if arity(&nodes[m]) != 2 {
+            None
+        } else if a == Some(mine) {
+            b
+        } else if b == Some(mine) {
+            a
+        } else {
+            None
+        }
+    };
+    let m2 = sole(cat, "aten.mul.Tensor")?;
+    let sin = other_of(m2, Ref::Node { node: cat, output: 0 })
+        .ok_or_else(|| format!("product node {m2} does not multiply the cat by a tensor"))?;
+    let add = sole(m2, "aten.add.Tensor")?;
+    if arity(&nodes[add]) != 2 {
+        return Err(format!("add node {add} has an alpha"));
+    }
+    let m1_ref = other_of(add, Ref::Node { node: m2, output: 0 })
+        .ok_or_else(|| format!("add node {add} does not add the rotated product to a tensor"))?;
+    let Ref::Node { node: m1, output: 0 } = m1_ref else {
+        return Err(format!("add node {add} adds the rotated product to something that is not a product"));
+    };
+    if nodes[m1].op != "aten.mul.Tensor" || !matches!(kinds[m1], Kind::Plain) {
+        return Err(format!("node {m1} is {}, not a plain aten.mul.Tensor", nodes[m1].op));
+    }
+    if sole(m1, "aten.add.Tensor")? != add {
+        return Err(format!("product node {m1} is not read by the add"));
+    }
+    let cos = other_of(m1, x).ok_or_else(|| format!("product node {m1} does not multiply x by a tensor"))?;
+    for (name, reference) in [("x", x), ("cos", cos), ("sin", sin)] {
+        match trace.meta_of(reference) {
+            Some(meta) if meta.dtype == TorchDType::Float32 && meta.device.starts_with("cpu") => {
+                if meta.shape.len() != 4 {
+                    return Err(format!("the {name} is {}-D, and the fused kernel takes 4-D", meta.shape.len()));
+                }
+            }
+            Some(meta) => {
+                return Err(format!(
+                    "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",
+                    meta.dtype.name(),
+                    meta.device
+                ))
+            }
+            None => return Err(format!("the {name} is not a recorded tensor")),
+        }
+    }
+    let mut inner = vec![x1, x2, ng, cat, m1, m2];
+    inner.sort_unstable();
+    Ok(FoundRope { plan: Rope { inner, x, cos, sin }, last: add })
 }
 
 struct FoundSilu {
@@ -2845,6 +3162,8 @@ static REPLAY_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static REPLAY_VIEW_ONLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_RMS_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_SILU_MUL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_ROPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_GQA_SDPA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -2877,6 +3196,8 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("view_only", take(&REPLAY_VIEW_ONLY))?;
     out.set_item("fused_rms_norm", take(&REPLAY_FUSED_RMS_NORM))?;
     out.set_item("fused_silu_mul", take(&REPLAY_FUSED_SILU_MUL))?;
+    out.set_item("fused_rope", take(&REPLAY_FUSED_ROPE))?;
+    out.set_item("gqa_sdpa", take(&REPLAY_GQA_SDPA))?;
     out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
     let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
     out.set_item("fallback_reasons", PyList::new(py, reasons.iter())?)?;
@@ -2930,6 +3251,8 @@ impl PyCaptureTrace {
         out.set_item("nodes", self.nodes.len())?;
         out.set_item("fused_rms_norm", plan.fused)?;
         out.set_item("fused_silu_mul", plan.fused_silu_mul)?;
+        out.set_item("fused_rope", plan.fused_rope)?;
+        out.set_item("gqa_sdpa", plan.gqa_sdpa)?;
         out.set_item("folded_into_fused", folded)?;
         out.set_item("view_only", plan.view_only)?;
         out.set_item("fast_residual_adds", plan.fast_adds)?;
@@ -2937,7 +3260,7 @@ impl PyCaptureTrace {
         // Kernels a replay issues: every node, less the ones folded away. Of
         // those, `view_only` skip the dispatcher.
         out.set_item("issued", self.nodes.len() - folded)?;
-        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.view_only - plan.fused - plan.fused_silu_mul)?;
+        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope)?;
         out.set_item("refusals", PyList::new(py, plan.refusals.iter())?)?;
         Ok(out)
     }
@@ -3386,6 +3709,37 @@ impl PyCaptureTrace {
                     };
                     env.nodes.push(slots);
                 }
+                Some(Kind::GqaSdpa(fused)) => {
+                    // The attention operator itself, as recorded, handed the
+                    // caches: no fallback is needed, since every path of the
+                    // operator takes fewer key/value heads than query heads.
+                    REPLAY_GQA_SDPA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let slots = self.exec_node_with(py, &env, index, false, &[(1, fused.key), (2, fused.value)])?;
+                    env.nodes.push(slots);
+                }
+                Some(Kind::Rope(fused)) => {
+                    let started = REPLAY_PROFILE
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .then(std::time::Instant::now);
+                    let slots = match self.rope_fused(py, &env, fused)? {
+                        Some(out) => {
+                            REPLAY_FUSED_ROPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(started) = started {
+                                profile_add("fused.rope_f32", started);
+                            }
+                            vec![out]
+                        }
+                        None => {
+                            // The six operators, as recorded, then the add.
+                            for &inner in &fused.inner {
+                                let slots = self.exec_node(py, &env, inner, false)?;
+                                env.nodes[inner] = slots;
+                            }
+                            self.exec_node(py, &env, index, false)?
+                        }
+                    };
+                    env.nodes.push(slots);
+                }
                 Some(Kind::SiluMul(fused)) => {
                     let started = REPLAY_PROFILE
                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -3439,8 +3793,28 @@ impl PyCaptureTrace {
         index: usize,
         view_only: bool,
     ) -> PyResult<Vec<Py<PyAny>>> {
+        self.exec_node_with(py, env, index, view_only, &[])
+    }
+
+    /// `exec_node` with the positional arguments in `swap` read from other values.
+    fn exec_node_with(
+        &self,
+        py: Python<'_>,
+        env: &Env,
+        index: usize,
+        view_only: bool,
+        swap: &[(usize, Ref)],
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let node = &self.nodes[index];
-        let args: PyResult<Vec<_>> = node.args.iter().map(|a| a.materialise(py, env)).collect();
+        let args: PyResult<Vec<_>> = node
+            .args
+            .iter()
+            .enumerate()
+            .map(|(k, a)| match swap.iter().find(|(at, _)| *at == k) {
+                Some((_, r)) => env.get(py, *r),
+                None => a.materialise(py, env),
+            })
+            .collect();
         let args = PyTuple::new(py, args?)?;
         // No dictionary for a node recorded without keywords (most of them).
         let kwargs = if node.kwargs.is_empty() {
@@ -3521,6 +3895,27 @@ impl PyCaptureTrace {
             return Ok(None);
         };
         match crate::aten::rms_norm_f32_fused(py, &x, &weight, fused.eps, fused.weight_first)? {
+            Ok(out) => Ok(Some(out)),
+            Err(reason) => {
+                note_fallback(&reason);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The fused rotary embedding of `fused`, or `None` (reason kept) when this
+    /// call is not one the kernel takes.
+    fn rope_fused(&self, py: Python<'_>, env: &Env, fused: &Rope) -> PyResult<Option<Py<PyAny>>> {
+        let x = env.get(py, fused.x)?;
+        let cos = env.get(py, fused.cos)?;
+        let sin = env.get(py, fused.sin)?;
+        let (Ok(x), Ok(cos), Ok(sin)) =
+            (x.extract::<PyTensorBase>(), cos.extract::<PyTensorBase>(), sin.extract::<PyTensorBase>())
+        else {
+            note_fallback("an operand is not a tensor");
+            return Ok(None);
+        };
+        match crate::aten::rope_f32_fused(py, &x, &cos, &sin)? {
             Ok(out) => Ok(Some(out)),
             Err(reason) => {
                 note_fallback(&reason);

@@ -479,6 +479,142 @@ def test_a_recorded_silu_times_up_replays_as_one_kernel_bit_equal_to_the_two_ope
           "does not take are named and replay unfused")
 
 
+def _rope(torch, x, cos, sin):
+    """Llama's `apply_rotary_pos_emb` for one operand, as transformers writes it."""
+    half = x.shape[-1] // 2
+    rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+    return (x * cos) + (rotated * sin)
+
+
+def test_a_recorded_rotary_embedding_replays_as_one_kernel_bit_equal_to_the_six_operators():
+    """Issue #536 step 3: `x * cos + cat([-x2, x1]) * sin` is one kernel, bit-equal (`torch.equal`) to the
+    eager operators, for a transposed (non-contiguous) x and cos/sin broadcast over heads; halves that are
+    not [0:h] and [h:d], a float64 x and grad mode on are refused by name and replay unfused with eager's
+    answer."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(6)
+
+    def operands(seq, dtype=torch.float32):
+        x = (torch.randn(1, seq, 3, 64, dtype=dtype) * 4.0).transpose(1, 2)
+        angle = torch.randn(1, seq, 64, dtype=dtype) * 3.0
+        return x, angle.cos().unsqueeze(1), angle.sin().unsqueeze(1)
+
+    with torch.no_grad():
+        for seq in (1, 5):
+            x, cos, sin = operands(seq)
+            torch._C._capture_begin([x, cos, sin])
+            out = _rope(torch, x, cos, sin)
+            trace = torch._C._capture_end([out])
+            report = trace.fusion()
+            assert report["fused_rope"] == 1 and report["folded_into_fused"] == 6, report
+            assert report["refusals"] == [] and report["issued"] == len(trace) - 6, report
+            x2, cos2, sin2 = operands(seq)
+            torch._C._capture_replay_counters(True)
+            (have,) = trace.replay([x2, cos2, sin2])
+            counters = torch._C._capture_replay_counters(True)
+            assert counters["fused_rope"] == 1 and counters["fused_fallbacks"] == 0, counters
+            assert torch.equal(have, _rope(torch, x2, cos2, sin2)), "the fused kernel is not bit-equal"
+        # Halves swapped the other way round: not the rotation, refused by name.
+        x, cos, sin = operands(2)
+        torch._C._capture_begin([x, cos, sin])
+        out = (x * cos) + (torch.cat((-x[..., :32], x[..., 32:]), dim=-1) * sin)
+        trace = torch._C._capture_end([out])
+        report = trace.fusion()
+        assert report["fused_rope"] == 0 and any("halves" in r for r in report["refusals"]), report
+        (have,) = trace.replay([x, cos, sin])
+        assert torch.equal(have, (x * cos) + (torch.cat((-x[..., :32], x[..., 32:]), dim=-1) * sin))
+        # float64: matched by shape, refused by dtype, by name.
+        x, cos, sin = operands(2, torch.float64)
+        torch._C._capture_begin([x, cos, sin])
+        out = _rope(torch, x, cos, sin)
+        trace = torch._C._capture_end([out])
+        report = trace.fusion()
+        assert report["fused_rope"] == 0 and any("float64" in r for r in report["refusals"]), report
+        (have,) = trace.replay([x, cos, sin])
+        assert torch.equal(have, _rope(torch, x, cos, sin))
+        # Fused by shape, refused at run time: grad mode on.
+        x, cos, sin = operands(2)
+        torch._C._capture_begin([x, cos, sin])
+        out = _rope(torch, x, cos, sin)
+        trace = torch._C._capture_end([out])
+        assert trace.fusion()["fused_rope"] == 1
+        torch._C._capture_replay_counters(True)
+        with torch.enable_grad():
+            (have,) = trace.replay([x, cos, sin])
+        counters = torch._C._capture_replay_counters(True)
+        assert counters["fused_rope"] == 0 and counters["fused_fallbacks"] == 1, counters
+        assert counters["fallback_reasons"] == ["grad mode is on"], counters
+        assert torch.equal(have, _rope(torch, x, cos, sin))
+    print("ok   compile_replay: the rotary embedding replays as one kernel, bit-equal to the six operators; the "
+          "cases it does not take are named and replay unfused")
+
+
+def _repeat_attend(torch, q, kc, vc, mask, rep):
+    """transformers' `repeat_kv` then SDPA, as the decode step records it."""
+    b, hk, s, d = kc.shape
+    key = kc[:, :, None, :, :].expand(b, hk, rep, s, d).reshape(b, hk * rep, s, d)
+    value = vc[:, :, None, :, :].expand(b, hk, rep, s, d).reshape(b, hk * rep, s, d)
+    return torch.nn.functional.scaled_dot_product_attention(q, key, value, attn_mask=mask, scale=0.125)
+
+
+def test_attention_over_repeated_caches_reads_the_caches_without_the_copies_bit_equal():
+    """Issue #536 step 4: SDPA whose key and value are `repeat_kv` of a cache runs on the caches themselves
+    (the kernel indexes heads by group), bit-equal (`torch.equal`) to eager, with the repeat nodes folded; a
+    write into the cache between the repeat and the attention is refused by name and replays as recorded."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(7)
+
+    def operands():
+        q = torch.randn(1, 9, 1, 64)
+        kc, vc = torch.randn(1, 3, 96, 64), torch.randn(1, 3, 96, 64)
+        mask = (torch.arange(96)[None, None, None, :] <= 40).expand(1, -1, 1, 96)
+        return q, kc, vc, mask
+
+    with torch.no_grad():
+        q, kc, vc, mask = operands()
+        torch._C._capture_begin([q, kc, vc, mask])
+        out = _repeat_attend(torch, q, kc, vc, mask, 3)
+        trace = torch._C._capture_end([out])
+        report = trace.fusion()
+        assert report["gqa_sdpa"] == 1 and report["refusals"] == [], report
+        # Two chains of unsqueeze (via the full slices indexing records), expand and reshape.
+        assert report["folded_into_fused"] >= 6, report
+        q2, kc2, vc2, mask2 = operands()
+        torch._C._capture_replay_counters(True)
+        (have,) = trace.replay([q2, kc2, vc2, mask2])
+        counters = torch._C._capture_replay_counters(True)
+        assert counters["gqa_sdpa"] == 1 and counters["fused_fallbacks"] == 0, counters
+        assert torch.equal(have, _repeat_attend(torch, q2, kc2, vc2, mask2, 3)), "not bit-equal"
+        # A write lands in the cache after the repeat copied it: the copy is the answer, so refuse.
+        q, kc, vc, mask = operands()
+
+        def written(q, kc, vc, mask):
+            b, hk, s, d = kc.shape
+            key = kc[:, :, None, :, :].expand(b, hk, 3, s, d).reshape(b, hk * 3, s, d)
+            value = vc[:, :, None, :, :].expand(b, hk, 3, s, d).reshape(b, hk * 3, s, d)
+            kc.add_(1.0)
+            return torch.nn.functional.scaled_dot_product_attention(q, key, value, attn_mask=mask, scale=0.125)
+
+        k_before = kc.clone()
+        torch._C._capture_begin([q, kc, vc, mask], in_place=True)
+        written(q, kc, vc, mask)
+        trace = torch._C._capture_end([kc])
+        report = trace.fusion()
+        assert report["gqa_sdpa"] == 0 and any("writes between" in r for r in report["refusals"]), report
+        kc.copy_(k_before)
+        trace.replay([q, kc, vc, mask])
+    print("ok   compile_replay: attention over repeated caches reads the caches, bit-equal, without the copies; "
+          "a write between the repeat and the attention is refused by name")
+
+
 def test_a_residual_add_read_by_an_rmsnorm_runs_without_the_dispatcher_bit_equal():
     """Issue #536 step 2: `h = a + b` followed by `rmsnorm(h)` runs the add kernel itself without the
     dispatcher; `torch.equal` to eager. It is not folded into the norm's kernel (h is also the next
