@@ -2320,6 +2320,19 @@ pub(crate) enum Kind {
     Inner(usize),
     /// The last node of a fused kernel, which runs in its place.
     RmsNorm(RmsNorm),
+    /// The `mul` of `silu(gate) * up`, which runs the pair as one kernel.
+    SiluMul(SiluMul),
+}
+
+/// `silu(g)` read only by `mul(silu, u)` (either operand order): the MLP gate's
+/// elementwise part, matched in the recorded graph.
+pub(crate) struct SiluMul {
+    /// The `silu` node folded into the `mul`.
+    pub(crate) silu: usize,
+    pub(crate) gate: Ref,
+    pub(crate) up: Ref,
+    /// Whether the product was recorded `silu * up` (else `up * silu`).
+    pub(crate) silu_first: bool,
 }
 
 /// `pow(x, 2)`, `mean(-1, keepdim)`, `add(eps)`, `rsqrt`, `mul(x, r)`,
@@ -2339,7 +2352,12 @@ pub(crate) struct Plan {
     /// Every pattern the fuser looked at and did not take, in words.
     pub(crate) refusals: Vec<String>,
     pub(crate) fused: usize,
+    pub(crate) fused_silu_mul: usize,
     pub(crate) view_only: usize,
+    /// Of `view_only`: residual adds (`add` read by an RMSNorm) run without the dispatcher.
+    pub(crate) fast_adds: usize,
+    /// Of `view_only`: `_to_copy` nodes that may be a no-op at run time.
+    pub(crate) maybe_noop_to: usize,
 }
 
 const VIEW_ONLY_OPS: &[&str] = &[
@@ -2347,7 +2365,23 @@ const VIEW_ONLY_OPS: &[&str] = &[
     "aten.view.default",
     "aten.reshape.default",
     "aten._unsafe_view.default",
+    "aten.transpose.int",
+    "aten.unsqueeze.default",
+    "aten.slice.Tensor",
+    "aten.select.int",
 ];
+
+/// Operators whose result may share memory with an operand in ways
+/// `ALIASING_OPS` does not list; a no-op `to` is not elided over one of these.
+fn may_alias_operand(op: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "detach", "split", "chunk", "unbind", "view", "expand", "diagonal", "real", "imag", "alias",
+        "strided", "narrow", "flatten", "movedim", "swap", "lift_fresh", "reshape", "squeeze",
+        "permute", "transpose", "unfold", "select", "slice", "contiguous", "_to_copy", "aten.to.",
+        "getitem", "index",
+    ];
+    ALIASING_OPS.contains(&op) || HINTS.iter().any(|h| op.contains(h))
+}
 
 /// Operators that give back a view of (or a copy that may alias) their first
 /// operand; a write through one of their results can reach that operand.
@@ -2447,25 +2481,74 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
     }
 
     // Results a write can reach: the receiver of every mutating node and, up
-    // through the operators that alias their first operand, what it is a view of.
+    // through the operators that alias their first operand, what it is a view
+    // of, as far as an input or a constant.
     let mut written = vec![false; n];
+    let mut written_input = vec![false; trace.inputs.len()];
+    let mut written_const = vec![false; trace.consts.len()];
     for node in nodes {
         if !is_mutating(&node.op) && !MUTATES_WITHOUT_UNDERSCORE.contains(&node.op.as_str()) {
             continue;
         }
-        let mut at = node_of(arg_at(node, 0, "self"));
-        while let Some(i) = at {
-            if written[i] {
-                break;
+        let mut at = value_of(arg_at(node, 0, "self"));
+        while let Some(reference) = at {
+            match reference {
+                Ref::Input(k) => {
+                    if let Some(flag) = written_input.get_mut(k) {
+                        *flag = true;
+                    }
+                    break;
+                }
+                Ref::Const(k) => {
+                    if let Some(flag) = written_const.get_mut(k) {
+                        *flag = true;
+                    }
+                    break;
+                }
+                Ref::Node { node: i, .. } => {
+                    if written[i] {
+                        break;
+                    }
+                    written[i] = true;
+                    at = if ALIASING_OPS.contains(&nodes[i].op.as_str()) {
+                        value_of(arg_at(&nodes[i], 0, "self"))
+                    } else {
+                        None
+                    };
+                }
             }
-            written[i] = true;
-            at = if ALIASING_OPS.contains(&nodes[i].op.as_str()) {
-                node_of(arg_at(&nodes[i], 0, "self"))
-            } else {
-                None
-            };
         }
     }
+    // Whether a write reaches what `reference` is, or the memory it is a view
+    // (or a possible elided copy) of. Unknown aliasing is read as written.
+    let root_written = |start: Ref| -> bool {
+        let mut at = start;
+        loop {
+            match at {
+                Ref::Input(k) => return written_input.get(k).copied().unwrap_or(true),
+                Ref::Const(k) => return written_const.get(k).copied().unwrap_or(true),
+                Ref::Node { node: i, output } => {
+                    if written[i] {
+                        return true;
+                    }
+                    let node = &nodes[i];
+                    if node.sequence || output != 0 {
+                        return true;
+                    }
+                    if !may_alias_operand(&node.op) {
+                        return false;
+                    }
+                    if !(ALIASING_OPS.contains(&node.op.as_str()) || node.op == "aten._to_copy.default") {
+                        return true;
+                    }
+                    match value_of(arg_at(node, 0, "self")) {
+                        Some(next) => at = next,
+                        None => return true,
+                    }
+                }
+            }
+        }
+    };
 
     // RMSNorm.
     let mut fused = 0usize;
@@ -2493,22 +2576,158 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         }
     }
 
-    // Views.
-    let mut view_only = 0usize;
-    for (index, node) in nodes.iter().enumerate() {
-        if matches!(kinds[index], Kind::Plain)
-            && VIEW_ONLY_OPS.contains(&node.op.as_str())
-            && !written[index]
-            && !returned[index]
-        {
-            kinds[index] = Kind::ViewOnly;
-            view_only += 1;
-        } else if VIEW_ONLY_OPS.contains(&node.op.as_str()) && matches!(kinds[index], Kind::Plain) {
-            let why = if written[index] { "a write reaches it" } else { "the trace returns it" };
-            refusals.push(format!("view node {index} ({}): {why}, so it is issued through the dispatcher", node.op));
+    // SiLU times up projection.
+    let mut fused_silu_mul = 0usize;
+    for sl in 0..n {
+        if nodes[sl].op != "aten.silu.default" || !matches!(kinds[sl], Kind::Plain) {
+            continue;
+        }
+        match match_silu_mul(trace, &consumers, &returned, &kinds, sl) {
+            Ok(found) => {
+                kinds[sl] = Kind::Inner(found.last);
+                kinds[found.last] = Kind::SiluMul(found.plan);
+                fused_silu_mul += 1;
+            }
+            Err(reason) => refusals.push(format!("SiLU candidate at node {sl}: {reason}")),
         }
     }
-    Plan { kinds, refusals, fused, view_only }
+
+    // Views, and the nodes that are views for the replay's purposes.
+    let mut view_only = 0usize;
+    let mut maybe_noop_to = 0usize;
+    for (index, node) in nodes.iter().enumerate() {
+        if !matches!(kinds[index], Kind::Plain) {
+            continue;
+        }
+        if VIEW_ONLY_OPS.contains(&node.op.as_str()) {
+            if !written[index] && !returned[index] {
+                kinds[index] = Kind::ViewOnly;
+                view_only += 1;
+            } else {
+                let why = if written[index] { "a write reaches it" } else { "the trace returns it" };
+                refusals.push(format!("view node {index} ({}): {why}, so it is issued through the dispatcher", node.op));
+            }
+        } else if node.op == "aten._to_copy.default" {
+            // A `to` that changes nothing is the source itself, which is only
+            // the same thing as its copy while nobody writes to either.
+            let source = value_of(arg_at(node, 0, "self"));
+            let why = if written[index] {
+                Some("a write reaches it".to_owned())
+            } else if returned[index] {
+                Some("the trace returns it".to_owned())
+            } else {
+                match source {
+                    Some(r) if root_written(r) => Some("a write reaches its source or may alias it".to_owned()),
+                    None => Some("its source is not a tensor".to_owned()),
+                    _ => None,
+                }
+            };
+            match why {
+                None => {
+                    kinds[index] = Kind::ViewOnly;
+                    view_only += 1;
+                    maybe_noop_to += 1;
+                }
+                Some(why) => refusals.push(format!(
+                    "to node {index}: {why}, so a no-op copy is issued through the dispatcher"
+                )),
+            }
+        }
+    }
+
+    // Residual adds: the `add` an RMSNorm reads (`h = a + b`, then `norm(h)`),
+    // which the replay runs through the add kernel itself without the dispatcher.
+    // Not folded into the norm's kernel: `h` is also the next residual's operand,
+    // so it has to exist, and the sum is then the same rounding either way.
+    let mut fast_adds = 0usize;
+    let norm_inputs: Vec<Ref> = kinds
+        .iter()
+        .filter_map(|k| if let Kind::RmsNorm(found) = k { Some(found.x) } else { None })
+        .collect();
+    for x in norm_inputs {
+        let Ref::Node { node: h, output: 0 } = x else { continue };
+        if nodes[h].op != "aten.add.Tensor" || !matches!(kinds[h], Kind::Plain) {
+            continue;
+        }
+        let two_tensors = arity(&nodes[h]) == 2
+            && value_of(arg_at(&nodes[h], 0, "self")).is_some()
+            && value_of(arg_at(&nodes[h], 1, "other")).is_some();
+        if !two_tensors {
+            refusals.push(format!("residual add node {h}: not add(tensor, tensor) without alpha"));
+            continue;
+        }
+        let both_f32_host = [arg_at(&nodes[h], 0, "self"), arg_at(&nodes[h], 1, "other")]
+            .into_iter()
+            .all(|a| matches!(value_of(a).and_then(|r| trace.meta_of(r)),
+                Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu")));
+        if !both_f32_host {
+            refusals.push(format!("residual add node {h}: an operand is not float32 on the host"));
+            continue;
+        }
+        kinds[h] = Kind::ViewOnly;
+        view_only += 1;
+        fast_adds += 1;
+    }
+    Plan { kinds, refusals, fused, fused_silu_mul, view_only, fast_adds, maybe_noop_to }
+}
+
+struct FoundSilu {
+    plan: SiluMul,
+    last: usize,
+}
+
+fn match_silu_mul(
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    sl: usize,
+) -> Result<FoundSilu, String> {
+    let nodes = &trace.nodes;
+    if returned[sl] {
+        return Err(format!("the trace returns the result of node {sl}"));
+    }
+    let m = match consumers[sl].as_slice() {
+        [one] if nodes[*one].op == "aten.mul.Tensor" => *one,
+        [one] => return Err(format!("node {sl} is read by {} ({one}), not aten.mul.Tensor", nodes[*one].op)),
+        many => return Err(format!("node {sl} is read by {} nodes, not one aten.mul.Tensor", many.len())),
+    };
+    if !matches!(kinds[m], Kind::Plain) || arity(&nodes[m]) != 2 {
+        return Err(format!("product node {m} is already folded or has more than two operands"));
+    }
+    let gate = value_of(arg_at(&nodes[sl], 0, "self")).ok_or("silu has no tensor operand")?;
+    let (a, b) = (arg_at(&nodes[m], 0, "self"), arg_at(&nodes[m], 1, "other"));
+    let (up, silu_first) = if node_of(a) == Some(sl) {
+        (value_of(b), true)
+    } else if node_of(b) == Some(sl) {
+        (value_of(a), false)
+    } else {
+        (None, true)
+    };
+    let up = up.ok_or_else(|| format!("product node {m} does not multiply the silu by a tensor"))?;
+    if up == (Ref::Node { node: sl, output: 0 }) {
+        return Err(format!("product node {m} multiplies the silu by itself"));
+    }
+    for (name, reference) in [("gate", gate), ("up", up)] {
+        match trace.meta_of(reference) {
+            Some(meta) if meta.dtype == TorchDType::Float32 && meta.device.starts_with("cpu") => {}
+            Some(meta) => {
+                return Err(format!(
+                    "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",
+                    meta.dtype.name(),
+                    meta.device
+                ))
+            }
+            None => return Err(format!("the {name} is not a recorded tensor")),
+        }
+    }
+    match (trace.meta_of(gate), trace.meta_of(up)) {
+        (Some(g), Some(u)) if g.shape != u.shape => {
+            return Err(format!("the gate {:?} and the up {:?} differ in shape", g.shape, u.shape))
+        }
+        _ => {}
+    }
+    Ok(FoundSilu { plan: SiluMul { silu: sl, gate, up, silu_first }, last: m })
 }
 
 struct Found {
@@ -2625,6 +2844,7 @@ fn match_rms_norm(
 static REPLAY_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_VIEW_ONLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_RMS_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_SILU_MUL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -2656,6 +2876,7 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("dispatched", take(&REPLAY_DISPATCHES))?;
     out.set_item("view_only", take(&REPLAY_VIEW_ONLY))?;
     out.set_item("fused_rms_norm", take(&REPLAY_FUSED_RMS_NORM))?;
+    out.set_item("fused_silu_mul", take(&REPLAY_FUSED_SILU_MUL))?;
     out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
     let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
     out.set_item("fallback_reasons", PyList::new(py, reasons.iter())?)?;
@@ -2708,12 +2929,15 @@ impl PyCaptureTrace {
         let out = PyDict::new(py);
         out.set_item("nodes", self.nodes.len())?;
         out.set_item("fused_rms_norm", plan.fused)?;
+        out.set_item("fused_silu_mul", plan.fused_silu_mul)?;
         out.set_item("folded_into_fused", folded)?;
         out.set_item("view_only", plan.view_only)?;
+        out.set_item("fast_residual_adds", plan.fast_adds)?;
+        out.set_item("maybe_noop_to", plan.maybe_noop_to)?;
         // Kernels a replay issues: every node, less the ones folded away. Of
         // those, `view_only` skip the dispatcher.
         out.set_item("issued", self.nodes.len() - folded)?;
-        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.view_only - plan.fused)?;
+        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.view_only - plan.fused - plan.fused_silu_mul)?;
         out.set_item("refusals", PyList::new(py, plan.refusals.iter())?)?;
         Ok(out)
     }
@@ -3162,6 +3386,27 @@ impl PyCaptureTrace {
                     };
                     env.nodes.push(slots);
                 }
+                Some(Kind::SiluMul(fused)) => {
+                    let started = REPLAY_PROFILE
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .then(std::time::Instant::now);
+                    let slots = match self.silu_mul_fused(py, &env, fused)? {
+                        Some(out) => {
+                            REPLAY_FUSED_SILU_MUL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(started) = started {
+                                profile_add("fused.silu_mul_f32", started);
+                            }
+                            vec![out]
+                        }
+                        None => {
+                            // The two operators, as recorded.
+                            let slots = self.exec_node(py, &env, fused.silu, false)?;
+                            env.nodes[fused.silu] = slots;
+                            self.exec_node(py, &env, index, false)?
+                        }
+                    };
+                    env.nodes.push(slots);
+                }
                 other => {
                     let slots = self.exec_node(py, &env, index, matches!(other, Some(Kind::ViewOnly)))?;
                     env.nodes.push(slots);
@@ -3276,6 +3521,29 @@ impl PyCaptureTrace {
             return Ok(None);
         };
         match crate::aten::rms_norm_f32_fused(py, &x, &weight, fused.eps, fused.weight_first)? {
+            Ok(out) => Ok(Some(out)),
+            Err(reason) => {
+                note_fallback(&reason);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The fused SiLU times up of `fused`, or `None` (reason kept) when this
+    /// call is not one the kernel takes.
+    fn silu_mul_fused(
+        &self,
+        py: Python<'_>,
+        env: &Env,
+        fused: &SiluMul,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let gate = env.get(py, fused.gate)?;
+        let up = env.get(py, fused.up)?;
+        let (Ok(gate), Ok(up)) = (gate.extract::<PyTensorBase>(), up.extract::<PyTensorBase>()) else {
+            note_fallback("an operand is not a tensor");
+            return Ok(None);
+        };
+        match crate::aten::silu_mul_f32_fused(py, &gate, &up, fused.silu_first)? {
             Ok(out) => Ok(Some(out)),
             Err(reason) => {
                 note_fallback(&reason);
