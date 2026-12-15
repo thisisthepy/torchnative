@@ -9279,6 +9279,20 @@ fn batched_matmul_in(lhs: &Tensor, rhs: &Tensor, acc: candle_core::DType) -> can
             }
         }
     }
+    // **Metal, half dtypes (issue #542)**: candle's own half GEMM, which
+    // accumulates in float32 like upstream's MPS matmul. Widening here
+    // allocated and filled a float32 copy of the weight on every call (an
+    // IOKit buffer allocation each), which is what made float16 decode on
+    // `mps` host-bound at twice float32's step time. The one caller narrows
+    // the result to the storage dtype, which is then a no-op.
+    if acc == candle_core::DType::F32
+        && matches!(lhs.dtype(), candle_core::DType::BF16 | candle_core::DType::F16)
+        && rhs.dtype() == lhs.dtype()
+        && lhs.device().is_metal()
+        && rhs.device().is_metal()
+    {
+        return batched_matmul(lhs, rhs);
+    }
     let l = widen_gemm_operand(lhs, acc)?;
     let r = widen_gemm_operand(rhs, acc)?;
     batched_matmul(&l, &r)
@@ -9528,6 +9542,20 @@ fn mm_default(
     reject_device_int_gemm(OP, tag, storage, lhs.tensor()?.device())?;
     let acc = gemm_accumulate_in(storage);
     let rhs_inner = rhs.tensor()?;
+    // **Metal, half dtypes (issue #542): candle's own half GEMM.** It
+    // accumulates in float32, as upstream's MPS `mm` does, and writes the half
+    // result directly, which saves the two widening kernels and the narrowing
+    // one. The sum order is the GEMM kernel's, so the result is within the
+    // dtype's tolerance of the widened path, not its bits.
+    if matches!(storage, candle_core::DType::F16 | candle_core::DType::BF16)
+        && lhs.tensor()?.device().is_metal()
+        && lhs.tensor()?.dtype() == storage
+        && rhs_inner.dtype() == storage
+    {
+        let out = gemm_with_layout_fallback(lhs.tensor()?, rhs_inner, gemm_multiply)
+            .map_err(|e| candle_err(OP, e))?;
+        return finish(py, out, tag);
+    }
     let out = gemm_in(lhs.tensor()?, rhs_inner, acc)
         .and_then(|p| p.fast_to(storage))
         .map_err(|e| candle_err(OP, e))?;
