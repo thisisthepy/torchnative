@@ -159,8 +159,12 @@ const LANES: usize = 8;
 /// The default weight size, in bytes streamed, from which a call is split
 /// across the pool. `k * n * 4`: 256 KiB is below SmolLM2-135M's smallest
 /// projection (`k/v_proj`, 192 x 576 x 4 = 442 KB), so every call of that
-/// model is split. Not measured; see the module docs.
+/// model is split. Not measured off Apple; see the module docs. On Apple
+/// arm64 it is 64 KiB, with `DEFAULT_SHARE_BYTES` (below).
+#[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
 pub const DEFAULT_THREAD_BYTES: usize = 256 * 1024;
+#[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+pub const DEFAULT_THREAD_BYTES: usize = 64 * 1024;
 
 /// The default weight size, in bytes, one thread of a split call is given at
 /// least. A call uses `min(threads, bytes / share)` participants, never fewer
@@ -168,12 +172,17 @@ pub const DEFAULT_THREAD_BYTES: usize = 256 * 1024;
 /// Apple arm64 it is 1 MiB (#464, M1, 4 performance + 4 efficiency cores,
 /// bench_skinny_mm per-step estimate at batch 1, Accelerate in brackets):
 /// 128 KiB 7.47 ms (6.39), 256 KiB 7.80 (6.50), 512 KiB 6.82 (6.39), 1 MiB
-/// 6.03, 6.19, 6.13 (6.69, 6.50, 6.32), 2 MiB 9.48, 9.28. Small calls split
-/// over fewer threads wait less for the slowest one.
+/// 6.03, 6.19, 6.13 (6.69, 6.50, 6.32), 2 MiB 9.48, 9.28. That bench reads
+/// each weight warm, one shape at a time. Inside a replayed decode step the
+/// weights arrive cold and a 1 MiB share leaves 120 of SmolLM2's 211 products
+/// on one core: the alone-window sweep (#505, M1, 4 threads, SmolLM2-135M
+/// float32 replay) put share 64 KiB / thread 64 KiB at 14.03 ms a step,
+/// about 7.5% under the 1 MiB / 256 KiB default; 8 threads (efficiency
+/// cores) was slower. So Apple arm64 defaults to 64 KiB for both.
 #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
 pub const DEFAULT_SHARE_BYTES: usize = 128 * 1024;
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-pub const DEFAULT_SHARE_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_SHARE_BYTES: usize = 64 * 1024;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static THREAD_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_BYTES);

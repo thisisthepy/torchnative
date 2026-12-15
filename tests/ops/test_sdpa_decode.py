@@ -693,17 +693,23 @@ def test_a_prefill_takes_row_tiles_and_each_row_equals_its_one_row_call():
     """#467: from `PREFILL_ROWS` query rows a call computes several rows of one
     head per pass over the cache (for speed), each row in the stated order, so
     every row still equals its one-row call bit for bit. 37 rows leave a tail
-    tile; 31 rows stay on the one-row path."""
+    tile; 31 rows of a head with its own key/value head stay on the one-row
+    path. The query heads that share a key/value head share tiles, decode
+    included (one row per head), so a grouped-query call takes
+    `ceil(n_rep * l / tile_rows)` tiles per (batch, key/value head)."""
     c = _counters()
     assert c["prefill_rows"] == 32, c
     assert c["tile_rows"] >= 2, c
     tiles = _prefill_rows_equal_one_row_calls((2, 3, 1, 37, 41, 24), "11ls", False, 70)
     per_head = -(-37 // c["tile_rows"])
-    assert tiles == 2 * 3 * per_head, (tiles, per_head)
+    assert tiles == 2 * -(-3 * 37 // c["tile_rows"]), (tiles, per_head)
     tiles = _prefill_rows_equal_one_row_calls((1, 2, 2, 37, 37, 19), None, True, 71)
     assert tiles == 2 * per_head, tiles
-    assert _prefill_rows_equal_one_row_calls((1, 2, 1, 31, 31, 16), "11ls", False, 72) == 0
-    print(f"    sdpa_decode: 37-row prefills took {c['tile_rows']}-row tiles, every row == its one-row call bit for bit; 31 rows took none")
+    assert _prefill_rows_equal_one_row_calls((1, 2, 2, 31, 31, 16), "11ls", False, 72) == 0
+    # Decode, nine query heads over three key/value heads: one tile per group.
+    tiles = _prefill_rows_equal_one_row_calls((1, 9, 3, 1, 144, 64), "11ls", False, 73)
+    assert tiles == 3 * -(-3 // c["tile_rows"]), tiles
+    print(f"    sdpa_decode: 37-row prefills and grouped-query decode took {c['tile_rows']}-row tiles, every row == its one-row call bit for bit; 31 rows of an ungrouped head took none")
 
 
 def test_one_vector_exp_serves_rows_and_tiles_and_a_masked_key_weighs_zero():
