@@ -146,6 +146,31 @@ def test_rms_norm_rope_and_silu_mul_are_fused_on_mps_and_agree():
     print(f"    mpscompile: rms_norm, rope, silu_mul fused on mps, max |diff| {worst:.2e}")
 
 
+def test_attention_read_as_transpose_contiguous_is_written_that_way_and_agrees():
+    """#536: a replayed prefill attention whose result is read only as
+    `transpose(1, 2).contiguous()` writes `[b, l, h, d]` itself, so the copy
+    has nothing to do; the values are eager's and the result is contiguous."""
+    torch = _need()
+    import torchnative.compile as C
+
+    class Attn(torch.nn.Module):
+        def forward(self, q, k, v):
+            o = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+            return o.transpose(1, 2).contiguous()
+
+    m = Attn()
+    C.attach_to_module(m, backend="replay")
+    torch.manual_seed(3)
+    q, k, v = (torch.randn(1, 4, 33, 64, device="mps") for _ in range(3))
+    with torch.no_grad():
+        want = Attn()(q, k, v).cpu()
+        outs = [m(q, k, v) for _ in range(3)]
+    for got in outs:
+        assert got.is_contiguous() and tuple(got.shape) == (1, 33, 4, 64), (got.shape, got.stride())
+        assert (got.cpu() - want).abs().max().item() < 1e-5
+    print("    mpscompile: attention read as transpose().contiguous() replays equal and contiguous")
+
+
 def test_an_mps_tensors_storage_is_a_handle_with_its_identity():
     torch = _need()
     x = torch.randn(4, 6, device="mps")

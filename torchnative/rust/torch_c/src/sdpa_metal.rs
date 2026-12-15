@@ -99,6 +99,15 @@ pub fn eligible(
     }
 }
 
+thread_local! {
+    /// Set by a replay just before an attention node whose result is read only
+    /// as `transpose(1, 2).contiguous()` (`capture.rs`, #536): the prefill
+    /// kernel then writes `[b, l, h, d]` and the result is its transposed
+    /// view, so that `contiguous` finds it contiguous and copies nothing.
+    /// Read and cleared by the next `attend`.
+    pub(crate) static OUT_BLHD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `softmax(scale * q k^T [+ causal]) v`, fused. Call only when `eligible`.
 pub fn attend(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: f32, is_causal: bool) -> Result<Tensor> {
     // `steel_attention` reads q, k and v through their batch/head/row strides
@@ -107,7 +116,9 @@ pub fn attend(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: 
     // rows dense and the batch stride to be `kv_heads * head_stride`. A
     // narrowed preallocated KV cache (`torchnative.kernels.kv_cache`, issue
     // #180) has exactly that layout, so it is read in place, not copied.
+    let blhd = OUT_BLHD.with(|c| c.replace(false));
     let decode = q.dims()[2] == 1;
+    let blhd = blhd && !decode;
     let q = if decode { q.contiguous()? } else { readable(q, false)? };
     let k = readable(k, decode)?;
     let v = readable(v, decode)?;
@@ -128,7 +139,12 @@ pub fn attend(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: 
             Some(if ok { m } else { m.contiguous()? })
         }
     };
-    q.apply_op3_no_bwd(&k, &v, &FusedSdpa { scale, is_causal, mask })
+    let out = q.apply_op3_no_bwd(&k, &v, &FusedSdpa { scale, is_causal, mask, blhd })?;
+    if blhd {
+        out.transpose(1, 2)
+    } else {
+        Ok(out)
+    }
 }
 
 fn readable(t: &Tensor, vector: bool) -> Result<Tensor> {
@@ -147,6 +163,8 @@ struct FusedSdpa {
     is_causal: bool,
     /// Additive, the query's dtype, offset 0, unit last stride (`attend`).
     mask: Option<Tensor>,
+    /// Write `[b, l, h, d]` (the output shape returned is that one).
+    blhd: bool,
 }
 
 impl CustomOp3 for FusedSdpa {
@@ -184,7 +202,8 @@ impl CustomOp3 for FusedSdpa {
             DType::BF16 => SdpaDType::BF16,
             other => candle_core::bail!("torchnative-metal-sdpa: unsupported dtype {other:?}"),
         };
-        let out_shape = q_l.shape().clone();
+        let qd = q_l.dims();
+        let out_shape: Shape = if self.blhd { (qd[0], qd[2], qd[1], qd[3]).into() } else { q_l.shape().clone() };
         let elem_count = out_shape.elem_count();
         let output = device.new_buffer(elem_count, q.dtype(), "torchnative-sdpa-out")?;
         let size = q.dtype().size_in_bytes();
@@ -212,7 +231,13 @@ impl CustomOp3 for FusedSdpa {
             )
             .map_err(candle_core::MetalError::from)?;
         } else {
-            let o_strides = Layout::contiguous(out_shape.clone()).stride().to_vec();
+            // Strides of the `[b, h, l, d]` the kernel indexes: into a
+            // `[b, l, h, d]` buffer when `blhd`.
+            let o_strides = if self.blhd {
+                vec![qd[2] * qd[1] * qd[3], qd[3], qd[1] * qd[3], 1]
+            } else {
+                Layout::contiguous(out_shape.clone()).stride().to_vec()
+            };
             // The mask's storage stays read-locked for the encode. Broadcast
             // axes (size 1) read with stride 0.
             let held = self.mask.as_ref().map(|m| (m.storage_and_layout(), m.dims().to_vec()));

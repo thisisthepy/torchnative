@@ -2391,6 +2391,9 @@ pub(crate) struct Plan {
     pub(crate) view_only: usize,
     /// Nodes that are another node's pure call repeated (`Kind::Same`).
     pub(crate) same: usize,
+    /// Attention nodes read only as `transpose(1, 2).contiguous()`: issued
+    /// with `sdpa_metal::OUT_BLHD` set, so the copy finds nothing to do.
+    pub(crate) blhd: Vec<bool>,
     /// Of `view_only`: residual adds (`add` read by an RMSNorm) run without the dispatcher.
     pub(crate) fast_adds: usize,
     /// Of `view_only`: `_to_copy` nodes that may be a no-op at run time.
@@ -2975,6 +2978,28 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         }
     }
 
+    // Attention read only as `transpose(1, 2).contiguous()` (#536: the
+    // `[b, h, l, d] -> [b, l, h, d]` copy after every layer's attention).
+    let mut blhd = vec![false; n];
+    for at in 0..n {
+        if !nodes[at].op.contains("scaled_dot_product") || returned[at] || written[at] {
+            continue;
+        }
+        let [t] = consumers[at].as_slice() else { continue };
+        let t = *t;
+        let reads_out0 = matches!(arg_at(&nodes[t], 0, "self"), Some(Arg::Value(Ref::Node { node, output: 0 })) if *node == at);
+        let swaps = nodes[t].op == "aten.transpose.int"
+            && matches!((int_arg(py, arg_at(&nodes[t], 1, "dim0")), int_arg(py, arg_at(&nodes[t], 2, "dim1"))), (Some(1), Some(2)) | (Some(2), Some(1)));
+        if !reads_out0 || !swaps || returned[t] || written[t] {
+            continue;
+        }
+        if let [c] = consumers[t].as_slice() {
+            if nodes[*c].op == "aten.contiguous.default" {
+                blhd[at] = true;
+            }
+        }
+    }
+
     // Views, and the nodes that are views for the replay's purposes.
     let mut view_only = 0usize;
     let mut maybe_noop_to = 0usize;
@@ -3051,7 +3076,7 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         view_only += 1;
         fast_adds += 1;
     }
-    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, gqa_sdpa, view_only, same, fast_adds, maybe_noop_to }
+    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, gqa_sdpa, view_only, same, blhd, fast_adds, maybe_noop_to }
 }
 
 /// The caches behind the attention at `at`, `Ok(None)` when neither operand is
@@ -4053,6 +4078,12 @@ impl PyCaptureTrace {
         let (mut held, mut held_peak) = (0usize, 0usize);
         for index in 0..self.nodes.len() {
             let kind = plan.map(|p| &p.kinds[index]);
+            #[cfg(target_vendor = "apple")]
+            let blhd = plan.is_some_and(|p| p.blhd[index]);
+            #[cfg(target_vendor = "apple")]
+            if blhd {
+                crate::sdpa_metal::OUT_BLHD.with(|c| c.set(true));
+            }
             match kind {
                 Some(Kind::Inner(_)) => env.nodes.push(Vec::new()),
                 Some(Kind::Alias(src)) => {
@@ -4144,6 +4175,12 @@ impl PyCaptureTrace {
                     let slots = self.exec_node(py, &env, index, matches!(other, Some(Kind::ViewOnly)))?;
                     env.nodes.push(slots);
                 }
+            }
+            // Not taken (an ineligible call): nothing may inherit the request.
+            // A stale flag would still give the right values, transposed strides.
+            #[cfg(target_vendor = "apple")]
+            if blhd {
+                crate::sdpa_metal::OUT_BLHD.with(|c| c.set(false));
             }
             held += 1;
             held_peak = held_peak.max(held);
