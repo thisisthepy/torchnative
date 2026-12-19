@@ -23,6 +23,15 @@ links = "tn_executorch"
 # as a path dependency it resolves in torch_c's lock and builds into
 # torch_c's own target directory, so no workspace and no new target dir.
 
+[features]
+# The Qualcomm (QNN) back end, issue #21: aarch64-linux-android only. Compiles
+# `../vendor/executorch_qnn` (scripts/vendor/vendor_qnn.py) into the runtime, so
+# ExecuTorch registers "QnnBackend" beside XNNPACK. It needs the Qualcomm AI
+# Runtime headers, named by TORCHNATIVE_QNN_HEADERS
+# (`scripts/vendor/fetch_upstream.py --only qnn` prints the directory). No SDK
+# library is linked: the back end loads libQnnHtp.so at run time.
+qnn = []
+
 [lib]
 path = "src/lib.rs"
 

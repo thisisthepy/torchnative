@@ -334,6 +334,22 @@ rec("opaque_absent", lambda: C._is_opaque_type_registered("tnpl.NotAType"))
 rec("opaque_enum_subclass", lambda: is_opaque_type(Color))
 rec("opaque_registered", opaque_cycle)
 
+lib.define('''
+        ml(
+            Tensor x,
+            int g,
+            Tensor? bias = None) -> Tensor
+        ''')
+
+
+def multiline_schema():
+    from torch._library import utils
+    schema = utils.lookup_op("tnpl::ml")._schema
+    return [utils.is_functional_schema(schema), [a.name for a in schema.arguments], len(schema.returns)]
+
+
+rec("multiline_schema", multiline_schema)
+
 if IS_SHIM:
     rec("shim_live", lambda: [list(p) for p in C._shim_python_kernels() if p[0].startswith("tnpl.")])
     rec("shim_armed", lambda: [k for k in C._shim_armed_python_kernels() if k.startswith("tnpl.")])
@@ -373,7 +389,7 @@ _AGREE = (
     "d_newer", "d_restored", "f_mode", "h_mode", "g_fake", "k_fake", "co_fake",
     "has_kernel", "has_kernel_enum", "any_kernel", "overload_method", "computed",
     "key_for_device", "opaque_enum", "opaque_absent", "opaque_enum_subclass",
-    "opaque_registered",
+    "opaque_registered", "multiline_schema",
 )
 
 
@@ -398,6 +414,18 @@ def test_upstream_answers_the_probe_without_raising():
     raised = {n: up[n] for n in _AGREE if "value" not in up[n]}
     assert not raised, f"upstream raised on {sorted(raised)}: {raised}"
     assert _value(up, "f_call") == [[3.0, 5.0], [7.0, 9.0]], up["f_call"]
+
+
+def test_a_schema_defined_over_several_lines_keeps_its_arguments_and_returns():
+    """`Library.define` with one argument per line (issue #496).
+
+    The shim used to fail its parse on the leading newline and hand back the
+    empty placeholder, so `is_functional_schema` was False and
+    `torch.library.register_autograd` refused the op.
+    """
+    want = [True, ["x", "g", "bias"], 1]
+    assert _value(_probe(False), "multiline_schema") == want, _probe(False)["multiline_schema"]
+    assert _value(_probe(True), "multiline_schema") == want, _probe(True)["multiline_schema"]
 
 
 def test_kernels_at_every_key_agree_with_upstream_through_torch_ops():

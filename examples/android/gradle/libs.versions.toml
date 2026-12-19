@@ -8,10 +8,12 @@ android-compileSdk = "36"
 android-minSdk = "26"
 android-targetSdk = "34"
 kotlin = "2.4.20-Beta2"
-# python-multiplatform's library and bindings plugin share one version. Keep it equal to the
-# toolchain plugin's DEFAULT_TYPEDPYTHON_GATE.
-python-multiplatform = "3.15.0-alpha03"
-toolchain = "1.0.0-alpha"
+# python-multiplatform's library and bindings plugin share one version: the one its develop
+# publishes (pythonVersion, plus -libraryVersionSuffix when not empty), which is 3.15.0 since
+# python-multiplatform #377. gradle.properties' typedpython.gate names the same version;
+# .github/scripts/examples_pin.py checks both in CI.
+python-multiplatform = "3.15.0"
+toolchain = "1.0.0"
 
 [libraries]
 python-multiplatform = { module = "org.thisisthepy:python-multiplatform", version.ref = "python-multiplatform" }

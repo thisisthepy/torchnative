@@ -1611,6 +1611,11 @@ pub fn aten_dispatch_entry(
     // below, before the native table. One relaxed load while nothing is armed.
     let cia = cia_armed(op);
     if cia {
+        if op == "aten.linear.default" {
+            if let Some(value) = linear_unobserved(py, &rest, kwargs)? {
+                return Ok(value);
+            }
+        }
         if let Some(value) = call_cia_body(py, "door", op, &rest, kwargs)? {
             return Ok(value);
         }
@@ -1783,6 +1788,86 @@ fn cia_armed(op: &str) -> bool {
     }
 }
 
+/// How many `aten.linear.default` calls `linear_unobserved` answered
+/// (`torch._C._shim_linear_unobserved_count()`).
+static LINEAR_UNOBSERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[pyfunction]
+#[pyo3(name = "_shim_linear_unobserved_count")]
+pub fn shim_linear_unobserved_count() -> u64 {
+    LINEAR_UNOBSERVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `aten.linear.default` with nothing observing: the ops its body emits, sent
+/// from here instead of from Python (issue #505).
+///
+/// `linear` has no kernel of its own, so every call ran `_cia_linear` in
+/// Python: the body, and one trip back through `_aten_dispatch` per emitted
+/// op. A decode step of SmolLM2-135M does that 211 times. When no mode, no
+/// functional tensor and no subclass argument can see the pieces (the same
+/// `observable` test `call_cia_body` hands the Python side), which pieces
+/// were emitted is not observable, only the result is; so the two commonest
+/// branches of the body are issued here, through the same entrance, in the
+/// same order, and autograd, devices and layouts are handled by that
+/// entrance exactly as when the body issued them:
+///
+///     no bias                 t, matmul
+///     bias, 2-D input         t, addmm
+///
+/// Every other case (a bias with another input rank, keyword arguments, a
+/// 0-D operand whose error the body words) answers `None` and takes the body.
+fn linear_unobserved(
+    py: Python<'_>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Option<Py<PyAny>>> {
+    if kwargs.is_some_and(|k| !k.is_empty()) || !(2..=3).contains(&args.len()) {
+        return Ok(None);
+    }
+    let observable = any_dispatch_mode_active(py)
+        || crate::functional::any_live()
+        || crate::functional::tls().active()
+        || !subclass_dispatch_targets(py, args, kwargs).is_empty();
+    if observable {
+        return Ok(None);
+    }
+    let input = args.get_item(0)?;
+    let weight = args.get_item(1)?;
+    let bias = if args.len() == 3 { Some(args.get_item(2)?) } else { None };
+    let bias = bias.filter(|b| !b.is_none());
+    let (Ok(input_t), Ok(weight_t)) = (input.extract::<PyTensorBase>(), weight.extract::<PyTensorBase>()) else {
+        return Ok(None);
+    };
+    let (input_rank, weight_rank) = (input_t.tensor()?.rank(), weight_t.tensor()?.rank());
+    if input_rank == 0 || weight_rank == 0 {
+        return Ok(None);
+    }
+    if bias.is_some() && input_rank != 2 {
+        return Ok(None);
+    }
+    let emit = |op: &str, operands: Vec<Bound<'_, PyAny>>| -> PyResult<Py<PyAny>> {
+        let mut items: Vec<Bound<'_, PyAny>> = Vec::with_capacity(operands.len() + 1);
+        items.push(PyString::new(py, op).into_any());
+        items.extend(operands);
+        aten_dispatch_entry(&PyTuple::new(py, items)?, None)
+    };
+    let weight_t = emit("aten.t.default", vec![weight])?.into_bound(py);
+    let out = match bias {
+        Some(bias) => emit("aten.addmm.default", vec![bias, input, weight_t])?,
+        None => emit("aten.matmul.default", vec![input, weight_t])?,
+    };
+    LINEAR_UNOBSERVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(out))
+}
+
+/// Is `op` one of `_aten_all_implemented()`: the set bootstrap.py's
+/// `_install_cia` calls `native`.
+fn has_native_kernel(op: &str) -> bool {
+    static NATIVE: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    NATIVE.get_or_init(|| all_implemented().into_iter().collect()).contains(op)
+}
+
 /// Hand an armed op to `torch._C._shim_cia_dispatch(phase, op, observable,
 /// *args, **kwargs)`. `observable` says whether anything below this point
 /// could see the ops a body emits (a dispatch mode, a functional tensor, a
@@ -1821,6 +1906,15 @@ fn call_cia_body(
         || crate::functional::any_live()
         || crate::functional::tls().active()
         || !subclass_dispatch_targets(py, args, kwargs).is_empty();
+    // The hook's own answers for an op with a native kernel, given here
+    // without the call. At the door it is not decomposed when nothing can
+    // observe it, whatever the hook's other conditions say (they only add
+    // reasons to decline); at the backend it never is, its kernel runs. Every
+    // eager `matmul` came through the hook twice to be told so, 2.4
+    // microseconds a call (#505).
+    if has_native_kernel(op) && (phase == "backend" || (phase == "door" && !observable)) {
+        return Ok(None);
+    }
     let mut items: Vec<Bound<'_, PyAny>> = Vec::with_capacity(args.len() + 3);
     items.push(PyString::new(py, phase).into_any());
     items.push(PyString::new(py, op).into_any());
@@ -3579,6 +3673,9 @@ fn meta_dispatch(
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     let inputs = meta_operands(args, kwargs);
+    if let Some(out) = meta_channels_last(py, op, args, kwargs, &inputs)? {
+        return Ok(out);
+    }
     match meta_stride_rule(op) {
         MetaStrideRule::OwnLayout | MetaStrideRule::AlwaysContiguous => {
             meta_table(py, op, args, kwargs)
@@ -3834,6 +3931,85 @@ fn meta_operands(
         }
     }
     out
+}
+
+/// `clone`, `_to_copy` and `empty_like` on meta with
+/// `memory_format=channels_last` (rank 4) or `channels_last_3d` (rank 5).
+///
+/// Issue #443: XNNPACK's `ChannelsLastTaggedReshapePass` asks for these on
+/// fake tensors while it lowers a rank-4 mean, and the meta arms refused any
+/// format but preserve/contiguous. The answer is upstream's
+/// `get_channels_last_strides_2d/3d` of the result's shape
+/// (`layout::channels_last`), measured against 2.13.0 in
+/// `tests/ops/test_metastride.py`, and a wrong rank raises upstream's own
+/// `RuntimeError`. Returns `None` for every other call, which goes on to
+/// `meta_stride_rule` unchanged. The dense side still refuses the request by
+/// name (`reject_memory_format`): a dense tensor here has no caller-chosen
+/// stride.
+fn meta_channels_last(
+    py: Python<'_>,
+    op: &str,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+    inputs: &[(Vec<usize>, Vec<usize>)],
+) -> PyResult<Option<Py<PyAny>>> {
+    if !matches!(op, "aten.clone.default" | "aten._to_copy.default" | "aten.empty_like.default") {
+        return Ok(None);
+    }
+    let Some(kwargs) = kwargs else { return Ok(None) };
+    let Some(value) = kwargs.get_item("memory_format")? else { return Ok(None) };
+    if value.is_none() {
+        return Ok(None);
+    }
+    let name = memory_format_name(&value);
+    let rank = match name.rsplit('.').next().unwrap_or(&name) {
+        "channels_last" => 4,
+        "channels_last_3d" => 5,
+        _ => return Ok(None),
+    };
+    let fmt = if rank == 4 { "channels_last" } else { "channels_last_3d" };
+    let [(shape, _)] = inputs else {
+        return Err(not_implemented(format!(
+            "torch._C shim: {op} on meta with memory_format={fmt} has {} tensor operands; \
+             it takes exactly one (docs/graph/STRIDE.md \u{a7}3)",
+            inputs.len()
+        )));
+    };
+    if shape.len() != rank {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "required rank {rank} tensor to use {fmt} format"
+        )));
+    }
+    // The arm builds the result contiguous; the request is taken out so the
+    // arm's own argument check does not see a format it does not lay out.
+    let plain = kwargs.copy()?;
+    plain.del_item("memory_format")?;
+    let out = meta_table(py, op, args, Some(&plain))?;
+    let bound = out.bind(py);
+    let Ok(tensor) = bound.cast::<PyTensorBase>() else {
+        return Err(not_implemented(format!(
+            "torch._C shim: {op} on meta returned something that is not a tensor, \
+             so its layout cannot be given (docs/graph/STRIDE.md \u{a7}3)"
+        )));
+    };
+    if !tensor.borrow().is_meta_repr() {
+        return Err(not_implemented(format!(
+            "torch._C shim: {op} of a meta tensor onto a dense device with \
+             memory_format={fmt}: a dense tensor here cannot be built with a \
+             caller-chosen stride (docs/graph/STRIDE.md \u{a7}3)"
+        )));
+    }
+    let dims = tensor.borrow().dims().to_vec();
+    let stride = crate::layout::channels_last(&dims).ok_or_else(|| {
+        not_implemented(format!(
+            "torch._C shim: {op}: no channels-last order for rank {}",
+            dims.len()
+        ))
+    })?;
+    if stride != tensor.borrow().layout_stride()? {
+        tensor.borrow_mut().relay_fresh_meta(stride)?;
+    }
+    Ok(Some(out))
 }
 
 /// Give an elementwise arm's output the layout upstream gives it.
@@ -4277,6 +4453,44 @@ fn meta_table(
         | "aten.fill_.Scalar" => {
             let receiver = tensor_receiver(op, args, kwargs)?;
             Ok(receiver.into_any().unbind())
+        }
+        // `aten::index_put_` and `index_put` (issue #21). Upstream's meta
+        // registrations (`torch/_meta_registrations.py`: `meta_index_put_`
+        // returns `self`, `meta_index_put` returns `empty_like(self)`) read
+        // neither the indices nor the values, so neither does this. A
+        // static-shape `torch.export` of a module that writes into a buffer
+        // reaches it: transformers' `StaticCache.update` calls `index_copy_`,
+        // which upstream decomposes to `index_put_`, and with concrete shapes
+        // the fake tensor mode runs the kernel on meta tensors (with a
+        // symbolic dimension it never did, which is why the KV cache program
+        // of `.to(device.npu)` exported before this arm existed).
+        "aten.index_put_.default" => {
+            let receiver = tensor_receiver(op, args, kwargs)?;
+            Ok(receiver.into_any().unbind())
+        }
+        "aten.index_put.default" => {
+            let input = tensor_arg(op, args, kwargs, 0, "self")?;
+            meta_result(py, input.dims().to_vec(), input.tag())
+        }
+        // `aten::_safe_softmax(self, dim, dtype=None)` (issue #21): the input's
+        // shape, in `dtype` when one is given. The Qualcomm partitioner asks
+        // exir to keep this operator undecomposed, and exir then runs it on
+        // fake tensors through its `EDGE_DO_NOT_DECOMP` twin, which lands
+        // here. The dimension is checked and a non-floating result refused
+        // with the dense kernel's words (`safe_softmax_default`).
+        "aten._safe_softmax.default" => {
+            let input = tensor_arg(op, args, kwargs, 0, "self")?;
+            let dim_raw = dim_arg(args, kwargs, 1, "dim")?.ok_or_else(|| missing(op, "dim"))?;
+            let tag = dtype_arg(args, kwargs, 2, "dtype")?.unwrap_or_else(|| input.tag());
+            if !tag.is_floating_point() {
+                return Err(not_implemented(format!(
+                    "\"softmax_lastdim_kernel_impl\" not implemented for '{}'",
+                    scalar_type_name(tag)
+                )));
+            }
+            let dims = input.dims().to_vec();
+            normalise_dim(op, dim_raw, dims.len())?;
+            meta_result(py, dims, tag)
         }
         // `aten::as_strided_`: a layout change and nothing else, so the meta
         // arm is the dense kernel itself. `restride_in_place` matches
@@ -9065,6 +9279,20 @@ fn batched_matmul_in(lhs: &Tensor, rhs: &Tensor, acc: candle_core::DType) -> can
             }
         }
     }
+    // **Metal, half dtypes (issue #542)**: candle's own half GEMM, which
+    // accumulates in float32 like upstream's MPS matmul. Widening here
+    // allocated and filled a float32 copy of the weight on every call (an
+    // IOKit buffer allocation each), which is what made float16 decode on
+    // `mps` host-bound at twice float32's step time. The one caller narrows
+    // the result to the storage dtype, which is then a no-op.
+    if acc == candle_core::DType::F32
+        && matches!(lhs.dtype(), candle_core::DType::BF16 | candle_core::DType::F16)
+        && rhs.dtype() == lhs.dtype()
+        && lhs.device().is_metal()
+        && rhs.device().is_metal()
+    {
+        return batched_matmul(lhs, rhs);
+    }
     let l = widen_gemm_operand(lhs, acc)?;
     let r = widen_gemm_operand(rhs, acc)?;
     batched_matmul(&l, &r)
@@ -9314,6 +9542,20 @@ fn mm_default(
     reject_device_int_gemm(OP, tag, storage, lhs.tensor()?.device())?;
     let acc = gemm_accumulate_in(storage);
     let rhs_inner = rhs.tensor()?;
+    // **Metal, half dtypes (issue #542): candle's own half GEMM.** It
+    // accumulates in float32, as upstream's MPS `mm` does, and writes the half
+    // result directly, which saves the two widening kernels and the narrowing
+    // one. The sum order is the GEMM kernel's, so the result is within the
+    // dtype's tolerance of the widened path, not its bits.
+    if matches!(storage, candle_core::DType::F16 | candle_core::DType::BF16)
+        && lhs.tensor()?.device().is_metal()
+        && lhs.tensor()?.dtype() == storage
+        && rhs_inner.dtype() == storage
+    {
+        let out = gemm_with_layout_fallback(lhs.tensor()?, rhs_inner, gemm_multiply)
+            .map_err(|e| candle_err(OP, e))?;
+        return finish(py, out, tag);
+    }
     let out = gemm_in(lhs.tensor()?, rhs_inner, acc)
         .and_then(|p| p.fast_to(storage))
         .map_err(|e| candle_err(OP, e))?;
@@ -10296,10 +10538,14 @@ fn sdpa_flash_cpu(
     #[cfg(target_vendor = "apple")]
     if !crate::flash::reference_enabled() {
         let (q0, k0, v0) = (query.tensor()?, key.tensor()?, value.tensor()?);
-        if crate::sdpa_metal::eligible(q0, k0, v0, attn_mask.is_some(), is_causal) {
+        let mask0 = match attn_mask.as_ref() {
+            Some(mask) => Some(mask.tensor()?),
+            None => None,
+        };
+        if crate::sdpa_metal::eligible(q0, k0, v0, mask0, is_causal) {
             let dims = q0.dims().to_vec();
             let scale = scale.unwrap_or_else(|| 1.0 / (dims[3] as f64).sqrt());
-            let out = crate::sdpa_metal::attend(q0, k0, v0, scale as f32, is_causal)
+            let out = crate::sdpa_metal::attend(q0, k0, v0, mask0, scale as f32, is_causal)
                 .map_err(|e| candle_err(OP, e))?;
             // Not computed (see `sdpa_metal`): a meta tensor of upstream's
             // shape and dtype, so a reader is refused rather than misinformed.
@@ -10350,12 +10596,50 @@ fn sdpa_flash_cpu(
 
     let widen = |t: &Tensor| t.fast_to(acc).and_then(|t| t.contiguous());
     let q = widen(query.tensor()?).map_err(|e| candle_err(OP, e))?;
-    let k = repeat_kv_heads(OP, &widen(key.tensor()?).map_err(|e| candle_err(OP, e))?, q.dims()[1])?;
-    let v = repeat_kv_heads(
-        OP,
-        &widen(value.tensor()?).map_err(|e| candle_err(OP, e))?,
-        q.dims()[1],
-    )?;
+    let k_wide = widen(key.tensor()?).map_err(|e| candle_err(OP, e))?;
+    let v_wide = widen(value.tensor()?).map_err(|e| candle_err(OP, e))?;
+
+    // The same decode kernel for `bfloat16` and `float16` (issue #510): the
+    // general path below also computes in `float32` and narrows the result, so
+    // the widened operands are this kernel's input as they are, and what it
+    // saves is the repeated key and value heads and the seven tensor ops. On
+    // an x86-64 runner the general path cost 154 microseconds a call at the
+    // decode shape of SmolLM2-135M in bfloat16 against under 27 for float32
+    // (LogitAI/Gemstone run 49083974398), 30 calls a token. A mask is taken
+    // when it is `float32` or the query's dtype, the two upstream accepts.
+    if storage != acc && acc == candle_core::DType::F32 && !crate::flash::reference_enabled() {
+        let mask_wide = match attn_mask.as_ref() {
+            Some(mask) => {
+                let m = mask.tensor()?;
+                if m.dtype() == acc || m.dtype() == storage {
+                    Some(Some(widen(m).map_err(|e| candle_err(OP, e))?))
+                } else {
+                    None
+                }
+            }
+            None => Some(None),
+        };
+        if let Some(mask_wide) = mask_wide {
+            let scale0 = scale.unwrap_or_else(|| 1.0 / (q.dims()[3].max(1) as f64).sqrt());
+            if let Some(attended) =
+                crate::sdpa_decode::try_attend(&q, &k_wide, &v_wide, mask_wide.as_ref(), scale0, is_causal)
+            {
+                let q0 = query.tensor()?;
+                let (out, logsumexp) = attended
+                    .and_then(|(out, logsumexp)| Ok((out.fast_to(storage)?, logsumexp)))
+                    .and_then(|(out, logsumexp)| relay_flash_layout(out, logsumexp, q0))
+                    .map_err(|e| candle_err(OP, e))?;
+                let pair = [
+                    crate::tensor::promote(py, finish(py, out, tag)?)?,
+                    crate::tensor::promote(py, finish(py, logsumexp, acc_tag)?)?,
+                ];
+                return Ok(PyTuple::new(py, pair)?.into_any().unbind());
+            }
+        }
+    }
+
+    let k = repeat_kv_heads(OP, &k_wide, q.dims()[1])?;
+    let v = repeat_kv_heads(OP, &v_wide, q.dims()[1])?;
 
     let head_dim = q.dims()[3];
     let scale = scale.unwrap_or_else(|| 1.0 / (head_dim as f64).sqrt());
@@ -11259,6 +11543,420 @@ fn rsqrt_default(
         .and_then(|t| t.recip())
         .map_err(|err| candle_err(OP, err))?;
     finish(py, tensor, tag)
+}
+
+/// RMSNorm over the last axis as one kernel (issue #536): the six recorded
+/// operators `pow(x, 2)`, `mean(-1, keepdim)`, `add(eps)`, `rsqrt`, `mul(x, r)`,
+/// `mul(weight, y)` for a `float32` host tensor, issued by the replay as one
+/// call instead of six trips through `aten_dispatch`.
+///
+/// **Bit-equal to the six by construction, not by tolerance.** Each step below
+/// is the body of the kernel the unfused op runs, with the same candle calls in
+/// the same order and the same constants: `pow` by two is `t.mul(t)`
+/// (`pow_square_fast_path`), the mean is `sum_or_mean`'s `mean_keepdim`, the
+/// epsilon is built as `arith_scalar` builds it (`float_narrower`,
+/// `scalar_operand_narrower`, `host_const`), `rsqrt` is `sqrt` then `recip`
+/// (`rsqrt_default`) and the two products are `broadcast_mul` (`arith_tensor`).
+/// What is saved is the dispatch around them (argument tuples, device scans,
+/// result wrappers, hooks), not any arithmetic.
+///
+/// The answer is `Ok(Err(reason))` for a call this kernel does not take, and
+/// the replay then runs the six unfused operators; the reason is named in the
+/// trace's fusion report. Refused: grad mode on (the six ops would be marked on
+/// the autograd graph), a non-`float32` or non-host or non-dense or
+/// non-contiguous operand (the unfused path has dtype promotion and stride
+/// rules of its own), a zero-rank input.
+pub(crate) fn rms_norm_f32_fused(
+    py: Python<'_>,
+    x: &PyTensorBase,
+    weight: &PyTensorBase,
+    eps: f64,
+    weight_first: bool,
+) -> PyResult<Result<Py<PyAny>, String>> {
+    const OP: &str = "aten.mul.Tensor (fused RMSNorm)";
+    if crate::tensor::grad_enabled_flag() {
+        return Ok(Err("grad mode is on".to_owned()));
+    }
+    for (name, t) in [("input", x), ("weight", weight)] {
+        if t.tag() != TorchDType::Float32 {
+            return Ok(Err(format!("the {name} is torch.{}, not float32", t.tag().name())));
+        }
+    }
+    let (xt, wt) = match (x.tensor(), weight.tensor()) {
+        (Ok(xt), Ok(wt)) => (xt, wt),
+        _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
+    };
+    #[cfg(target_vendor = "apple")]
+    if xt.device().is_metal() {
+        return match crate::fused_metal::rms_norm(&xt, &wt, eps) {
+            Err(why) => Ok(Err(why)),
+            Ok(done) => {
+                let out = done.map_err(|e| candle_err("crate::fused_metal::rms_norm (fused, Metal)", e))?;
+                Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+            }
+        };
+    }
+    if !xt.device().is_cpu() || !wt.device().is_cpu() {
+        return Ok(Err("an operand is not on the host".to_owned()));
+    }
+    if xt.dtype() != candle_core::DType::F32 || wt.dtype() != candle_core::DType::F32 {
+        return Ok(Err("an operand is not stored as f32".to_owned()));
+    }
+    if !xt.is_contiguous() || !wt.is_contiguous() {
+        return Ok(Err("an operand is not contiguous".to_owned()));
+    }
+    let rank = xt.rank();
+    if rank == 0 || xt.elem_count() == 0 {
+        return Ok(Err("the input has no last axis or no elements".to_owned()));
+    }
+    let storage = candle_core::DType::F32;
+    let err = |e| candle_err(OP, e);
+    let squared = xt.mul(xt).map_err(err)?;
+    let mean = squared
+        .fast_to(storage)
+        .and_then(|t| t.mean_keepdim(vec![rank - 1]))
+        .and_then(|t| t.fast_to(storage))
+        .map_err(err)?;
+    let tag = TorchDType::Float32;
+    let narrow = float_narrower(tag);
+    let narrow_other = scalar_operand_narrower(tag, mean.device());
+    let scaled = narrow(narrow_other(eps) * narrow(1.0));
+    let epsilon = host_const(scaled, &[storage, storage], mean.device()).map_err(err)?;
+    let shifted = apply_arith(OP, Arith::Add, &mean.fast_to(storage).map_err(err)?, &epsilon)?
+        .fast_to(storage)
+        .map_err(err)?;
+    let inverse = shifted
+        .fast_to(storage)
+        .and_then(|t| t.sqrt())
+        .and_then(|t| t.recip())
+        .map_err(err)?;
+    let scaled_x = apply_arith(OP, Arith::Mul, &xt.fast_to(storage).map_err(err)?, &inverse)?
+        .fast_to(storage)
+        .map_err(err)?;
+    let out = if weight_first {
+        apply_arith(OP, Arith::Mul, &wt.fast_to(storage).map_err(err)?, &scaled_x)?
+    } else {
+        apply_arith(OP, Arith::Mul, &scaled_x, &wt.fast_to(storage).map_err(err)?)?
+    }
+    .fast_to(storage)
+    .map_err(err)?;
+    let out = finish(py, out, tag)?;
+    Ok(Ok(crate::tensor::promote(py, out)?))
+}
+
+/// SiLU times up projection as one kernel (issue #536): the recorded
+/// `silu(gate)` and `mul(silu, up)` (either operand order) for two `float32`
+/// host tensors, issued by the replay as one call. The steps are the bodies of
+/// the two kernels it replaces, with the same candle calls in the same order:
+/// `silu_default` (`silu`, in `f32`) and `arith_tensor`'s `Mul` for `f32`
+/// operands (`broadcast_mul`, one rounding). Nothing is computed differently;
+/// what is saved is the second trip through `aten_dispatch` and the
+/// intermediate's wrapper.
+///
+/// `Ok(Err(reason))` is a call this kernel does not take (the replay then runs
+/// the two operators): grad mode on, a non-`float32`, non-host, non-dense
+/// operand, or two operands of different shapes (broadcasting has rules of its
+/// own in the unfused op).
+pub(crate) fn silu_mul_f32_fused(
+    py: Python<'_>,
+    gate: &PyTensorBase,
+    up: &PyTensorBase,
+    silu_first: bool,
+) -> PyResult<Result<Py<PyAny>, String>> {
+    const OP: &str = "aten.mul.Tensor (fused SiLU times up)";
+    if crate::tensor::grad_enabled_flag() {
+        return Ok(Err("grad mode is on".to_owned()));
+    }
+    for (name, t) in [("gate", gate), ("up", up)] {
+        if t.tag() != TorchDType::Float32 {
+            return Ok(Err(format!("the {name} is torch.{}, not float32", t.tag().name())));
+        }
+    }
+    let (gt, ut) = match (gate.tensor(), up.tensor()) {
+        (Ok(gt), Ok(ut)) => (gt, ut),
+        _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
+    };
+    #[cfg(target_vendor = "apple")]
+    if gt.device().is_metal() {
+        return match crate::fused_metal::silu_mul(&gt, &ut) {
+            Err(why) => Ok(Err(why)),
+            Ok(done) => {
+                let out = done.map_err(|e| candle_err("crate::fused_metal::silu_mul (fused, Metal)", e))?;
+                Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+            }
+        };
+    }
+    if !gt.device().is_cpu() || !ut.device().is_cpu() {
+        return Ok(Err("an operand is not on the host".to_owned()));
+    }
+    if gt.dtype() != candle_core::DType::F32 || ut.dtype() != candle_core::DType::F32 {
+        return Ok(Err("an operand is not stored as f32".to_owned()));
+    }
+    if gt.dims() != ut.dims() {
+        return Ok(Err("the operands differ in shape".to_owned()));
+    }
+    let storage = candle_core::DType::F32;
+    let err = |e| candle_err(OP, e);
+    let activated = gt
+        .fast_to(storage)
+        .and_then(|t| t.silu())
+        .and_then(|t| t.fast_to(storage))
+        .map_err(err)?;
+    let out = if silu_first {
+        apply_arith(OP, Arith::Mul, &activated.fast_to(storage).map_err(err)?, &ut.fast_to(storage).map_err(err)?)?
+    } else {
+        apply_arith(OP, Arith::Mul, &ut.fast_to(storage).map_err(err)?, &activated.fast_to(storage).map_err(err)?)?
+    }
+    .fast_to(storage)
+    .map_err(err)?;
+    let out = finish(py, out, TorchDType::Float32)?;
+    Ok(Ok(crate::tensor::promote(py, out)?))
+}
+
+/// `x * cos + cat([-x2, x1], -1) * sin` (rotary position embedding, `x1`/`x2`
+/// the two halves of the last dim) as one host pass over `float32`, bit-equal
+/// to the five eager operators: every element is the same two products and one
+/// sum, each rounded once, and negation is exact (operand order does not matter:
+/// float multiplication and addition are commutative, bit for bit). `x` is 4-D
+/// with any strides but a unit last stride; `cos`/`sin` are 4-D and broadcast
+/// to `x` (a dim of size 1 reads index 0). Anything else is `Err(reason)`.
+pub(crate) fn rope_f32_fused(
+    py: Python<'_>,
+    x: &PyTensorBase,
+    cos: &PyTensorBase,
+    sin: &PyTensorBase,
+) -> PyResult<Result<Py<PyAny>, String>> {
+    use candle_core::{CpuStorage, Storage};
+    if crate::tensor::grad_enabled_flag() {
+        return Ok(Err("grad mode is on".to_owned()));
+    }
+    for (name, t) in [("x", x), ("cos", cos), ("sin", sin)] {
+        if t.tag() != TorchDType::Float32 {
+            return Ok(Err(format!("the {name} is torch.{}, not float32", t.tag().name())));
+        }
+    }
+    let (xt, ct, st) = match (x.tensor(), cos.tensor(), sin.tensor()) {
+        (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+        _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
+    };
+    #[cfg(target_vendor = "apple")]
+    if xt.device().is_metal() {
+        return match crate::fused_metal::rope(&xt, &ct, &st) {
+            Err(why) => Ok(Err(why)),
+            Ok(done) => {
+                let out = done.map_err(|e| candle_err("crate::fused_metal::rope (fused, Metal)", e))?;
+                Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+            }
+        };
+    }
+    let dims = xt.dims().to_vec();
+    if dims.len() != 4 || ct.dims().len() != 4 || st.dims().len() != 4 {
+        return Ok(Err("an operand is not 4-D".to_owned()));
+    }
+    let d = dims[3];
+    if d % 2 != 0 || d == 0 {
+        return Ok(Err(format!("the last dim {d} is not even")));
+    }
+    for (name, t) in [("cos", &ct), ("sin", &st)] {
+        for (k, (&have, &want)) in t.dims().iter().zip(dims.iter()).enumerate() {
+            if have != want && (have != 1 || k == 3) {
+                return Ok(Err(format!("the {name} {:?} does not broadcast to {:?}", t.dims(), dims)));
+            }
+        }
+    }
+    let (xg, xl) = xt.storage_and_layout();
+    let (cg, cl) = ct.storage_and_layout();
+    let (sg, sl) = st.storage_and_layout();
+    fn get(g: &Storage) -> Option<&[f32]> {
+        match g {
+            Storage::Cpu(CpuStorage::F32(data)) => Some(data.as_slice()),
+            _ => None,
+        }
+    }
+    let (Some(xd), Some(cd), Some(sd)) = (get(&xg), get(&cg), get(&sg)) else {
+        return Ok(Err("an operand is not float32 host storage".to_owned()));
+    };
+    let strides = |l: &candle_core::Layout, t_dims: &[usize]| -> [usize; 4] {
+        let s = l.stride();
+        let mut out = [0usize; 4];
+        for k in 0..4 {
+            out[k] = if t_dims[k] == 1 { 0 } else { s[k] };
+        }
+        out
+    };
+    let (xs, cs, ss) = (strides(xl, &dims), strides(cl, ct.dims()), strides(sl, st.dims()));
+    if xs[3] != 1 || cs[3] != 1 || ss[3] != 1 {
+        return Ok(Err("an operand's last dim is not unit-stride".to_owned()));
+    }
+    let (xo, co, so) = (xl.start_offset(), cl.start_offset(), sl.start_offset());
+    let half = d / 2;
+    let n: usize = dims.iter().product();
+    let mut out = vec![0f32; n];
+    let mut w = 0usize;
+    for b in 0..dims[0] {
+        for h in 0..dims[1] {
+            for s in 0..dims[2] {
+                let xb = xo + b * xs[0] + h * xs[1] + s * xs[2];
+                let cb = co + b * cs[0] + h * cs[1] + s * cs[2];
+                let sb = so + b * ss[0] + h * ss[1] + s * ss[2];
+                let (Some(row), Some(c), Some(sn)) = (xd.get(xb..xb + d), cd.get(cb..cb + d), sd.get(sb..sb + d)) else {
+                    return Ok(Err("an operand's layout runs past its storage".to_owned()));
+                };
+                let dst = &mut out[w..w + d];
+                for i in 0..half {
+                    dst[i] = row[i] * c[i] + (-row[i + half]) * sn[i];
+                }
+                for i in half..d {
+                    dst[i] = row[i] * c[i] + row[i - half] * sn[i];
+                }
+                w += d;
+            }
+        }
+    }
+    drop((xg, cg, sg));
+    let out = Tensor::from_vec(out, dims.as_slice(), &Device::Cpu).map_err(|e| candle_err("aten.add.Tensor (fused rotary embedding)", e))?;
+    let out = finish(py, out, TorchDType::Float32)?;
+    Ok(Ok(crate::tensor::promote(py, out)?))
+}
+
+/// Whether `aten._to_copy` with these arguments hands back exactly its input:
+/// the same dtype, the same device, no layout / pin_memory / memory-format
+/// request, and a contiguous source (a contiguous copy has the source's own
+/// layout, so the values and strides a reader sees are the same).
+fn to_copy_is_noop(
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+    input: &PyTensorBase,
+) -> bool {
+    if args.len() > 1 {
+        return false;
+    }
+    match dtype_arg(args, kwargs, 1, "dtype") {
+        Ok(None) => {}
+        Ok(Some(tag)) if tag == input.tag() => {}
+        _ => return false,
+    }
+    if let Some(kw) = kwargs {
+        for (name, value) in kw.iter() {
+            let name = name.extract::<String>().unwrap_or_default();
+            let ok = match name.as_str() {
+                "dtype" | "non_blocking" => true,
+                "layout" | "pin_memory" => value.is_none(),
+                "device" => {
+                    value.is_none()
+                        || PyDevice::coerce(&value)
+                            .map(|label| label.__str__() == input.device_label().__str__())
+                            .unwrap_or(false)
+                }
+                "memory_format" => value.is_none() || value.to_string().contains("preserve_format"),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    input.tensor().map(|t| t.is_contiguous()).unwrap_or(false)
+}
+
+/// A view operator of the replay without the dispatcher around it (issue
+/// #536). `aten.t`, `aten.view`, `aten.reshape` and `aten._unsafe_view` do no
+/// arithmetic: the kernel is a change of strides or shape over the same
+/// storage, and the rest of `aten_dispatch` (device scan, view bookkeeping,
+/// autograd marking, mutation notes, capture hook) has nothing to say about a
+/// host tensor with grad mode off. This runs the kernel itself and the exit
+/// promotion and nothing else.
+///
+/// `Ok(None)` is "not taken": the caller issues the node through
+/// `aten_dispatch` as before. Not taken: any other op, grad mode on, a first
+/// operand that is not a dense host tensor of a plain dtype.
+pub(crate) fn view_only_fast(
+    py: Python<'_>,
+    op: &str,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Option<Py<PyAny>>> {
+    if !matches!(
+        op,
+        "aten.t.default"
+            | "aten.view.default"
+            | "aten.reshape.default"
+            | "aten._unsafe_view.default"
+            | "aten.transpose.int"
+            | "aten.unsqueeze.default"
+            | "aten.slice.Tensor"
+            | "aten.select.int"
+            | "aten._to_copy.default"
+            | "aten.add.Tensor"
+    ) || crate::tensor::grad_enabled_flag()
+    {
+        return Ok(None);
+    }
+    let Some(first) = args.iter().next().or_else(|| {
+        kwargs.and_then(|k| k.get_item("self").ok().flatten())
+    }) else {
+        return Ok(None);
+    };
+    let Ok(input) = first.extract::<PyTensorBase>() else {
+        return Ok(None);
+    };
+    let plain_tag = matches!(
+        input.tag(),
+        TorchDType::Float32
+            | TorchDType::Float16
+            | TorchDType::BFloat16
+            | TorchDType::Float64
+            | TorchDType::Int64
+            | TorchDType::Int32
+    );
+    let host_dense = matches!(
+        input.repr(),
+        crate::tensor::Repr::Dense(inner) if inner.device().is_cpu()
+    );
+    if !plain_tag || !host_dense {
+        return Ok(None);
+    }
+    if op == "aten.add.Tensor" {
+        // The residual add: the add kernel itself (`add_tensor`), without the
+        // dispatcher, for two float32 host tensors and no `alpha`. Same kernel,
+        // same bits.
+        let second = optional(args, kwargs, 1, "other").ok().flatten();
+        let both_f32 = args.len() + kwargs.map_or(0, |k| k.len()) == 2
+            && input.tag() == TorchDType::Float32
+            && second.as_ref().and_then(|b| b.extract::<PyTensorBase>().ok()).is_some_and(|b| {
+                b.tag() == TorchDType::Float32
+                    && matches!(b.repr(), crate::tensor::Repr::Dense(inner) if inner.device().is_cpu())
+            });
+        if !both_f32 {
+            return Ok(None);
+        }
+        return Ok(Some(crate::tensor::promote(py, add_tensor(py, args, kwargs)?)?));
+    }
+    let out = match op {
+        // A `to` that changes nothing: the plan has already checked that no
+        // write reaches the source or the result and that the trace does not
+        // return the result, so the copy the dispatcher would make cannot be
+        // told from the source itself. Anything that is not exactly a no-op
+        // (another dtype or device, a layout or memory-format request, a
+        // non-contiguous source whose copy would be laid out differently) is
+        // not taken and goes through the dispatcher.
+        "aten._to_copy.default" => {
+            return Ok(if to_copy_is_noop(args, kwargs, &input) { Some(first.unbind()) } else { None });
+        }
+        "aten.transpose.int" => transpose_int(py, args, kwargs)?,
+        "aten.unsqueeze.default" => unsqueeze_default(py, args, kwargs)?,
+        "aten.slice.Tensor" => slice_tensor(py, args, kwargs)?,
+        "aten.select.int" => select_int(py, args, kwargs)?,
+        "aten.t.default" => t_default(py, args, kwargs)?,
+        "aten.view.default" => {
+            reshape_like(py, args, kwargs, "aten.view.default", "size", Unviewable::Refuse)?
+        }
+        "aten.reshape.default" => {
+            reshape_like(py, args, kwargs, "aten.reshape.default", "shape", Unviewable::Copy)?
+        }
+        _ => reshape_like(py, args, kwargs, "aten._unsafe_view.default", "size", Unviewable::Refuse)?,
+    };
+    Ok(Some(crate::tensor::promote(py, out)?))
 }
 
 /// `aten::pow.Tensor_Scalar`, `.Tensor_Tensor` and `.Scalar`.
@@ -16111,6 +16809,26 @@ fn cumsum_default(
         cumsum_host_scan(OP, &source, dim, storage.is_int(), tag)?
     } else if n == 0 {
         source.fast_to(storage).map_err(|e| candle_err(OP, e))?
+    } else if storage.is_int() && n > 2 {
+        // **Integers off the CPU: a log-step scan** (#536). Step `s` (1, 2,
+        // 4, ...) adds the running sums `s` places back: `r[i] += r[i - s]`
+        // for `i >= s`. After `ceil(log2 n)` steps `r[i]` is `x[0] + ... +
+        // x[i]`. Integer addition (wrapping, as below) is associative, so the
+        // result is exactly the sequential loop's, in about `3 log2 n`
+        // launches instead of `n`: a 512-long mask row on `mps` (the causal
+        // mask Dynamo's trace of a Llama builds) took 16.6 ms as `n` launches.
+        let mut running = source.contiguous().map_err(|e| candle_err(OP, e))?;
+        let mut step = 1;
+        while step < n {
+            let head = running.narrow(dim, 0, step).map_err(|e| candle_err(OP, e))?;
+            let tail = running
+                .narrow(dim, step, n - step)
+                .and_then(|t| t.add(&running.narrow(dim, 0, n - step)?))
+                .map_err(|e| candle_err(OP, e))?;
+            running = Tensor::cat(&[&head, &tail], dim).map_err(|e| candle_err(OP, e))?;
+            step *= 2;
+        }
+        running.fast_to(storage).map_err(|e| candle_err(OP, e))?
     } else {
         let mut running = source.narrow(dim, 0, 1).map_err(|e| candle_err(OP, e))?;
         let mut parts: Vec<Tensor> = Vec::with_capacity(n);
@@ -31219,6 +31937,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shim_return_type, m)?)?;
     m.add_function(wrap_pyfunction!(disarm_cia, m)?)?;
     m.add_function(wrap_pyfunction!(set_cia_hook, m)?)?;
+    m.add_function(wrap_pyfunction!(shim_linear_unobserved_count, m)?)?;
     m.add_function(wrap_pyfunction!(armed_cia, m)?)?;
     Ok(())
 }

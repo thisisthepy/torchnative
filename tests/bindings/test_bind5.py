@@ -268,6 +268,21 @@ def _map_facts():
             {"a": 1}, lambda x: x)).__name__,
         "map_agg_tuple_type": type(torch._C._fx_map_aggregate(
             (1,), lambda x: x)).__name__,
+        # Issue #443: the walk is native upstream (torch/csrc/fx/node.cpp); a
+        # Python walk was 34 of 354 profiled seconds of an ExecuTorch lowering.
+        "map_agg_kind": type(torch._C._fx_map_aggregate).__name__,
+        "map_arg_kind": type(torch._C._fx_map_arg).__name__,
+        "map_agg_tuple_subclass": repr(torch._C._fx_map_aggregate(
+            type("T", (tuple,), {})((1, 2)), lambda x: x + 1)),
+        "map_agg_dict_subclass": repr(torch._C._fx_map_aggregate(
+            collections.OrderedDict(b=1, a=2), lambda x: x * 3)),
+        "map_agg_empties": repr([torch._C._fx_map_aggregate(e, lambda x: x)
+                                 for e in ((), [], {}, slice(None))]),
+        "map_arg_leaf_untouched": repr(torch._C._fx_map_arg(3, lambda n: n.name)),
+        # dynamo's substitute_in_graph checks an inspectable signature against
+        # its polyfill; upstream's builtins have none, so it is skipped
+        "map_text_signatures": [getattr(f, "__text_signature__", None) for f in (
+            torch._C._fx_map_aggregate, torch._C._fx_map_arg)],
     }
 
 rec("fx_map", _map_facts)
@@ -673,6 +688,9 @@ def test_fx_map_arg_and_map_aggregate_agree_with_upstream_on_every_shape():
         "map_arg_nested", "map_arg_slice", "map_arg_set_is_a_leaf",
         "map_agg_leaves", "map_agg_namedtuple", "map_agg_str_is_a_leaf",
         "map_agg_list_type", "map_agg_dict_type", "map_agg_tuple_type",
+        "map_agg_kind", "map_arg_kind", "map_agg_tuple_subclass",
+        "map_agg_dict_subclass", "map_agg_empties", "map_arg_leaf_untouched",
+        "map_text_signatures",
     ])
 
 

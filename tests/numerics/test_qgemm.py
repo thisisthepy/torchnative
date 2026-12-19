@@ -24,6 +24,11 @@ import os
 import random
 import struct
 
+# This file's claims are about QMatMul. From 32 rows `_quantized_linear` takes
+# the dense route instead (issue #541, tests/numerics/test_qprefill.py), so the
+# route is pinned off before `_C` reads the setting.
+os.environ["TORCHNATIVE_QPREFILL_ROWS"] = "0"
+
 import _C
 import _skip
 

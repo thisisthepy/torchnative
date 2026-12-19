@@ -131,6 +131,21 @@ def _fb_tampered(edit):
     return _tampered(edit, FB_TREE, "--flatbuffers-dest")
 
 
+
+def test_no_upstream_file_of_these_trees_is_tracked_only_the_manifests_are():
+    """AGENTS.md section 15.3 (issue #498): the trees are fetched and generated at build time by
+    scripts/vendor/fetch_upstream.py; the repository keeps each tree's MANIFEST.tsv and nothing else."""
+    import subprocess
+    roots = [f"torchnative/rust/vendor/{n}" for n in
+             ("executorch", "flatbuffers", "xnnpack", "cpuinfo", "pthreadpool", "fxdiv", "fp16")]
+    roots.append("torchnative/python/torchnative/_vendor/executorch")
+    done = subprocess.run(["git", "ls-files", "-z", "--", *roots], cwd=REPO, capture_output=True)
+    assert done.returncode == 0, done.stderr.decode()
+    tracked = sorted(n.decode() for n in done.stdout.split(b"\0") if n)
+    assert tracked == sorted(f"{r}/MANIFEST.tsv" for r in roots), tracked
+    print(f"ok   executorch_vendor: {len(tracked)} manifests tracked, no upstream file")
+
+
 def test_check_passes_on_the_committed_tree():
     assert TREE.is_dir(), f"{TREE} does not exist: run scripts/vendor/vendor_executorch.py --source <checkout>"
     rc, out = _run("--check")

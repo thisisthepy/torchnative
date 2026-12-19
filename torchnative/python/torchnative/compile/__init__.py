@@ -27,6 +27,8 @@ __all__ = [
     "SkipRecord",
     "attach_to_module",
     "compile",
+    "replay_stats",
+    "torch_compile",
 ]
 
 _shim_initialized = False
@@ -327,6 +329,253 @@ def _eager_backend(gm, example_inputs):
     return gm.forward
 
 
+#: What `backend="replay"` did, per compiled graph (issue #505): `captured` and
+#: `refused` count graphs, `replayed` and `eager` count calls, and `reasons`
+#: holds each refusal's own words. Read by `replay_stats()`.
+_REPLAY_STATS = {"captured": 0, "refused": 0, "replayed": 0, "eager": 0, "integer_records": 0, "blended": 0, "reasons": []}
+
+
+def replay_stats(reset=False):
+    """A copy of `backend="replay"`'s counters; `reset=True` zeroes them after."""
+    out = {k: (list(v) if isinstance(v, list) else v) for k, v in _REPLAY_STATS.items()}
+    if reset:
+        _REPLAY_STATS.update(captured=0, refused=0, replayed=0, eager=0, integer_records=0, blended=0, reasons=[])
+    return out
+
+
+#: Records one graph keeps for different integer inputs (prompt lengths, mostly).
+_REPLAY_INT_RECORDS = 16
+
+#: Records made from the blend of two (`CaptureTrace.blend`) one graph keeps,
+#: the oldest dropped first: each is a few milliseconds to make again.
+_REPLAY_BLENDED = 64
+
+
+def _fit(a, b, n_a, n_b, n):
+    """`a` at `n_a` and `b` at `n_b` as `p * n + q` with integers, at `n`; None if not."""
+    if a == b:
+        return a
+    if (b - a) % (n_b - n_a):
+        return None
+    return a + (b - a) // (n_b - n_a) * (n - n_a)
+
+
+class _Record:
+    """A record whose graph also returns integers: they are put back where they were."""
+
+    __slots__ = ("trace", "many", "numbers", "width")
+
+    def __init__(self, trace, many, numbers, width):
+        self.trace, self.many, self.numbers, self.width = trace, many, numbers, width
+
+    def replay(self, tensors):
+        produced = iter(self.trace.replay(tensors))
+        out = [self.numbers[i] if i in self.numbers else next(produced) for i in range(self.width)]
+        return tuple(out) if self.many else out[0]
+
+
+def _replay_backend(gm, example_inputs):
+    """Run the captured graph from Rust, with no Python between its operators.
+
+    The first call runs the graph as `backend="eager"` does, with the shim's
+    recorder open (`torch._C._capture_begin(inputs, in_place=True)`); every
+    later call replays that record (`CaptureTrace.replay`), which issues the
+    same operators in the same order through the same door, in-place writes
+    included (a `StaticCache` update writes into the caller's cache tensors, as
+    the graph does). Dynamo's guards decide that this graph is the one to run;
+    the record's own guards (shape, dtype and device of every input) are
+    checked before the first operator of every replay.
+
+    Nothing is approximated. A graph the recorder refuses (a value read onto
+    the host, random numbers, a data-dependent shape, an input that is neither
+    a tensor nor an int, a non-tensor output) runs eagerly for good, and the
+    reason is kept in `replay_stats()`.
+
+    An integer graph input is a size Dynamo left symbolic: a module called at
+    sequence length 128 and then 5 gets its length as an input. The record
+    holds the number it was made with, so there is one record per combination
+    of integers (at most `_REPLAY_INT_RECORDS`; further combinations run
+    eagerly and say so).
+
+    Recording costs about what the eager graph costs, so a record per prompt
+    length put that cost into every new prompt's first token (#536). When the
+    graph's integer inputs are all `p * n + q` of one of them, its records at
+    two lengths are blended
+    (`CaptureTrace.blend`: every integer that differs is fitted as `p * n + q`)
+    once a third length's real record agrees with the blend at that length;
+    from then on a new length replays a blend, recording nothing. Any
+    difference the blend cannot fit leaves the graph on one record per length,
+    and the reason is kept.
+    """
+    import torch
+
+    C = torch._C
+    # One record per combination of integer graph inputs: `()` for a graph whose
+    # inputs are all tensors, which is the only key such a graph ever has.
+    state = {"records": {}, "refused": None, "plain": None, "full": False,
+             "blend": None, "blend_refused": None, "blended": {}}
+
+    def parts(held):
+        return (held.trace, held.many, held.numbers, held.width) if type(held) is _Record else (held[0], held[1], {}, None)
+
+    def from_blend(key):
+        """A record at `key` made from the blend, or None when `key` is not on its line."""
+        (keys_a, n_a, rec_a), (keys_b, n_b, rec_b), drive = state["blend"]
+        if tuple(i for i, _ in key) != tuple(i for i, _ in keys_a):
+            return None
+        n = key[drive][1]
+        # Every other integer input must be the same p * n + q of the driving one.
+        for (_, va), (_, vb), (_, v) in zip(keys_a, keys_b, key):
+            if _fit(va, vb, n_a, n_b, n) != v:
+                return None
+        ta, many, nums_a, width = parts(rec_a)
+        tb, _, nums_b, _ = parts(rec_b)
+        numbers = {}
+        for i, v in nums_a.items():
+            numbers[i] = _fit(v, nums_b[i], n_a, n_b, n)
+            if numbers[i] is None:
+                return None
+        try:
+            trace = ta.blend(tb, n_a, n_b, n)
+        except ValueError:
+            return None
+        return _Record(trace, many, numbers, width) if numbers else (trace, many)
+
+    def try_blend(key):
+        """After a new integer record: blend the first two of its kind, check the newest."""
+        if state["blend"] is not None or state["blend_refused"] is not None or not key:
+            return
+        where = tuple(i for i, _ in key)
+        same = [(k, r) for k, r in state["records"].items() if tuple(i for i, _ in k) == where]
+        if len(same) < 3:
+            return
+        (k_a, rec_a), (k_b, rec_b), (k_c, rec_c) = same[0], same[1], same[-1]
+        # The integer that drives the others: the first the two records differ in.
+        drive = next((j for j, ((_, x), (_, y)) in enumerate(zip(k_a, k_b)) if x != y), None)
+        if drive is None:
+            return
+        n_a, n_b, n_c = k_a[drive][1], k_b[drive][1], k_c[drive][1]
+        why = None
+        if any(_fit(x, y, n_a, n_b, n_c) != z for (_, x), (_, y), (_, z) in zip(k_a, k_b, k_c)):
+            why = "the integer inputs are not p * n + q of one of them"
+        ta, many, nums_a, _ = parts(rec_a)
+        tb, _, nums_b, _ = parts(rec_b)
+        tc, many_c, nums_c, _ = parts(rec_c)
+        if why is not None:
+            pass
+        elif many != many_c or set(nums_a) != set(nums_b) or set(nums_a) != set(nums_c):
+            why = "the records return different kinds of values"
+        elif any(_fit(nums_a[i], nums_b[i], n_a, n_b, n_c) != nums_c[i] for i in nums_a):
+            why = "an integer output is not p * n + q of the integer input"
+        else:
+            try:
+                why = tc.agrees(ta.blend(tb, n_a, n_b, n_c))
+            except ValueError as exc:
+                why = str(exc)
+        if why is None:
+            state["blend"] = ((k_a, n_a, rec_a), (k_b, n_b, rec_b), drive)
+        else:
+            state["blend_refused"] = why
+            _REPLAY_STATS["reasons"].append(f"records at different lengths are not one program with sizes in it: {why}")
+
+    def refuse(reason):
+        state["refused"] = reason
+        _REPLAY_STATS["refused"] += 1
+        _REPLAY_STATS["reasons"].append(reason)
+
+    def run(*args):
+        plain = state["plain"]
+        if plain is not None:
+            # Every input a tensor (known from the first call): nothing to sort.
+            out = plain[0].replay(args)
+            _REPLAY_STATS["replayed"] += 1
+            return tuple(out) if plain[1] else out[0]
+        if state["refused"] is not None:
+            _REPLAY_STATS["eager"] += 1
+            return gm.forward(*args)
+        # An integer input is a size Dynamo left symbolic (a sequence length
+        # seen at two values). The recorder writes it into the record as the
+        # number it was, so a record is good for exactly those numbers: one
+        # record per combination, found by the numbers themselves.
+        key, tensors = (), args
+        if not all(isinstance(a, torch.Tensor) for a in args):
+            if not all(isinstance(a, torch.Tensor) or type(a) is int for a in args):
+                refuse("a graph input is neither a tensor nor an int, and a record's inputs are tensors")
+                _REPLAY_STATS["eager"] += 1
+                return gm.forward(*args)
+            key = tuple((i, a) for i, a in enumerate(args) if type(a) is int)
+            tensors = tuple(a for a in args if type(a) is not int)
+        if key or state["records"]:
+            held = state["records"].get(key)
+            if held is not None:
+                _REPLAY_STATS["replayed"] += 1
+                if type(held) is _Record:
+                    return held.replay(tensors)
+                out = held[0].replay(tensors)
+                return tuple(out) if held[1] else out[0]
+            if state["blend"] is not None:
+                held = state["blended"].get(key)
+                if held is None:
+                    held = from_blend(key)
+                    if held is not None:
+                        if len(state["blended"]) >= _REPLAY_BLENDED:
+                            state["blended"].pop(next(iter(state["blended"])))
+                        state["blended"][key] = held
+                        _REPLAY_STATS["blended"] += 1
+                if held is not None:
+                    _REPLAY_STATS["replayed"] += 1
+                    if type(held) is _Record:
+                        return held.replay(tensors)
+                    out = held[0].replay(tensors)
+                    return tuple(out) if held[1] else out[0]
+            if len(state["records"]) >= _REPLAY_INT_RECORDS:
+                if not state["full"]:
+                    state["full"] = True
+                    _REPLAY_STATS["reasons"].append(
+                        f"more than {_REPLAY_INT_RECORDS} combinations of integer graph inputs: "
+                        "the further ones run eagerly")
+                _REPLAY_STATS["eager"] += 1
+                return gm.forward(*args)
+        if len({id(a) for a in tensors}) != len(tensors):
+            refuse("one tensor is passed as two graph inputs, which a record cannot tell apart")
+            _REPLAY_STATS["eager"] += 1
+            return gm.forward(*args)
+        C._capture_begin(list(tensors), in_place=True)
+        try:
+            out = gm.forward(*args)
+        except BaseException:
+            C._capture_abandon()
+            raise
+        many = isinstance(out, (tuple, list))
+        flat = list(out) if many else [out]
+        if not all(isinstance(o, torch.Tensor) or type(o) is int for o in flat):
+            C._capture_abandon()
+            refuse("a graph output is neither a tensor nor an int")
+            return out
+        try:
+            trace = C._capture_end([o for o in flat if type(o) is not int])
+        except NotImplementedError as exc:
+            refuse(str(exc))
+            return out
+        # An integer output is a size: a function of the input shapes, which the
+        # record's guards pin, and of the integer inputs, which are its key. (A
+        # number read out of a tensor's data is a host read, and the recorder
+        # has refused that above.) So it is the same number on every replay.
+        numbers = {i: o for i, o in enumerate(flat) if type(o) is int}
+        record = _Record(trace, many, numbers, len(flat)) if numbers else (trace, many)
+        if key == () and not numbers:
+            state["plain"] = record
+        else:
+            state["records"][key] = record
+            if key:
+                _REPLAY_STATS["integer_records"] += 1
+                try_blend(key)
+        _REPLAY_STATS["captured"] += 1
+        return out
+
+    return run
+
+
 #: Backend names that torchnative cannot honour, with the reason (#274). Each
 #: used to map to `_eager_backend`, so the graph ran eagerly on the host under a
 #: name that said otherwise.
@@ -344,12 +593,15 @@ def _resolve_backend(backend):
     """Turn a `backend=` argument into a compiler function, or refuse by name.
 
     `None` and `"eager"` run the graph eagerly, which is upstream's meaning of
-    `"eager"`. A name in `_REFUSED_BACKENDS` refuses. Any other string resolves
+    `"eager"`. `"replay"` is torchnative's own: the graph replayed from Rust
+    (`_replay_backend`, issue #505). A name in `_REFUSED_BACKENDS` refuses. Any other string resolves
     through upstream's `lookup_backend`, as `torch.compile` does, so an unknown
     name raises upstream's `InvalidBackend`. A callable is used as given.
     """
     if backend is None or backend == "eager":
         return _eager_backend
+    if backend == "replay":
+        return _replay_backend
     if isinstance(backend, str):
         why = _REFUSED_BACKENDS.get(backend)
         if why is not None:
@@ -492,16 +744,22 @@ class _CacheEntry:
 class Engine:
     """Hook-free Dynamo execution engine executing ConvertFrame without set_eval_frame."""
 
-    def __init__(self, backend=None):
+    def __init__(self, backend=None, fullgraph=False):
         _ensure_shim_ready()
-        from torch._dynamo.convert_frame import convert_frame
+        from torch._dynamo.convert_frame import convert_frame, convert_frame_assert
         from torch._dynamo.hooks import Hooks
 
         backend = _resolve_backend(backend)
 
         self.backend = backend
+        self.fullgraph = bool(fullgraph)
         self.hooks = Hooks()
-        self.cb = convert_frame(backend, self.hooks)
+        # `fullgraph=True` is upstream's `nopython`: the converter that raises where
+        # the other one would break the graph and resume (`optimize_assert`).
+        if self.fullgraph:
+            self.cb = convert_frame_assert(backend, one_graph=True)
+        else:
+            self.cb = convert_frame(backend, self.hooks)
         self._causes = None
         if hasattr(self.cb, "_inner_convert"):
             self._causes = _CauseRecorder(self.cb._inner_convert)
@@ -1142,3 +1400,150 @@ def compile(model_or_fn=None, *, backend="eager", monitor_roots=None, **options)
         return eng.wrap(model_or_fn)
 
     raise TypeError(f"torchnative.compile: unsupported target {type(model_or_fn)}")
+
+
+
+class _EngineContext:
+    """What upstream's `OptimizedModule` asks of its `dynamo_ctx`, answered by an `Engine`.
+
+    Called with a function it returns the compiled one. Upstream hands it the
+    module's bound `__call__`; the engine converts a root frame, so the call is
+    given the extra frame upstream's own `wrap_inline` makes for the same reason.
+    """
+
+    callback = None
+
+    def __init__(self, backend, enter_exit_hooks=(), fullgraph=False):
+        self.fullgraph = bool(fullgraph)
+        self.engine = Engine(backend, fullgraph=fullgraph)
+        self.enter_exit_hooks = list(enter_exit_hooks)
+        from torch._dynamo.hooks import Hooks
+
+        self._hooks = Hooks()
+
+    def __call__(self, fn):
+        import torch
+        from torch._dynamo import external_utils
+
+        owner = getattr(fn, "__self__", None)
+        if isinstance(owner, torch.nn.Module):
+            fn = external_utils.wrap_inline(owner)
+        run = self.engine.wrap(fn)
+        if not self.enter_exit_hooks:
+            return run
+        hooks = self.enter_exit_hooks
+
+        @functools.wraps(fn)
+        def configured(*args, **kwargs):
+            cleanups = [enter() for enter in hooks]
+            try:
+                return run(*args, **kwargs)
+            finally:
+                for cleanup in reversed(cleanups):
+                    cleanup()
+
+        configured._tn_orig = fn
+        return configured
+
+
+def _refuse_compile_argument(name, value, why):
+    raise NotImplementedError(
+        f"torch.compile: {name}={value!r} is refused: {why}. torch.compile here is "
+        f"torchnative's engine (torchnative.compile), which has no PEP 523 frame hook "
+        f"and no Inductor."
+    )
+
+
+def torch_compile(
+    model=None,
+    *,
+    fullgraph=False,
+    dynamic=None,
+    backend=None,
+    mode=None,
+    options=None,
+    name=None,
+    disable=False,
+    recompile_limit=None,
+    isolate_recompiles=False,
+    shapes_spec=None,
+):
+    """`torch.compile`, answered by the hook-free engine (issue #505).
+
+    The signature and the result are upstream's: a module comes back as
+    upstream's `OptimizedModule` around it (the module itself is left as it
+    was, `_orig_mod` and the `_orig_mod.` state-dict prefix included), a
+    function comes back wrapped, and `model=None` gives the decorator.
+
+    `backend=None` is the default back end, as upstream: whatever
+    `torch._dynamo.backends.registry.set_default_backend` chose, and when nobody
+    chose, the engine's own (the captured graph run as it is) in the place of
+    upstream's Inductor. `backend="inductor"` written out is refused by name
+    (SPEC S1.4, #274), as are the arguments that only mean something to
+    Inductor or to the frame hook. `fullgraph=True` is upstream's one-graph
+    converter: a graph break raises upstream's `Unsupported`.
+    """
+    if model is None:
+
+        def decorator(target):
+            if target is None:
+                raise RuntimeError("Model can't be None")
+            return torch_compile(
+                target, fullgraph=fullgraph, dynamic=dynamic, backend=backend, mode=mode,
+                options=options, name=name, disable=disable, recompile_limit=recompile_limit,
+                isolate_recompiles=isolate_recompiles, shapes_spec=shapes_spec,
+            )
+
+        return decorator
+
+    if mode is not None and options is not None:
+        raise RuntimeError(
+            "Either mode or options can be specified, but both can't be specified at the same time."
+        )
+    if mode not in (None, "default"):
+        _refuse_compile_argument("mode", mode, "the modes select Inductor's optimisations")
+    if options:
+        _refuse_compile_argument("options", options, "the options are Inductor's")
+    if name is not None:
+        _refuse_compile_argument("name", name, "it names an AOTInductor artefact")
+    if recompile_limit is not None:
+        _refuse_compile_argument(
+            "recompile_limit", recompile_limit,
+            "the engine reads torch._dynamo.config.recompile_limit and has no limit of its own per call",
+        )
+    if isolate_recompiles:
+        _refuse_compile_argument(
+            "isolate_recompiles", isolate_recompiles, "the engine keeps one cache per compiled callable already"
+        )
+    if shapes_spec is not None:
+        _refuse_compile_argument("shapes_spec", shapes_spec, "the engine does not read a shapes specification yet")
+    if disable:
+        return model
+
+    _ensure_shim_ready()
+    import torch.nn as nn
+
+    if backend is None:
+        from torch._dynamo.backends.registry import get_default_backend
+
+        backend = get_default_backend()
+        if backend == "inductor":
+            backend = "eager"
+
+    hooks = []
+    if dynamic is not None:
+        from torch._dynamo.eval_frame import make_set_enable_dynamic
+
+        hooks.append(make_set_enable_dynamic(bool(dynamic)))
+
+    context = _EngineContext(backend, hooks, fullgraph=fullgraph)
+    if isinstance(model, nn.Module):
+        from torch._dynamo.eval_frame import OptimizedModule
+
+        return OptimizedModule(model, context)
+    if callable(model):
+        return context(model)
+    raise TypeError(f"torch.compile: unsupported target {type(model)}")
+
+
+torch_compile.__name__ = torch_compile.__qualname__ = "compile"

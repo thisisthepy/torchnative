@@ -508,8 +508,9 @@ jobs:
       # Issue #437: examples/ios, built by the toolchain plugin and run in the simulator the way
       # toolchain's ios-e2e runs its usage-example (leader, 2026-11-27). Shard 3 only, after the gate,
       # so it never changes what the gate measured. The script checks out pypackpack, toolchain and
-      # python-multiplatform at develop and publishes them to mavenLocal (printing their SHAs) until
-      # they are on Maven Central, builds torchnative's cp315t simulator wheel, the app, and reads
+      # python-multiplatform at develop and publishes them to mavenLocal (printing their SHAs), the
+      # only place they come from (owner, 2026-12-11: no Maven Central publishing), builds
+      # torchnative's cp315t simulator wheel, the app, and reads
       # the common task's line from the app's Documents. Its exit code is the step's.
       # Run 45990525704: python-multiplatform-ksp's typedpythonGateBundle runs `uv build` while
       # the script publishes to mavenLocal, and this runner has no uv. Pinned as pypackpack's CI
@@ -518,6 +519,13 @@ jobs:
         if: ${{ always() && matrix.shard == 3 }}
         with:
           version: "0.13.6"
+
+      # python-multiplatform's build applies the fork's Compose Gradle plugins 1.13.0-rc01-ext.2, which
+      # Maven Central does not carry (python-multiplatform#349). Its own action builds them into
+      # mavenLocal from compose-multiplatform-extended, cached per commit.
+      - name: The fork's Compose Gradle plugins in mavenLocal
+        if: ${{ always() && matrix.shard == 3 }}
+        uses: thisisthepy/python-multiplatform/.github/actions/compose-plugins-local@develop
 
       - name: examples/ios (issue 437, shard 3)
         if: ${{ always() && matrix.shard == 3 }}
@@ -670,9 +678,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The candle forks are not in the tree (issue #498): they are crates.io
+      # 0.11.0 plus the patches in torchnative/rust/vendor, and every cargo
+      # call needs them on disk because [patch.crates-io] names their paths.
+      - name: materialise the candle forks
+        shell: bash
+        run: sh scripts/vendor/vendor_candle.sh
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+
+      # No upstream source is in the tree (issue #498, AGENTS.md section 15.3): the
+      # ExecuTorch runtime, XNNPACK and exir trees are fetched at their pinned
+      # commits and generated here. Upstream's codegen needs torch's torchgen.
+      - name: fetch and generate the upstream trees
+        run: |
+          set -eux
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_WHEEL_VERSION}"
+          python -m pip install pyyaml==6.0.3
+          python scripts/vendor/fetch_upstream.py
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -725,6 +750,25 @@ jobs:
           cp "$so" "$RUNNER_TEMP/lib_C.off.so"
           cargo ndk -t arm64-v8a --platform 21 build --release --features executorch
           cp "$so" "$RUNNER_TEMP/lib_C.executorch.so"
+
+      # Issue #21: the Qualcomm back end beside XNNPACK. Its sources are generated
+      # from the ExecuTorch checkout already in the cache, and the SDK headers
+      # (4.6 MB of the 1.35 GB archive) are read by byte range. Nothing of the
+      # SDK is linked or staged; this only proves the feature builds and links.
+      - name: cross-build _C with the QNN back end
+        working-directory: torchnative/rust/torch_c
+        env:
+          PYO3_CROSS: "1"
+          PYO3_CROSS_PYTHON_VERSION: "3.13"
+        run: |
+          set -eux
+          export PYO3_CROSS_LIB_DIR="$RUNNER_TEMP/tp/aarch64-linux-android/prefix/lib"
+          TORCHNATIVE_QNN_HEADERS="$(python ../../../scripts/vendor/fetch_upstream.py --only qnn | tail -n 1)"
+          export TORCHNATIVE_QNN_HEADERS
+          test -f "$TORCHNATIVE_QNN_HEADERS/include/QNN/QnnInterface.h"
+          cargo ndk -t arm64-v8a --platform 24 build --release --features executorch-qnn
+          cp target/aarch64-linux-android/release/lib_C.so "$RUNNER_TEMP/lib_C.qnn.so"
+          python ../../../.github/scripts/android_so_check.py "$NDK_BIN" "$RUNNER_TEMP/lib_C.qnn.so"
 
       - name: sizes, with and without the feature
         run: |

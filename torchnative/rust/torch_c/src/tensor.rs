@@ -2701,6 +2701,39 @@ fn refuse_set_with_functional(
 }
 
 pub fn promote(py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    if PROMOTION_DEFERRED.with(|flag| flag.get()) {
+        return Ok(value);
+    }
+    promote_now(py, value)
+}
+
+thread_local! {
+    /// Set while `CaptureTrace.replay` issues its nodes (issue #505): a value
+    /// that only the next node reads does not need to be a `torch.Tensor`, and
+    /// making it one is a Python call per result (`Tensor.__new__`), 2,131 of
+    /// them in one decode step of SmolLM2-135M. The replay promotes what it
+    /// hands back (`promote_now`); nothing else ever sees the others.
+    static PROMOTION_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Defers `promote` on this thread until the guard is dropped. Nests: the
+/// guard restores what it found.
+pub struct DeferPromotion(bool);
+
+impl DeferPromotion {
+    pub fn begin() -> Self {
+        DeferPromotion(PROMOTION_DEFERRED.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for DeferPromotion {
+    fn drop(&mut self) {
+        PROMOTION_DEFERRED.with(|flag| flag.set(self.0));
+    }
+}
+
+/// `promote`, whatever `DeferPromotion` says.
+pub fn promote_now(py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
     let cls = match TENSOR_CLASS.get() {
         Some(cls) => cls,
         None => return Ok(value),
@@ -3466,6 +3499,33 @@ impl PyTensorBase {
             let WrapperStorage { id, nbytes } = *storage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             return crate::storage::functional(py, nbytes, id, device.clone());
         }
+        // A dense tensor off the CPU (Metal, CUDA) answers as a wrapper does:
+        // a handle with its storage's identity, its layout's extent as
+        // `nbytes()`, its device, and byte doors that refuse. Dynamo's fake
+        // tensor conversion asks for exactly that (an aliasing memo key, never
+        // the bytes), and refusing it made every capture on `mps` fail
+        // (#536: `torchnative.compile` of a model on `mps`). The bytes of a
+        // device tensor are read by `.cpu()`, as upstream.
+        if let Repr::Dense(t) = &self.inner {
+            if !t.device().is_cpu() {
+                let layout = t.layout();
+                let extent = if layout.shape().elem_count() == 0 {
+                    0
+                } else {
+                    layout.start_offset()
+                        + layout
+                            .dims()
+                            .iter()
+                            .zip(layout.stride())
+                            .map(|(&n, &st)| (n - 1) * st)
+                            .sum::<usize>()
+                        + 1
+                };
+                let nbytes = extent * t.dtype().size_in_bytes();
+                let id = crate::storage::storage_identity(t);
+                return crate::storage::functional(py, nbytes, id, self.device_label());
+            }
+        }
         let (bytes, origin) = self.storage_snapshot("TensorBase.untyped_storage")?;
         // Where the bytes live, and the tensor that keeps them there
         // (`storage.rs`, `PyStorageBase::lent`).
@@ -4163,6 +4223,55 @@ impl PyTensorBase {
     #[getter]
     fn requires_grad(&self) -> bool {
         self.requires_grad_flag() || self.has_from_op()
+    }
+
+    /// `TENSOR_MATCH`'s whole comparison in one call (issue #505): `True` when
+    /// this is a dense strided tensor whose dtype, device, `requires_grad`,
+    /// sizes and strides are the ones given (`None` in a size or stride matches
+    /// anything). Dynamo's guard asked for each of them through its own Python
+    /// attribute, about a dozen calls a tensor and 366 tensors a decode step.
+    ///
+    /// **`False` is not a verdict.** It means "not established here": another
+    /// representation, another layout, or a real mismatch. The caller then
+    /// runs the attribute-by-attribute comparison, which is the one that
+    /// decides and the one that words the failure.
+    pub(crate) fn _guard_same(
+        &self,
+        py: Python<'_>,
+        dtype: &Bound<'_, PyAny>,
+        device: &Bound<'_, PyAny>,
+        requires_grad: bool,
+        sizes: &Bound<'_, PyTuple>,
+        strides: &Bound<'_, PyTuple>,
+    ) -> PyResult<bool> {
+        let Repr::Dense(tensor) = &self.inner else {
+            return Ok(false);
+        };
+        if self._layout_name() != "strided"
+            || self.requires_grad() != requires_grad
+            || !crate::dtype::interned(py, self.tag)?.bind(py).is(dtype)
+        {
+            return Ok(false);
+        }
+        let Ok(wanted) = device.cast::<PyDevice>() else {
+            return Ok(false);
+        };
+        let (wanted, mine) = (wanted.borrow(), PyDevice::from_candle(tensor.device()));
+        if wanted.kind != mine.kind || wanted.index != mine.index {
+            return Ok(false);
+        }
+        let same = |have: &[usize], want: &Bound<'_, PyTuple>| -> PyResult<bool> {
+            if have.len() != want.len() {
+                return Ok(false);
+            }
+            for (have, want) in have.iter().zip(want.iter()) {
+                if !want.is_none() && want.extract::<usize>().ok() != Some(*have) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        Ok(same(tensor.dims(), sizes)? && same(tensor.layout().stride(), strides)?)
     }
 
     /// `t.requires_grad = True`, and the one rule the flag has.
