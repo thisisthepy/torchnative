@@ -347,11 +347,47 @@ index 5a87752..0265d56 100644
 +        assert!(!should_build(true, true, true), "the override only disables");
 +    }
 +}
+diff --git a/src/metal_src/affine.metal b/src/metal_src/affine.metal
+index 987afe1..eb2d343 100644
+--- a/src/metal_src/affine.metal
++++ b/src/metal_src/affine.metal
+@@ -11,8 +11,13 @@ METAL_FUNC uint get_strided_index(
+     uint strided_i = 0;
+     for (uint d = 0; d < num_dims; d++) {
+         uint dim_idx = num_dims - 1 - d;
+-        strided_i += (idx % dims[dim_idx]) * strides[dim_idx];
+-        idx /= dims[dim_idx];
++        // torchnative (#536): 32-bit size arithmetic. `idx` and the result are
++        // `uint`, so this is the same index; a 64-bit `%` and `/` are emulated
++        // on Apple GPUs and made a strided element-wise op ~20x its contiguous
++        // twin (a transposed `[1, 9, 512, 64]` mul, M1: 0.85 vs 0.024 ms).
++        const uint dim_size = uint(dims[dim_idx]);
++        strided_i += (idx % dim_size) * uint(strides[dim_idx]);
++        idx /= dim_size;
+     }
+     return strided_i;
+ }
 diff --git a/src/metal_src/binary.metal b/src/metal_src/binary.metal
-index 1399eb1..ef561b1 100644
+index 1399eb1..3fe9c78 100644
 --- a/src/metal_src/binary.metal
 +++ b/src/metal_src/binary.metal
-@@ -137,14 +137,16 @@ template <
+@@ -14,8 +14,13 @@ METAL_FUNC uint get_strided_index(
+     uint strided_i = 0;
+     for (uint d = 0; d < num_dims; d++) {
+         uint dim_idx = num_dims - 1 - d;
+-        strided_i += (idx % dims[dim_idx]) * strides[dim_idx];
+-        idx /= dims[dim_idx];
++        // torchnative (#536): 32-bit size arithmetic. `idx` and the result are
++        // `uint`, so this is the same index; a 64-bit `%` and `/` are emulated
++        // on Apple GPUs and made a strided element-wise op ~20x its contiguous
++        // twin (a transposed `[1, 9, 512, 64]` mul, M1: 0.85 vs 0.024 ms).
++        const uint dim_size = uint(dims[dim_idx]);
++        strided_i += (idx % dim_size) * uint(strides[dim_idx]);
++        idx /= dim_size;
+     }
+     return strided_i;
+ }
+@@ -137,14 +142,16 @@ template <
      init_binary_k(bop, bop, bf16, bfloat, bfloat)   \
      init_binary_k(bop, bop, u8, uint8_t, uint8_t)   \
      init_binary_k(bop, bop, u32, uint32_t, uint32_t)\
@@ -370,7 +406,7 @@ index 1399eb1..ef561b1 100644
  #endif
  
  #if defined(__HAVE_BFLOAT__)
-@@ -154,14 +156,16 @@ template <
+@@ -154,14 +161,16 @@ template <
      init_binary_k(op_name, binary_op, bf16, bfloat, bool)   \
      init_binary_k(op_name, binary_op, u8, uint8_t, bool)    \
      init_binary_k(op_name, binary_op, u32, uint32_t, bool)  \
@@ -389,7 +425,7 @@ index 1399eb1..ef561b1 100644
  #endif
  
  // Define binary ops
-@@ -180,11 +184,17 @@ struct name {                               \
+@@ -180,11 +189,17 @@ struct name {                               \
      }                                       \
  };
  
@@ -409,10 +445,26 @@ index 1399eb1..ef561b1 100644
  define_binary_op(bmaximum, MAX(x, y));
  
 diff --git a/src/metal_src/cast.metal b/src/metal_src/cast.metal
-index 0cb6c25..d531489 100644
+index 0cb6c25..4c3bc55 100644
 --- a/src/metal_src/cast.metal
 +++ b/src/metal_src/cast.metal
-@@ -83,14 +83,18 @@ template <typename T, typename U, typename IR = T>
+@@ -11,8 +11,13 @@ METAL_FUNC uint get_strided_index(
+     uint strided_i = 0;
+     for (uint d = 0; d < num_dims; d++) {
+         uint dim_idx = num_dims - 1 - d;
+-        strided_i += (idx % dims[dim_idx]) * strides[dim_idx];
+-        idx /= dims[dim_idx];
++        // torchnative (#536): 32-bit size arithmetic. `idx` and the result are
++        // `uint`, so this is the same index; a 64-bit `%` and `/` are emulated
++        // on Apple GPUs and made a strided element-wise op ~20x its contiguous
++        // twin (a transposed `[1, 9, 512, 64]` mul, M1: 0.85 vs 0.024 ms).
++        const uint dim_size = uint(dims[dim_idx]);
++        strided_i += (idx % dim_size) * uint(strides[dim_idx]);
++        idx /= dim_size;
+     }
+     return strided_i;
+ }
+@@ -83,14 +88,18 @@ template <typename T, typename U, typename IR = T>
      init_cast(tname, t, bf16, bfloat)   \
      init_cast(tname, t, i64, int64_t)   \
      init_cast(tname, t, u32, uint32_t)  \
@@ -433,17 +485,33 @@ index 0cb6c25..d531489 100644
  #endif
  
  
-@@ -102,3 +106,5 @@ init_cast_all(bf16, bfloat);
+@@ -102,3 +111,5 @@ init_cast_all(bf16, bfloat);
  init_cast_all(i64, int64_t);
  init_cast_all(u32, uint32_t);
  init_cast_all(u8, uint8_t);
 +init_cast_all(i8, int8_t);
 +init_cast_all(i32, int32_t);
 diff --git a/src/metal_src/indexing.metal b/src/metal_src/indexing.metal
-index c0e16e7..cc003d5 100644
+index c0e16e7..9d9b59a 100644
 --- a/src/metal_src/indexing.metal
 +++ b/src/metal_src/indexing.metal
-@@ -284,6 +284,13 @@ INDEX_OP(is_u8_f16, uint8_t, half)
+@@ -28,8 +28,13 @@ METAL_FUNC uint get_strided_index(
+     uint strided_i = 0;
+     for (uint d = 0; d < num_dims; d++) {
+         uint dim_idx = num_dims - 1 - d;
+-        strided_i += (idx % dims[dim_idx]) * strides[dim_idx];
+-        idx /= dims[dim_idx];
++        // torchnative (#536): 32-bit size arithmetic. `idx` and the result are
++        // `uint`, so this is the same index; a 64-bit `%` and `/` are emulated
++        // on Apple GPUs and made a strided element-wise op ~20x its contiguous
++        // twin (a transposed `[1, 9, 512, 64]` mul, M1: 0.85 vs 0.024 ms).
++        const uint dim_size = uint(dims[dim_idx]);
++        strided_i += (idx % dim_size) * uint(strides[dim_idx]);
++        idx /= dim_size;
+     }
+     return strided_i;
+ }
+@@ -284,6 +289,13 @@ INDEX_OP(is_u8_f16, uint8_t, half)
  INDEX_OP(is_u8_bf16, uint8_t, bfloat)
  #endif
  
@@ -457,7 +525,7 @@ index c0e16e7..cc003d5 100644
  GATHER_OP(gather_u8_f32, uint8_t, float)
  GATHER_OP(gather_u8_f16, uint8_t, half)
  GATHER_OP(gather_i64_f32, int64_t, float)
-@@ -302,6 +309,9 @@ GATHER_OP(gather_u32_u32, uint, uint)
+@@ -302,6 +314,9 @@ GATHER_OP(gather_u32_u32, uint, uint)
  GATHER_OP(gather_u32_i64, uint, int64_t)
  GATHER_OP(gather_i64_u32, int64_t, uint)
  GATHER_OP(gather_i64_i64, int64_t, int64_t)
@@ -467,7 +535,7 @@ index c0e16e7..cc003d5 100644
  
  SCATTER_ADD_OP(sa_u32_f32, uint32_t, float)
  SCATTER_ADD_OP(sa_u8_f32, uint8_t, float)
-@@ -315,6 +325,9 @@ SCATTER_ADD_OP(sa_u32_bf16, uint32_t, bfloat)
+@@ -315,6 +330,9 @@ SCATTER_ADD_OP(sa_u32_bf16, uint32_t, bfloat)
  SCATTER_ADD_OP(sa_u8_bf16, uint8_t, bfloat)
  SCATTER_ADD_OP(sa_i64_bf16, int64_t, bfloat)
  #endif
@@ -477,7 +545,7 @@ index c0e16e7..cc003d5 100644
  
  SCATTER_OP(s_u32_f32, uint32_t, float)
  SCATTER_OP(s_u8_f32, uint8_t, float)
-@@ -328,6 +341,9 @@ SCATTER_OP(s_u32_bf16, uint32_t, bfloat)
+@@ -328,6 +346,9 @@ SCATTER_OP(s_u32_bf16, uint32_t, bfloat)
  SCATTER_OP(s_u8_bf16, uint8_t, bfloat)
  SCATTER_OP(s_i64_bf16, int64_t, bfloat)
  #endif
@@ -487,7 +555,7 @@ index c0e16e7..cc003d5 100644
  
  // i64
  INDEX_ADD_OP(ia_i64_f16, int64_t, half)
-@@ -335,6 +351,7 @@ INDEX_ADD_OP(ia_i64_f32, int64_t, float)
+@@ -335,6 +356,7 @@ INDEX_ADD_OP(ia_i64_f32, int64_t, float)
  INDEX_ADD_OP(ia_i64_i64, int64_t, int64_t)
  INDEX_ADD_OP(ia_i64_u32, int64_t, uint32_t)
  INDEX_ADD_OP(ia_i64_u8, int64_t, uint8_t)
@@ -495,7 +563,7 @@ index c0e16e7..cc003d5 100644
  #if defined(__HAVE_BFLOAT__)
  INDEX_ADD_OP(ia_i64_bf16, int64_t, bfloat)
  #endif
-@@ -345,6 +362,7 @@ INDEX_ADD_OP(ia_u32_f32, uint32_t, float)
+@@ -345,6 +367,7 @@ INDEX_ADD_OP(ia_u32_f32, uint32_t, float)
  INDEX_ADD_OP(ia_u32_i64, uint32_t, int64_t)
  INDEX_ADD_OP(ia_u32_u32, uint32_t, uint32_t)
  INDEX_ADD_OP(ia_u32_u8, uint32_t, uint8_t)
@@ -503,7 +571,7 @@ index c0e16e7..cc003d5 100644
  #if defined(__HAVE_BFLOAT__)
  INDEX_ADD_OP(ia_u32_bf16, uint32_t, bfloat)
  #endif
-@@ -355,6 +373,7 @@ INDEX_ADD_OP(ia_u8_f32, uint8_t, float)
+@@ -355,6 +378,7 @@ INDEX_ADD_OP(ia_u8_f32, uint8_t, float)
  INDEX_ADD_OP(ia_u8_i64, uint8_t, int64_t)
  INDEX_ADD_OP(ia_u8_u32, uint8_t, uint32_t)
  INDEX_ADD_OP(ia_u8_u8, uint8_t, uint8_t)
@@ -543,10 +611,26 @@ index d71ab82..78a195f 100644
  #if defined(__HAVE_BFLOAT__)
  ARGSORT(bfloat, bf16)
 diff --git a/src/metal_src/ternary.metal b/src/metal_src/ternary.metal
-index b78cb4a..3fdabed 100644
+index b78cb4a..58359d1 100644
 --- a/src/metal_src/ternary.metal
 +++ b/src/metal_src/ternary.metal
-@@ -99,11 +99,13 @@ WHERE_OP(half, uint32_t, where_u32_f16)
+@@ -16,8 +16,13 @@ METAL_FUNC uint get_strided_index(
+     #pragma clang loop unroll(full)
+     for (uint d = 0; d < num_dims; d++) {
+         uint dim_idx = num_dims - 1 - d;
+-        strided_i += (idx % dims[dim_idx]) * strides[dim_idx];
+-        idx /= dims[dim_idx];
++        // torchnative (#536): 32-bit size arithmetic. `idx` and the result are
++        // `uint`, so this is the same index; a 64-bit `%` and `/` are emulated
++        // on Apple GPUs and made a strided element-wise op ~20x its contiguous
++        // twin (a transposed `[1, 9, 512, 64]` mul, M1: 0.85 vs 0.024 ms).
++        const uint dim_size = uint(dims[dim_idx]);
++        strided_i += (idx % dim_size) * uint(strides[dim_idx]);
++        idx /= dim_size;
+     }
+     return strided_i;
+ }
+@@ -99,11 +104,13 @@ WHERE_OP(half, uint32_t, where_u32_f16)
  WHERE_OP(float, uint32_t, where_u32_f32)
  WHERE_OP(uint8_t, uint32_t, where_u32_u8)
  WHERE_OP(uint32_t, uint32_t, where_u32_u32)
@@ -560,7 +644,7 @@ index b78cb4a..3fdabed 100644
  
  #if __METAL_VERSION__ >= 220
  WHERE_OP(int64_t, uint8_t, where_u8_i64)
-@@ -114,6 +116,7 @@ WHERE_OP(float, int64_t, where_i64_f32)
+@@ -114,6 +121,7 @@ WHERE_OP(float, int64_t, where_i64_f32)
  WHERE_OP(uint8_t, int64_t, where_i64_u8)
  WHERE_OP(uint32_t, int64_t, where_i64_u32)
  WHERE_OP(int64_t, int64_t, where_i64_i64)
@@ -569,10 +653,26 @@ index b78cb4a..3fdabed 100644
  WHERE_OP(bfloat, int64_t, where_i64_bf16)
  #endif
 diff --git a/src/metal_src/unary.metal b/src/metal_src/unary.metal
-index 11e7a9a..0a03228 100644
+index 11e7a9a..82c2155 100644
 --- a/src/metal_src/unary.metal
 +++ b/src/metal_src/unary.metal
-@@ -111,28 +111,31 @@ template <typename T>
+@@ -12,8 +12,13 @@ METAL_FUNC uint get_strided_index(
+     uint strided_i = 0;
+     for (uint d = 0; d < num_dims; d++) {
+         uint dim_idx = num_dims - 1 - d;
+-        strided_i += (idx % dims[dim_idx]) * strides[dim_idx];
+-        idx /= dims[dim_idx];
++        // torchnative (#536): 32-bit size arithmetic. `idx` and the result are
++        // `uint`, so this is the same index; a 64-bit `%` and `/` are emulated
++        // on Apple GPUs and made a strided element-wise op ~20x its contiguous
++        // twin (a transposed `[1, 9, 512, 64]` mul, M1: 0.85 vs 0.024 ms).
++        const uint dim_size = uint(dims[dim_idx]);
++        strided_i += (idx % dim_size) * uint(strides[dim_idx]);
++        idx /= dim_size;
+     }
+     return strided_i;
+ }
+@@ -111,28 +116,31 @@ template <typename T>
  }
  
  // Unary functions
@@ -624,7 +724,7 @@ index 11e7a9a..0a03228 100644
  }
  template <typename T> METAL_FUNC T id(T in) { return in; }
  template <typename T> METAL_FUNC T gelu_erf(T x) {
-@@ -183,8 +186,8 @@ define_unary_op(urelu, x < 0 ? 0 : x);
+@@ -183,8 +191,8 @@ define_unary_op(urelu, x < 0 ? 0 : x);
  define_unary_op(usilu, x / (1 + exp(-x)));
  define_unary_op(ugelu_erf, gelu_erf(x));
  define_unary_op(usqrt, sqrt(x));
@@ -635,7 +735,7 @@ index 11e7a9a..0a03228 100644
  define_unary_op(uexp, exp(x));
  define_unary_op(ulog, log(x));
  define_unary_op(uabs, abs(static_cast<float>(x)));
-@@ -274,7 +277,15 @@ init_const_set(u32, uint32_t);
+@@ -274,7 +282,15 @@ init_const_set(u32, uint32_t);
  init_unary(copy, uid, i64, int64_t);
  init_copy2d(i64, int64_t);
  init_const_set(i64, int64_t);
@@ -651,6 +751,26 @@ index 11e7a9a..0a03228 100644
  init_copy2d(i32, int32_t);
 +init_const_set(i32, int32_t);
  init_copy2d(i16, int16_t);
+diff --git a/src/metal_src/utils.metal b/src/metal_src/utils.metal
+index 8ee6b4a..a919bbc 100644
+--- a/src/metal_src/utils.metal
++++ b/src/metal_src/utils.metal
+@@ -40,8 +40,13 @@ METAL_FUNC uint get_strided_index(
+     uint strided_i = 0;
+     for (uint d = 0; d < num_dims; d++) {
+         uint dim_idx = num_dims - 1 - d;
+-        strided_i += (idx % dims[dim_idx]) * strides[dim_idx];
+-        idx /= dims[dim_idx];
++        // torchnative (#536): 32-bit size arithmetic. `idx` and the result are
++        // `uint`, so this is the same index; a 64-bit `%` and `/` are emulated
++        // on Apple GPUs and made a strided element-wise op ~20x its contiguous
++        // twin (a transposed `[1, 9, 512, 64]` mul, M1: 0.85 vs 0.024 ms).
++        const uint dim_size = uint(dims[dim_idx]);
++        strided_i += (idx % dim_size) * uint(strides[dim_idx]);
++        idx /= dim_size;
+     }
+     return strided_i;
+ }
 diff --git a/src/utils.rs b/src/utils.rs
 index b4cd96c..abef5ce 100644
 --- a/src/utils.rs
