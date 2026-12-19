@@ -216,23 +216,24 @@ def test_a_recorded_rmsnorm_replays_as_one_kernel_bit_equal_to_the_six_operators
     torch, _ = got
     torch.manual_seed(0)
     with torch.no_grad():
-        for weight_first in (True, False):
-            x, w = torch.randn(1, 3, 576), torch.randn(576)
+        for weight_first, n, rows, mag in ((True, 576, 3, 7.0), (False, 576, 3, 7.0), (True, 1, 5, 1.0),
+                                           (False, 7, 4, 1e-3), (True, 2049, 2, 1e3), (False, 64, 33, 1.0)):
+            x, w = torch.randn(1, rows, n), torch.randn(n)
             torch._C._capture_begin([x, w])
             out = _rms(torch, x, w, 1e-5, weight_first)
             trace = torch._C._capture_end([out])
             report = trace.fusion()
             assert report["fused_rms_norm"] == 1 and report["folded_into_fused"] == 5, report
             assert report["issued"] == len(trace) - 5 and report["refusals"] == [], report
-            x2, w2 = torch.randn(1, 3, 576) * 7.0, torch.randn(576)
+            x2, w2 = torch.randn(1, rows, n) * mag, torch.randn(n)
             torch._C._capture_replay_counters(True)
             (have,) = trace.replay([x2, w2])
             counters = torch._C._capture_replay_counters(True)
             assert counters["fused_rms_norm"] == 1 and counters["fused_fallbacks"] == 0, counters
             assert counters["dispatched"] == 0, counters   # nothing else was recorded
-            assert torch.equal(have, _rms(torch, x2, w2, 1e-5, weight_first)), "the fused kernel is not bit-equal"
+            assert torch.equal(have, _rms(torch, x2, w2, 1e-5, weight_first)), ("the fused kernel is not bit-equal", n, rows)
     print("ok   compile_replay: a recorded RMSNorm replays as one kernel, bit-equal to the six operators, "
-          "for both operand orders")
+          "for both operand orders, rows of 1 to 2049 and 2 to 33 of them")
 
 
 def test_an_rmsnorm_the_fuser_does_not_take_is_named_and_still_replays_unfused():
@@ -266,6 +267,17 @@ def test_an_rmsnorm_the_fuser_does_not_take_is_named_and_still_replays_unfused()
         x2 = torch.randn(2, 64, dtype=torch.float64)
         (have,) = trace.replay([x2, w])
         assert torch.equal(have, _rms(torch, x2, w)), "the unfused fallback changed the answer"
+        # float16 and bfloat16 are refused the same way and keep the eager answer (issue #505).
+        for dt in (torch.float16, torch.bfloat16):
+            x, w = torch.randn(2, 64, dtype=dt), torch.randn(64, dtype=dt)
+            torch._C._capture_begin([x, w])
+            out = _rms(torch, x, w)
+            trace = torch._C._capture_end([out])
+            report = trace.fusion()
+            assert report["fused_rms_norm"] == 0 and str(dt).split(".")[1] in report["refusals"][0], report
+            x2 = torch.randn(2, 64, dtype=dt)
+            (have,) = trace.replay([x2, w])
+            assert torch.equal(have, _rms(torch, x2, w)), ("the unfused fallback changed the answer", dt)
         # Fused by shape, refused at run time: grad mode on. The six run, the answer is eager's.
         x, w = torch.randn(2, 64), torch.randn(64)
         torch._C._capture_begin([x, w])
@@ -462,6 +474,17 @@ def test_a_recorded_silu_times_up_replays_as_one_kernel_bit_equal_to_the_two_ope
         assert report["fused_silu_mul"] == 0 and "float64" in report["refusals"][0], report
         (have,) = trace.replay([g, u])
         assert torch.equal(have, _gate(torch, g, u))
+        # float16 and bfloat16 are refused the same way and keep the eager answer (issue #505).
+        for dt in (torch.float16, torch.bfloat16):
+            x, w = torch.randn(2, 64, dtype=dt), torch.randn(64, dtype=dt)
+            torch._C._capture_begin([x, w])
+            out = _rms(torch, x, w)
+            trace = torch._C._capture_end([out])
+            report = trace.fusion()
+            assert report["fused_rms_norm"] == 0 and str(dt).split(".")[1] in report["refusals"][0], report
+            x2 = torch.randn(2, 64, dtype=dt)
+            (have,) = trace.replay([x2, w])
+            assert torch.equal(have, _rms(torch, x2, w)), ("the unfused fallback changed the answer", dt)
         # Fused by shape, refused at run time: grad mode on.
         g, u = torch.randn(2, 8), torch.randn(2, 8)
         torch._C._capture_begin([g, u])
@@ -536,6 +559,17 @@ def test_a_recorded_rotary_embedding_replays_as_one_kernel_bit_equal_to_the_six_
         assert report["fused_rope"] == 0 and any("float64" in r for r in report["refusals"]), report
         (have,) = trace.replay([x, cos, sin])
         assert torch.equal(have, _rope(torch, x, cos, sin))
+        # float16 and bfloat16 are refused the same way and keep the eager answer (issue #505).
+        for dt in (torch.float16, torch.bfloat16):
+            x, w = torch.randn(2, 64, dtype=dt), torch.randn(64, dtype=dt)
+            torch._C._capture_begin([x, w])
+            out = _rms(torch, x, w)
+            trace = torch._C._capture_end([out])
+            report = trace.fusion()
+            assert report["fused_rms_norm"] == 0 and str(dt).split(".")[1] in report["refusals"][0], report
+            x2 = torch.randn(2, 64, dtype=dt)
+            (have,) = trace.replay([x2, w])
+            assert torch.equal(have, _rms(torch, x2, w)), ("the unfused fallback changed the answer", dt)
         # Fused by shape, refused at run time: grad mode on.
         x, cos, sin = operands(2)
         torch._C._capture_begin([x, cos, sin])
