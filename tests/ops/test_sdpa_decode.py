@@ -735,6 +735,62 @@ def test_one_vector_exp_serves_rows_and_tiles_and_a_masked_key_weighs_zero():
     print(f"    sdpa_decode: exp = {c['exp']}; a masked key with value 1e30 leaks nothing at 1, 3 and 40 rows")
 
 
+def _tail_case(l, h, hk, s, d, ends, seed, fill):
+    """One call whose mask row i is 0 up to ends[i] keys and `fill` after."""
+    q = _dense(_lcg(h * l * d, seed), (1, h, l, d))
+    k = _dense(_lcg(hk * s * d, seed + 1), (1, hk, s, d))
+    v = _dense(_lcg(hk * s * d, seed + 2), (1, hk, s, d))
+    mask = []
+    for i in range(l):
+        mask += [0.0] * ends[i % len(ends)] + [fill] * (s - ends[i % len(ends)])
+    out, lse = _sdpa(q, k, v, _dense(mask, (1, 1, l, s)))
+    return _bits(_flat(out)) + _bits(_flat(lse))
+
+
+def test_keys_past_a_minus_inf_mask_tail_are_skipped_bit_for_bit():
+    """Issue #505: a static cache's unfilled tail is masked with -inf and not
+    read. A tail of -1e30 is finite, so nothing is skipped, and its weights are
+    exactly 0 too: the two calls must agree bit for bit. Rows that end at
+    different keys keep the longest; a -inf in the middle skips nothing."""
+    for l, h, hk, ends in [(1, 9, 3, [70]), (1, 4, 4, [1]), (3, 6, 2, [10, 20, 15]), (40, 4, 2, [33, 7])]:
+        s, d = 144, 16
+        a = _tail_case(l, h, hk, s, d, ends, 70 + l, float("-inf"))
+        b = _tail_case(l, h, hk, s, d, ends, 70 + l, -1e30)
+        assert a == b, (l, h, hk, ends)
+    q = _dense(_lcg(2 * 8, 80), (1, 2, 1, 8))
+    k = _dense(_lcg(2 * 30 * 8, 81), (1, 2, 30, 8))
+    v = _dense(_lcg(2 * 30 * 8, 82), (1, 2, 30, 8))
+    for fill in (float("-inf"), -1e30):
+        mask = [0.0] * 30
+        mask[4] = mask[5] = fill
+        got = _bits(_flat(_sdpa(q, k, v, _dense(mask, (1, 1, 1, 30)))[0]))
+        if fill == -1e30:
+            assert got == ref, "a -inf in the middle changed the answer"
+        ref = got
+
+
+def test_an_all_minus_inf_mask_reads_every_key_and_answers_nan():
+    q = _dense(_lcg(4 * 8, 83), (1, 4, 1, 8))
+    k = _dense(_lcg(2 * 12 * 8, 84), (1, 2, 12, 8))
+    v = _dense(_lcg(2 * 12 * 8, 85), (1, 2, 12, 8))
+    out, lse = _sdpa(q, k, v, _dense([float("-inf")] * 12, (1, 1, 1, 12)))
+    assert all(math.isnan(x) for x in _flat(out)), _flat(out)
+    assert all(math.isnan(x) for x in _flat(lse)), _flat(lse)
+
+
+def test_a_nan_in_a_skipped_value_row_is_not_read():
+    """What `is_causal` does past the diagonal: a skipped row is never read."""
+    q = _dense(_lcg(2 * 8, 86), (1, 2, 1, 8))
+    k = _dense(_lcg(2 * 10 * 8, 87), (1, 2, 10, 8))
+    vf = _lcg(2 * 10 * 8, 88)
+    for hk in range(2):
+        for e in range(8):
+            vf[(hk * 10 + 9) * 8 + e] = float("nan")
+    mask = [0.0] * 9 + [float("-inf")]
+    out, _ = _sdpa(q, k, _dense(vf, (1, 2, 10, 8)), _dense(mask, (1, 1, 1, 10)))
+    assert all(math.isfinite(x) for x in _flat(out)), _flat(out)
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     return _skip.run_tests(items, "ops/test_sdpa_decode")

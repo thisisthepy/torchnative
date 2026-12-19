@@ -86,6 +86,13 @@ Stated so a test can pin it (`tests/ops/test_sdpa_decode.py`):
 * a fully masked row answers NaN in the output and the logsumexp, exactly as the general path
   does (`exp(-inf - -inf)`), because that row is what a causal mask plus padding produces and
   `_softmax`'s documented answer is NaN;
+* keys past the last column whose additive mask is not `-inf` in some row are **not read**
+  (issue #505). A static cache masks its unfilled tail, so a decode step against a 144-key
+  cache holding 70 tokens reads 70 keys. Each skipped key would add `exp(-inf) = 0` to the sum
+  and `0 * v` to the output, so with finite cache entries the result is bit-identical to the
+  full pass (tested). A NaN or infinity stored in a skipped key or value row is not read and so
+  does not reach the output, which is what `is_causal` already does for keys past the diagonal.
+  When every mask entry is `-inf`, every key is read and the row answers NaN as above;
 * it is **not the general path's summation order** (that path sums the products in `gemm`'s
   blocked order and the weighted sum in a second GEMM, and on a build with Accelerate its `exp`
   is `vvexpf`), so against the general path and against upstream the agreement is a stated
