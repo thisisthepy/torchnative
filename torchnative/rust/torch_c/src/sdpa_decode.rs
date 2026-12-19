@@ -294,6 +294,10 @@ pub fn try_attend(
         }
         _ => None,
     };
+    let s = match &mask {
+        Some(m) => mask_extent(m, [b, h, l, s]),
+        None => s,
+    };
 
     let rows = b * h * l;
     let mut out = vec![0f32; rows * d];
@@ -357,6 +361,38 @@ pub fn try_attend(
 }
 
 /// The `float32` CPU storage from `start`, or `None` for any other storage.
+/// The keys a call has to read: `1 + ` the last key column whose additive
+/// mask is not `-inf` in some row, or all `s` when every entry is `-inf` (that
+/// row's answer stays the one the full pass gives). Keys past it are skipped
+/// (issue #505): a static cache masks its unfilled tail, and each of those
+/// keys adds `exp(-inf) = 0` to the sum and `0 * v` to the output, so with a
+/// finite cache the result is bit-identical. A NaN or infinity stored in a
+/// skipped key or value row is not read, as `is_causal` does not read the keys
+/// past the diagonal. docs/perf/SDPA_DECODE.md §2.1.
+fn mask_extent(m: &Mask<'_>, [b, h, l, s]: [usize; 4]) -> usize {
+    if m.s[3] == 0 {
+        return s;
+    }
+    let span = |n: usize, st: usize| if st == 0 { 1 } else { n };
+    let mut keep = 0;
+    for bi in 0..span(b, m.s[0]) {
+        for hi in 0..span(h, m.s[1]) {
+            for i in 0..span(l, m.s[2]) {
+                let row = bi * m.s[0] + hi * m.s[1] + i * m.s[2];
+                let mut j = s;
+                while j > keep && m.data[row + (j - 1) * m.s[3]] == f32::NEG_INFINITY {
+                    j -= 1;
+                }
+                keep = keep.max(j);
+                if keep == s {
+                    return s;
+                }
+            }
+        }
+    }
+    if keep == 0 { s } else { keep }
+}
+
 fn f32_slice(storage: &Storage, start: usize) -> Option<&[f32]> {
     match storage {
         Storage::Cpu(CpuStorage::F32(data)) => data.get(start..),
