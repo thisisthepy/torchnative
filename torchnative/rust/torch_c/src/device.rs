@@ -1974,7 +1974,7 @@ fn metal_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
 /// if a queue had been drained.
 #[pyfunction]
 #[pyo3(name = "_shim_metal_synchronize")]
-fn shim_metal_synchronize() -> PyResult<()> {
+pub(crate) fn shim_metal_synchronize() -> PyResult<()> {
     #[cfg(target_vendor = "apple")]
     {
         let m = mps_memory_device("_shim_metal_synchronize")?;

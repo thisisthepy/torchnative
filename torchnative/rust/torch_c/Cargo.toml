@@ -193,6 +193,9 @@ candle-core = { version = "0.11.0", default-features = false, features = ["metal
 # version is the one candle-core's `metal` feature already pulls in, patched to
 # the vendored fork below, so it adds no crate to the graph.
 candle-metal-kernels = "0.11.0"
+# For `MTLSize` in `src/fused_metal.rs`, the replay's own Metal kernels (#536).
+# The version candle-metal-kernels already depends on: no crate is added.
+objc2-metal = "0.3.2"
 
 # NVIDIA only, and **off unless asked for** -- which is the one way this entry
 # differs from the two above, and the reason it is a third entry rather than a

@@ -806,6 +806,83 @@ def test_a_length_dynamo_left_symbolic_gets_one_record_per_value():
           f"({stats['integer_records']} integer records, {stats['replayed']} replayed, none refused)")
 
 
+def test_a_new_length_replays_a_blend_of_two_records_and_records_nothing():
+    """Recording costs what the eager graph costs, so a record per prompt length put that
+    cost into each new prompt's first token (#536). Once a third length's record agrees
+    with the blend of the first two (each differing integer fitted as p * n + q), every
+    further length replays a blend: equal to eager, nothing captured."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, C = got
+    import torch.nn as nn
+
+    class Positional(nn.Module):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(0)
+            self.lin = nn.Linear(4, 4)
+
+        def forward(self, x):
+            length = x.shape[1]
+            pos = torch.arange(length).unsqueeze(-1).to(x.dtype)
+            y = self.lin(x) + pos
+            return y.reshape(length * 4)[: 2 * length - 1], length + 1
+
+    eager, compiled = Positional(), Positional()
+    C.replay_stats(reset=True)
+    C.attach_to_module(compiled, backend="replay")
+    with torch.no_grad():
+        for length in (6, 3, 5, 7, 2, 11, 7, 40):
+            x = torch.randn(1, length, 4)
+            (want, want_len), (have, have_len) = eager(x), compiled(x)
+            assert have_len == want_len == length + 1, (length, have_len)
+            assert torch.equal(have, want), (length, have, want)
+    stats = C.replay_stats()
+    assert stats["refused"] == 0 and stats["eager"] == 0, stats
+    assert stats["blended"] == 3, f"lengths 2, 11, 40 are blends (7 is the record that checks the blend): {stats}"
+    assert stats["integer_records"] == 3 and stats["captured"] == 4, stats
+    print(f"ok   compile_replay: new lengths replay blends of two records, equal to eager ({stats})")
+
+
+def test_a_cat_of_one_tensor_and_empties_hands_the_tensor_on_without_the_copy():
+    """`DynamicCache` starts a layer's cache as `cat([empty, k])`: a copy of `k` (#536).
+    When nothing writes to either, the replay hands `k` on; the value is the same, and a
+    cat whose source the graph also returns still copies."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, C = got
+    empty = torch.empty(1, 2, 0, 4)
+
+    class G:
+        @staticmethod
+        def forward(x):
+            k = x * 2
+            return (torch.cat([empty, k], dim=2) + 1,)
+
+    class Returned:
+        @staticmethod
+        def forward(x):
+            k = x * 2
+            return (torch.cat([empty, k], dim=2), k)
+
+    with torch.no_grad():
+        for graph, aliased in ((G, 1), (Returned, 0)):
+            run = C._replay_backend(graph, None)
+            x = torch.randn(1, 2, 3, 4)
+            run(x)
+            torch._C._capture_replay_counters(True)
+            y = torch.randn(1, 2, 3, 4)
+            have, want = run(y), graph.forward(y)
+            n = torch._C._capture_replay_counters(True)
+            assert all(torch.equal(a, b) for a, b in zip(have, want)), graph
+            assert n["same"] == aliased, (graph, n)
+    print("ok   compile_replay: cat([empty, k]) hands k on when nothing can tell, and copies when k is returned")
+
+
 def test_a_graph_the_recorder_refuses_runs_eagerly_and_says_why():
     """The back end itself, handed a graph whose shape depends on data (`nonzero`):
     the recorder refuses it by name, every call runs the graph as it is, and the
@@ -851,14 +928,17 @@ def test_a_graph_the_recorder_refuses_runs_eagerly_and_says_why():
     assert stats["integer_records"] == 2 and stats["captured"] == 2 and stats["replayed"] == 3, stats
     assert stats["refused"] == 0 and stats["eager"] == 0, stats
     # Past the bound the further values run eagerly and say so once; the held ones still replay.
+    # (`n * n` is not p * n + q, so the third record refuses the blend and says why.)
     C.replay_stats(reset=True)
-    run = C._replay_backend(type("G", (), {"forward": staticmethod(lambda x, n: x * n)}), None)
+    run = C._replay_backend(type("G", (), {"forward": staticmethod(lambda x, n: x * (n * n))}), None)
     with torch.no_grad():
         for n in list(range(C._REPLAY_INT_RECORDS + 3)) + [0, 1]:
-            assert torch.equal(run(torch.ones(2), n), torch.full((2,), float(n))), n
+            assert torch.equal(run(torch.ones(2), n), torch.full((2,), float(n * n))), n
     stats = C.replay_stats()
     assert stats["captured"] == C._REPLAY_INT_RECORDS and stats["eager"] == 3 and stats["replayed"] == 2, stats
+    assert stats["blended"] == 0, stats
     assert sum("combinations of integer graph inputs" in r for r in stats["reasons"]) == 1, stats["reasons"]
+    assert sum("not one program with sizes in it" in r for r in stats["reasons"]) == 1, stats["reasons"]
     print("ok   compile_replay: a graph the recorder refuses runs eagerly, and replay_stats() carries the recorder's reason")
 
 

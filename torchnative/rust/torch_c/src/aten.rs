@@ -10538,10 +10538,14 @@ fn sdpa_flash_cpu(
     #[cfg(target_vendor = "apple")]
     if !crate::flash::reference_enabled() {
         let (q0, k0, v0) = (query.tensor()?, key.tensor()?, value.tensor()?);
-        if crate::sdpa_metal::eligible(q0, k0, v0, attn_mask.is_some(), is_causal) {
+        let mask0 = match attn_mask.as_ref() {
+            Some(mask) => Some(mask.tensor()?),
+            None => None,
+        };
+        if crate::sdpa_metal::eligible(q0, k0, v0, mask0, is_causal) {
             let dims = q0.dims().to_vec();
             let scale = scale.unwrap_or_else(|| 1.0 / (dims[3] as f64).sqrt());
-            let out = crate::sdpa_metal::attend(q0, k0, v0, scale as f32, is_causal)
+            let out = crate::sdpa_metal::attend(q0, k0, v0, mask0, scale as f32, is_causal)
                 .map_err(|e| candle_err(OP, e))?;
             // Not computed (see `sdpa_metal`): a meta tensor of upstream's
             // shape and dtype, so a reader is refused rather than misinformed.
@@ -11582,6 +11586,16 @@ pub(crate) fn rms_norm_f32_fused(
         (Ok(xt), Ok(wt)) => (xt, wt),
         _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
     };
+    #[cfg(target_vendor = "apple")]
+    if xt.device().is_metal() {
+        return match crate::fused_metal::rms_norm(&xt, &wt, eps) {
+            Err(why) => Ok(Err(why)),
+            Ok(done) => {
+                let out = done.map_err(|e| candle_err("crate::fused_metal::rms_norm (fused, Metal)", e))?;
+                Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+            }
+        };
+    }
     if !xt.device().is_cpu() || !wt.device().is_cpu() {
         return Ok(Err("an operand is not on the host".to_owned()));
     }
@@ -11662,6 +11676,16 @@ pub(crate) fn silu_mul_f32_fused(
         (Ok(gt), Ok(ut)) => (gt, ut),
         _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
     };
+    #[cfg(target_vendor = "apple")]
+    if gt.device().is_metal() {
+        return match crate::fused_metal::silu_mul(&gt, &ut) {
+            Err(why) => Ok(Err(why)),
+            Ok(done) => {
+                let out = done.map_err(|e| candle_err("crate::fused_metal::silu_mul (fused, Metal)", e))?;
+                Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+            }
+        };
+    }
     if !gt.device().is_cpu() || !ut.device().is_cpu() {
         return Ok(Err("an operand is not on the host".to_owned()));
     }
@@ -11715,6 +11739,16 @@ pub(crate) fn rope_f32_fused(
         (Ok(a), Ok(b), Ok(c)) => (a, b, c),
         _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
     };
+    #[cfg(target_vendor = "apple")]
+    if xt.device().is_metal() {
+        return match crate::fused_metal::rope(&xt, &ct, &st) {
+            Err(why) => Ok(Err(why)),
+            Ok(done) => {
+                let out = done.map_err(|e| candle_err("crate::fused_metal::rope (fused, Metal)", e))?;
+                Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+            }
+        };
+    }
     let dims = xt.dims().to_vec();
     if dims.len() != 4 || ct.dims().len() != 4 || st.dims().len() != 4 {
         return Ok(Err("an operand is not 4-D".to_owned()));
@@ -16775,6 +16809,26 @@ fn cumsum_default(
         cumsum_host_scan(OP, &source, dim, storage.is_int(), tag)?
     } else if n == 0 {
         source.fast_to(storage).map_err(|e| candle_err(OP, e))?
+    } else if storage.is_int() && n > 2 {
+        // **Integers off the CPU: a log-step scan** (#536). Step `s` (1, 2,
+        // 4, ...) adds the running sums `s` places back: `r[i] += r[i - s]`
+        // for `i >= s`. After `ceil(log2 n)` steps `r[i]` is `x[0] + ... +
+        // x[i]`. Integer addition (wrapping, as below) is associative, so the
+        // result is exactly the sequential loop's, in about `3 log2 n`
+        // launches instead of `n`: a 512-long mask row on `mps` (the causal
+        // mask Dynamo's trace of a Llama builds) took 16.6 ms as `n` launches.
+        let mut running = source.contiguous().map_err(|e| candle_err(OP, e))?;
+        let mut step = 1;
+        while step < n {
+            let head = running.narrow(dim, 0, step).map_err(|e| candle_err(OP, e))?;
+            let tail = running
+                .narrow(dim, step, n - step)
+                .and_then(|t| t.add(&running.narrow(dim, 0, n - step)?))
+                .map_err(|e| candle_err(OP, e))?;
+            running = Tensor::cat(&[&head, &tail], dim).map_err(|e| candle_err(OP, e))?;
+            step *= 2;
+        }
+        running.fast_to(storage).map_err(|e| candle_err(OP, e))?
     } else {
         let mut running = source.narrow(dim, 0, 1).map_err(|e| candle_err(OP, e))?;
         let mut parts: Vec<Tensor> = Vec::with_capacity(n);

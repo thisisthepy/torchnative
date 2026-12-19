@@ -2329,6 +2329,13 @@ pub(crate) enum Kind {
     /// grouped-query repeat of a cache (`c[:, :, None].expand(..).reshape(..)`):
     /// run with the caches themselves, which the kernel indexes by group.
     GqaSdpa(GqaSdpa),
+    /// The same pure call as node `.0` (`CSE_OPS`, same operands, no write
+    /// reaching either): its results are node `.0`'s, and nothing runs.
+    Same(usize),
+    /// A `cat` of one tensor and empty ones (the `DynamicCache` prefill:
+    /// `cat([empty, k])`), where no write reaches the result or the tensor:
+    /// its value is the tensor's, which is handed on without the copy.
+    Alias(Ref),
 }
 
 /// The caches an attention node reads in place of its repeated key and value.
@@ -2382,10 +2389,82 @@ pub(crate) struct Plan {
     pub(crate) fused_rope: usize,
     pub(crate) gqa_sdpa: usize,
     pub(crate) view_only: usize,
+    /// Nodes that are another node's pure call repeated (`Kind::Same`).
+    pub(crate) same: usize,
+    /// Attention nodes read only as `transpose(1, 2).contiguous()`: issued
+    /// with `sdpa_metal::OUT_BLHD` set, so the copy finds nothing to do.
+    pub(crate) blhd: Vec<bool>,
     /// Of `view_only`: residual adds (`add` read by an RMSNorm) run without the dispatcher.
     pub(crate) fast_adds: usize,
     /// Of `view_only`: `_to_copy` nodes that may be a no-op at run time.
     pub(crate) maybe_noop_to: usize,
+}
+
+/// Pure ops a plan may merge when repeated (`Kind::Same`): their result is a
+/// function of their operands and literals alone (no randomness, no state).
+const CSE_OPS: &[&str] = &[
+    "aten.scalar_tensor.default",
+    "aten.where.ScalarSelf",
+    "aten.where.ScalarOther",
+    "aten.where.Scalar",
+    "aten.where.self",
+    "aten.full.default",
+    "aten.arange.default",
+    "aten.arange.start",
+    "aten.arange.start_step",
+    "aten.eq.Tensor",
+    "aten.eq.Scalar",
+    "aten.ne.Scalar",
+    "aten.le.Tensor",
+    "aten.lt.Tensor",
+    "aten.ge.Tensor",
+    "aten.gt.Tensor",
+    "aten.bitwise_and.Tensor",
+    "aten.bitwise_or.Tensor",
+    "aten.logical_not.default",
+    "aten._to_copy.default",
+];
+
+/// Appends `arg` to a merge key: a literal by its type and `repr`, an operand
+/// by its (merged) producer. False when an operand is one a write reaches or
+/// a literal has no stable `repr`.
+fn cse_key(
+    py: Python<'_>,
+    arg: &Arg,
+    rep_of: &[usize],
+    key: &mut String,
+    root_written: &mut dyn FnMut(Ref) -> bool,
+) -> bool {
+    use std::fmt::Write as _;
+    match arg {
+        Arg::Value(reference) => {
+            if root_written(*reference) {
+                return false;
+            }
+            let _ = match *reference {
+                Ref::Input(k) => write!(key, "|i{k}"),
+                Ref::Const(k) => write!(key, "|c{k}"),
+                Ref::Node { node, output } => write!(key, "|n{}.{output}", rep_of.get(node).copied().unwrap_or(node)),
+            };
+            true
+        }
+        Arg::Literal(object) => {
+            let bound = object.bind(py);
+            let Ok(text) = bound.repr() else { return false };
+            let _ = write!(key, "|{}:{}", bound.get_type().name().map(|n| n.to_string()).unwrap_or_default(), text);
+            true
+        }
+        Arg::List(items) | Arg::Tuple(items) => {
+            key.push_str("|[");
+            for item in items {
+                if !cse_key(py, item, rep_of, key, root_written) {
+                    return false;
+                }
+            }
+            key.push(']');
+            true
+        }
+    }
 }
 
 const VIEW_ONLY_OPS: &[&str] = &[
@@ -2471,6 +2550,170 @@ impl PyCaptureTrace {
             },
         }
     }
+}
+
+/// The walk behind `blend` and `agrees`: two traces of one program, recorded
+/// at sizes `n_a` and `n_b`, merged into the trace at size `n`. `strict`
+/// (`agrees`) refuses any integer the two disagree on.
+struct Blend<'py> {
+    py: Python<'py>,
+    n_a: i64,
+    n_b: i64,
+    n: i64,
+    strict: bool,
+}
+
+impl<'py> Blend<'py> {
+    fn int(&self, a: i64, b: i64, what: &dyn Fn() -> String) -> Result<i64, String> {
+        if a == b {
+            return Ok(a);
+        }
+        if self.strict {
+            return Err(format!("{} is {a} in one record and {b} in the other", what()));
+        }
+        let d = self.n_b - self.n_a;
+        if d == 0 || (b - a) % d != 0 {
+            return Err(format!("{} is {a} at {} and {b} at {}: not a * n + b with integers", what(), self.n_a, self.n_b));
+        }
+        let slope = (b - a) / d;
+        Ok(a + slope * (self.n - self.n_a))
+    }
+
+    fn usize(&self, a: usize, b: usize, what: &dyn Fn() -> String) -> Result<usize, String> {
+        let v = self.int(a as i64, b as i64, what)?;
+        usize::try_from(v).map_err(|_| format!("{} is negative at {}", what(), self.n))
+    }
+
+    fn meta(&self, a: &TensorMeta, b: &TensorMeta, what: &dyn Fn() -> String) -> Result<TensorMeta, String> {
+        if a.dtype != b.dtype || a.device != b.device || a.shape.len() != b.shape.len() {
+            return Err(format!("{} differs in dtype, device or rank", what()));
+        }
+        let shape = a
+            .shape
+            .iter()
+            .zip(&b.shape)
+            .enumerate()
+            .map(|(k, (&x, &y))| self.usize(x, y, &|| format!("{} dim {k}", what())))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(TensorMeta { shape, dtype: a.dtype, device: a.device.clone() })
+    }
+
+    fn arg(&self, a: &Arg, b: &Arg, what: &dyn Fn() -> String) -> Result<Arg, String> {
+        match (a, b) {
+            (Arg::Value(x), Arg::Value(y)) if x == y => Ok(Arg::Value(*x)),
+            (Arg::List(x), Arg::List(y)) | (Arg::Tuple(x), Arg::Tuple(y)) if x.len() == y.len() => {
+                let items = x
+                    .iter()
+                    .zip(y)
+                    .enumerate()
+                    .map(|(k, (p, q))| self.arg(p, q, &|| format!("{}[{k}]", what())))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(if matches!(a, Arg::List(_)) { Arg::List(items) } else { Arg::Tuple(items) })
+            }
+            (Arg::Literal(x), Arg::Literal(y)) => {
+                let (x, y) = (x.bind(self.py), y.bind(self.py));
+                let exact_int = |o: &Bound<'_, PyAny>| o.is_exact_instance_of::<pyo3::types::PyInt>();
+                if exact_int(x) && exact_int(y) {
+                    let (p, q) = match (x.extract::<i64>(), y.extract::<i64>()) {
+                        (Ok(p), Ok(q)) => (p, q),
+                        _ => return Err(format!("{} is an integer past 64 bits", what())),
+                    };
+                    if p == q {
+                        return Ok(Arg::Literal(x.clone().unbind()));
+                    }
+                    let v = self.int(p, q, what)?;
+                    return Ok(Arg::Literal(v.into_pyobject(self.py).map_err(|e| e.to_string())?.into_any().unbind()));
+                }
+                let same = x.get_type().is(&y.get_type()) && x.eq(y).unwrap_or(false);
+                if same {
+                    Ok(Arg::Literal(x.clone().unbind()))
+                } else {
+                    Err(format!("{} differs ({} vs {})", what(), x.repr().map(|r| r.to_string()).unwrap_or_default(), y.repr().map(|r| r.to_string()).unwrap_or_default()))
+                }
+            }
+            _ => Err(format!("{} differs in kind", what())),
+        }
+    }
+
+    fn trace(&mut self, a: &PyCaptureTrace, b: &PyCaptureTrace) -> Result<PyCaptureTrace, String> {
+        let py = self.py;
+        if a.nodes.len() != b.nodes.len() || a.inputs.len() != b.inputs.len() || a.consts.len() != b.consts.len() {
+            return Err(format!(
+                "the records differ in size ({} / {} nodes, {} / {} inputs, {} / {} constants)",
+                a.nodes.len(), b.nodes.len(), a.inputs.len(), b.inputs.len(), a.consts.len(), b.consts.len()
+            ));
+        }
+        if a.outputs != b.outputs || a.in_place != b.in_place {
+            return Err("the records return different values".to_owned());
+        }
+        for (k, (x, y)) in a.const_objects.iter().zip(&b.const_objects).enumerate() {
+            // An empty tensor has no values to read: the empty key/value a
+            // `DynamicCache` makes afresh for every forward (60 of them in
+            // SmolLM2-135M) is the same constant at any length.
+            let empty = a.consts[k].shape.iter().product::<usize>() == 0;
+            if a.consts[k] != b.consts[k] || !(empty || x.bind(py).is(y.bind(py))) {
+                return Err(format!("constant {k} is a different object"));
+            }
+        }
+        let inputs = a
+            .inputs
+            .iter()
+            .zip(&b.inputs)
+            .enumerate()
+            .map(|(k, (x, y))| self.meta(x, y, &|| format!("input {k}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut nodes = Vec::with_capacity(a.nodes.len());
+        for (i, (x, y)) in a.nodes.iter().zip(&b.nodes).enumerate() {
+            if x.op != y.op || x.sequence != y.sequence || x.args.len() != y.args.len() || x.kwargs.len() != y.kwargs.len() || x.outputs.len() != y.outputs.len() {
+                return Err(format!("node {i} is {} in one record and {} in the other", x.op, y.op));
+            }
+            let args = x
+                .args
+                .iter()
+                .zip(&y.args)
+                .enumerate()
+                .map(|(k, (p, q))| self.arg(p, q, &|| format!("node {i} ({}) argument {k}", x.op)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut kwargs = Vec::with_capacity(x.kwargs.len());
+            for ((name, p), (other, q)) in x.kwargs.iter().zip(&y.kwargs) {
+                if name != other {
+                    return Err(format!("node {i} ({}) has keyword {name} in one record and {other} in the other", x.op));
+                }
+                kwargs.push((name.clone(), self.arg(p, q, &|| format!("node {i} ({}) keyword {name}", x.op))?));
+            }
+            let outputs = x
+                .outputs
+                .iter()
+                .zip(&y.outputs)
+                .enumerate()
+                .map(|(k, (p, q))| match (p, q) {
+                    (Slot::Tensor(p), Slot::Tensor(q)) => self.meta(p, q, &|| format!("node {i} ({}) result {k}", x.op)).map(Slot::Tensor),
+                    (Slot::Other, Slot::Other) => Ok(Slot::Other),
+                    _ => Err(format!("node {i} ({}) result {k} differs in kind", x.op)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            nodes.push(Node { op: x.op.clone(), args, kwargs, outputs, sequence: x.sequence });
+        }
+        Ok(PyCaptureTrace {
+            nodes,
+            inputs,
+            consts: a.consts.clone(),
+            const_objects: a.const_objects.iter().map(|o| o.clone_ref(py)).collect(),
+            const_stamps: a.const_stamps.clone(),
+            unattributed_at: a.unattributed_at,
+            outputs: a.outputs.clone(),
+            in_place: a.in_place,
+            release_after: std::sync::OnceLock::new(),
+            plan: std::sync::OnceLock::new(),
+        })
+    }
+}
+
+fn blend_traces(py: Python<'_>, a: &PyCaptureTrace, b: &PyCaptureTrace, n_a: i64, n_b: i64, n: i64) -> Result<PyCaptureTrace, String> {
+    if n_a == n_b {
+        return Err("the two records were made at the same size".to_owned());
+    }
+    Blend { py, n_a, n_b, n, strict: false }.trace(a, b)
 }
 
 /// Read the recorded graph once and decide how each node is issued: RMSNorm
@@ -2657,6 +2900,106 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         }
     }
 
+    // Repeated pure calls (#536). The graph Dynamo traces of a Llama converts
+    // its one causal mask to an additive one in every layer (`scalar_tensor`
+    // then `where`, 30 times in SmolLM2-135M, about 0.45 ms a layer on `mps`).
+    // A node of `CSE_OPS` whose op, literals and operands (operands compared
+    // after this mapping, so chains collapse) equal an earlier node's is that
+    // node, provided no write reaches either result or any operand: then both
+    // calls compute the same values whenever they run.
+    let mut same = 0usize;
+    {
+        let mut rep_of: Vec<usize> = (0..n).collect();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for (index, node) in nodes.iter().enumerate() {
+            if !matches!(kinds[index], Kind::Plain) || !CSE_OPS.contains(&node.op.as_str()) || written[index] {
+                continue;
+            }
+            let mut key = node.op.clone();
+            let mut clean = true;
+            for arg in node.args.iter().chain(node.kwargs.iter().map(|(_, a)| a)) {
+                if !cse_key(py, arg, &rep_of, &mut key, &mut |r| root_written(r)) {
+                    clean = false;
+                    break;
+                }
+            }
+            for (name, _) in &node.kwargs {
+                key.push('|');
+                key.push_str(name);
+            }
+            if !clean {
+                continue;
+            }
+            match seen.get(&key) {
+                Some(&first) if !written[first] => {
+                    rep_of[index] = first;
+                    kinds[index] = Kind::Same(first);
+                    same += 1;
+                }
+                _ => {
+                    seen.insert(key, index);
+                }
+            }
+        }
+    }
+
+    // A cat of one tensor with empty ones (#536: 60 copies of the keys and
+    // values a 512-token SmolLM2-135M prefill puts in its cache).
+    for (index, node) in nodes.iter().enumerate() {
+        if node.op != "aten.cat.default" || !matches!(kinds[index], Kind::Plain) || written[index] {
+            continue;
+        }
+        let Some(Arg::List(items)) = arg_at(node, 0, "tensors") else { continue };
+        let mut full: Option<Ref> = None;
+        let mut ok = true;
+        for item in items {
+            let Some(r) = value_of(Some(item)) else { ok = false; break };
+            match trace.meta_of(r) {
+                Some(m) if m.shape.iter().product::<usize>() == 0 => {}
+                Some(_) if full.is_none() => full = Some(r),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let Some(src) = full.filter(|_| ok) else { continue };
+        let out = match node.outputs.first() {
+            Some(Slot::Tensor(m)) => m,
+            _ => continue,
+        };
+        // A node's own result, the same shape, nothing writing to it: then the
+        // copy is not observable by anything this trace or its caller does
+        // (the source is not returned, so the caller holds only the result).
+        let fresh = matches!(src, Ref::Node { node: s, .. } if !returned[s] && !root_written(src));
+        if fresh && trace.meta_of(src) == Some(out) {
+            kinds[index] = Kind::Alias(src);
+            same += 1;
+        }
+    }
+
+    // Attention read only as `transpose(1, 2).contiguous()` (#536: the
+    // `[b, h, l, d] -> [b, l, h, d]` copy after every layer's attention).
+    let mut blhd = vec![false; n];
+    for at in 0..n {
+        if !nodes[at].op.contains("scaled_dot_product") || returned[at] || written[at] {
+            continue;
+        }
+        let [t] = consumers[at].as_slice() else { continue };
+        let t = *t;
+        let reads_out0 = matches!(arg_at(&nodes[t], 0, "self"), Some(Arg::Value(Ref::Node { node, output: 0 })) if *node == at);
+        let swaps = nodes[t].op == "aten.transpose.int"
+            && matches!((int_arg(py, arg_at(&nodes[t], 1, "dim0")), int_arg(py, arg_at(&nodes[t], 2, "dim1"))), (Some(1), Some(2)) | (Some(2), Some(1)));
+        if !reads_out0 || !swaps || returned[t] || written[t] {
+            continue;
+        }
+        if let [c] = consumers[t].as_slice() {
+            if nodes[*c].op == "aten.contiguous.default" {
+                blhd[at] = true;
+            }
+        }
+    }
+
     // Views, and the nodes that are views for the replay's purposes.
     let mut view_only = 0usize;
     let mut maybe_noop_to = 0usize;
@@ -2733,7 +3076,7 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         view_only += 1;
         fast_adds += 1;
     }
-    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, gqa_sdpa, view_only, fast_adds, maybe_noop_to }
+    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, gqa_sdpa, view_only, same, blhd, fast_adds, maybe_noop_to }
 }
 
 /// The caches behind the attention at `at`, `Ok(None)` when neither operand is
@@ -2831,6 +3174,11 @@ fn match_gqa_sdpa(
     for (name, r) in [("key", key), ("value", value)] {
         match trace.meta_of(r) {
             Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu") => {}
+            // On `mps` the attention op takes the grouped caches as they are
+            // too: the fused Metal kernel indexes key/value heads by group
+            // (`sdpa_metal`), and the unfused branch repeats them itself
+            // (#536: the prefill's 60 repeat copies a forward).
+            Some(m) if m.device.starts_with("mps") => {}
             Some(m) => return Err(format!("the {name} cache is torch.{} on {}", m.dtype.name(), m.device)),
             None => return Err(format!("the {name} cache is not a recorded tensor")),
         }
@@ -2838,6 +3186,11 @@ fn match_gqa_sdpa(
     inner.extend(more);
     inner.sort_unstable();
     Ok(Some(GqaSdpa { inner, key, value }))
+}
+
+/// Devices the fused kernels run on: the host's, and `mps` (`fused_metal`).
+fn fused_device(label: &str) -> bool {
+    label.starts_with("cpu") || (cfg!(target_vendor = "apple") && label.starts_with("mps"))
 }
 
 fn int_arg(py: Python<'_>, a: Option<&Arg>) -> Option<i64> {
@@ -2968,7 +3321,7 @@ fn match_rope(
     let cos = other_of(m1, x).ok_or_else(|| format!("product node {m1} does not multiply x by a tensor"))?;
     for (name, reference) in [("x", x), ("cos", cos), ("sin", sin)] {
         match trace.meta_of(reference) {
-            Some(meta) if meta.dtype == TorchDType::Float32 && meta.device.starts_with("cpu") => {
+            Some(meta) if meta.dtype == TorchDType::Float32 && fused_device(&meta.device) => {
                 if meta.shape.len() != 4 {
                     return Err(format!("the {name} is {}-D, and the fused kernel takes 4-D", meta.shape.len()));
                 }
@@ -3027,7 +3380,7 @@ fn match_silu_mul(
     }
     for (name, reference) in [("gate", gate), ("up", up)] {
         match trace.meta_of(reference) {
-            Some(meta) if meta.dtype == TorchDType::Float32 && meta.device.starts_with("cpu") => {}
+            Some(meta) if meta.dtype == TorchDType::Float32 && fused_device(&meta.device) => {}
             Some(meta) => {
                 return Err(format!(
                     "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",
@@ -3137,7 +3490,7 @@ fn match_rms_norm(
 
     for (name, reference) in [("input", x), ("weight", weight)] {
         match trace.meta_of(reference) {
-            Some(meta) if meta.dtype == TorchDType::Float32 && meta.device.starts_with("cpu") => {}
+            Some(meta) if meta.dtype == TorchDType::Float32 && fused_device(&meta.device) => {}
             Some(meta) => {
                 return Err(format!(
                     "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",
@@ -3164,6 +3517,7 @@ static REPLAY_FUSED_RMS_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::
 static REPLAY_FUSED_SILU_MUL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_ROPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_GQA_SDPA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_QUANTIZED_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -3177,6 +3531,16 @@ fn note_fallback(reason: &str) {
 }
 
 fn profile_add(op: &str, started: std::time::Instant) {
+    // `TORCHNATIVE_REPLAY_PROFILE_SYNC=1`: drain the Metal queue after every
+    // node, so a row is the node's device time and not only its enqueue
+    // (#536, the `mps` prefill). Slows the replay; for diagnosis only.
+    #[cfg(target_vendor = "apple")]
+    {
+        static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SYNC.get_or_init(|| matches!(std::env::var("TORCHNATIVE_REPLAY_PROFILE_SYNC").as_deref(), Ok("1"))) {
+            let _ = crate::device::shim_metal_synchronize();
+        }
+    }
     let spent = started.elapsed().as_nanos() as u64;
     let mut table = REPLAY_PROFILE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
     let row = table.entry(op.to_owned()).or_insert((0, 0));
@@ -3199,6 +3563,7 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("fused_silu_mul", take(&REPLAY_FUSED_SILU_MUL))?;
     out.set_item("fused_rope", take(&REPLAY_FUSED_ROPE))?;
     out.set_item("gqa_sdpa", take(&REPLAY_GQA_SDPA))?;
+    out.set_item("same", take(&REPLAY_SAME))?;
     out.set_item("quantized_linear", take(&REPLAY_QUANTIZED_LINEAR))?;
     out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
     let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3243,6 +3608,25 @@ impl PyCaptureTrace {
         self.nodes.len()
     }
 
+    /// This trace at the size `n`, from it (recorded at `n_self`) and `other`,
+    /// the same graph recorded at `n_other` (issue #536: a prompt length
+    /// should not cost a new record). The two must be the same program: the
+    /// same ops on the same references, equal literals but for integers, the
+    /// same constants. Every integer the two disagree on (a literal, a list
+    /// entry, a recorded shape) is `a * n + b` with `a`, `b` integers fitted
+    /// from the pair; one that does not fit, or anything else that differs,
+    /// is a `ValueError` naming it. Whether the fit is the program's rule is
+    /// not proven by two points: `agrees` against a third record is.
+    fn blend(&self, py: Python<'_>, other: PyRef<'_, PyCaptureTrace>, n_self: i64, n_other: i64, n: i64) -> PyResult<PyCaptureTrace> {
+        blend_traces(py, self, &other, n_self, n_other, n).map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    /// `None` when `other` is this program exactly (ops, references, literals,
+    /// recorded metadata, constants), else the first difference in words.
+    fn agrees(&self, py: Python<'_>, other: PyRef<'_, PyCaptureTrace>) -> Option<String> {
+        Blend { py, n_a: 0, n_b: 1, n: 0, strict: true }.trace(self, &other).err()
+    }
+
     /// What a replay does with this trace's nodes (issue #536): how many are
     /// issued as recorded, as views without the dispatcher, and folded into a
     /// fused kernel, and every pattern the fuser looked at and did not take.
@@ -3255,6 +3639,7 @@ impl PyCaptureTrace {
         out.set_item("fused_silu_mul", plan.fused_silu_mul)?;
         out.set_item("fused_rope", plan.fused_rope)?;
         out.set_item("gqa_sdpa", plan.gqa_sdpa)?;
+        out.set_item("same", plan.same)?;
         out.set_item("folded_into_fused", folded)?;
         out.set_item("view_only", plan.view_only)?;
         out.set_item("fast_residual_adds", plan.fast_adds)?;
@@ -3599,6 +3984,13 @@ impl PyCaptureTrace {
                     Kind::Inner(runs_at) => runs_at,
                     _ => index,
                 };
+                // A merged node hands on its first's results at its own place.
+                if let Kind::Same(first) = plan.kinds[index] {
+                    last[first] = last[first].max(index);
+                }
+                if let Kind::Alias(Ref::Node { node: src, .. }) = plan.kinds[index] {
+                    last[src] = last[src].max(index);
+                }
                 for &read in &seen {
                     if read < last.len() {
                         last[read] = last[read].max(at);
@@ -3686,8 +4078,24 @@ impl PyCaptureTrace {
         let (mut held, mut held_peak) = (0usize, 0usize);
         for index in 0..self.nodes.len() {
             let kind = plan.map(|p| &p.kinds[index]);
+            #[cfg(target_vendor = "apple")]
+            let blhd = plan.is_some_and(|p| p.blhd[index]);
+            #[cfg(target_vendor = "apple")]
+            if blhd {
+                crate::sdpa_metal::OUT_BLHD.with(|c| c.set(true));
+            }
             match kind {
                 Some(Kind::Inner(_)) => env.nodes.push(Vec::new()),
+                Some(Kind::Alias(src)) => {
+                    REPLAY_SAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let v = env.get(py, *src)?.unbind();
+                    env.nodes.push(vec![v]);
+                }
+                Some(Kind::Same(first)) => {
+                    REPLAY_SAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let outs: Vec<Py<PyAny>> = env.nodes[*first].iter().map(|o| o.clone_ref(py)).collect();
+                    env.nodes.push(outs);
+                }
                 Some(Kind::RmsNorm(fused)) => {
                     let started = REPLAY_PROFILE
                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -3767,6 +4175,12 @@ impl PyCaptureTrace {
                     let slots = self.exec_node(py, &env, index, matches!(other, Some(Kind::ViewOnly)))?;
                     env.nodes.push(slots);
                 }
+            }
+            // Not taken (an ineligible call): nothing may inherit the request.
+            // A stale flag would still give the right values, transposed strides.
+            #[cfg(target_vendor = "apple")]
+            if blhd {
+                crate::sdpa_metal::OUT_BLHD.with(|c| c.set(false));
             }
             held += 1;
             held_peak = held_peak.max(held);
