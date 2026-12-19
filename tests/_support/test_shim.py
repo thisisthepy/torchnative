@@ -26808,6 +26808,11 @@ _MPS_READBACK_HELPERS = (
 # with the reason. Kept as data rather than as a filter in the scan so that the
 # scan cannot quietly grow an excuse: adding a name here is a visible edit.
 _MPS_READBACK_EXEMPT = {
+    "rms_norm_rows": "the host branch of the replay's fused RMSNorm; its only "
+                     "caller, `rms_norm_f32_fused`, returns before it unless "
+                     "both operands are on the CPU (Metal takes "
+                     "`fused_metal::rms_norm`, any other device is refused), so "
+                     "its `to_vec1` calls read host tensors only (#505).",
     "host_step": "narrows a host constant built by `host_const` / `host_full`; "
                  "its condition requires the tensor to be on the CPU, so the "
                  "`to_vec1` reads a Python scalar's own f64, never device "
