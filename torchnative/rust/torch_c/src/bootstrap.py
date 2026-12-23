@@ -3539,6 +3539,7 @@ class _ArgPlan:
         "scalar_int",
         "int_list",
         "scalar_type",
+        "coerces",
         "default_source",
         "has_default",
         "predicate",
@@ -3564,6 +3565,8 @@ class _ArgPlan:
         # A `ScalarType` position, where a Python scalar type (`int`, `float`,
         # `bool`, `complex`) maps to its `torch.dtype` singleton (#268).
         self.scalar_type = bool(not is_list and base == "ScalarType")
+        # Whether any of the four rules above can change the value at all.
+        self.coerces = self.scalar_int or self.int_list or self.scalar_type
         # `_Argument.has_default_value()` is exactly this test. The SOURCE
         # text, not the value: `_is_schema_default` compares on the spelling.
         self.default_source = argument.default_source
@@ -3734,7 +3737,9 @@ class _Overloads:
             if not parameter.predicate(value):
                 return False
             # `coerce`'s rules, with their preconditions precomputed.
-            if (
+            if not parameter.coerces:
+                pass
+            elif (
                 parameter.sized_int_list
                 and isinstance(value, int)
                 and not isinstance(value, bool)
@@ -3814,7 +3819,9 @@ class _Overloads:
                     bound = None
                     break
                 # `coerce`'s rules, with their preconditions precomputed.
-                if (
+                if not parameter.coerces:
+                    pass
+                elif (
                     parameter.sized_int_list
                     and isinstance(value, int)
                     and not isinstance(value, bool)
@@ -6199,21 +6206,43 @@ def _fast_scalar_type_coerce(value):
     return value
 
 
-def _compile_fast_path(fn, name, entry, dispatch, is_method):
+def _inline_test(plan, value, predicate):
+    """Source that answers what `predicate(value)` answers for this argument,
+    without the call for the values that are nearly always there."""
+    if plan.is_list:
+        return f"{predicate}({value})"
+    if plan.base == "Tensor":
+        test = f"isinstance({value}, _tensorbase)"
+    elif plan.base in ("int", "SymInt"):
+        test = f"type({value}) is int or {predicate}({value})"
+    elif plan.base == "Scalar":
+        test = f"type({value}) is float or type({value}) is int or {predicate}({value})"
+    elif plan.base == "bool":
+        test = f"{value} is True or {value} is False"
+    else:
+        return f"{predicate}({value})"
+    return f"({value} is None or {test})" if plan.optional else f"({test})"
+
+
+def _compile_fast_path(entry, is_method):
+    """`entry`'s generated positional path: `args` to the dispatched result, or
+    `NotImplemented` when `resolve` has to decide."""
     skip = 1 if is_method else 0
     lines = [
         "def _fast(args):",
-        "    dispatch = getattr(_sys.modules.get('_C'), '_aten_dispatch', None) or getattr(_sys.modules.get('torch._C'), '_aten_dispatch', None)",
-        "    if dispatch is None: return NotImplemented",
+        # Read at every call: `tests/_support/arch_sweep.py` replaces it.
+        "    dispatch = getattr(_modules.get('_C'), '_aten_dispatch', None)",
+        "    if dispatch is None:",
+        "        dispatch = getattr(_modules.get('torch._C'), '_aten_dispatch', None)",
+        "        if dispatch is None: return NotImplemented",
         "    n_args = len(args)",
     ]
     if is_method:
         lines.append("    self = args[0]")
         lines.append("    n_args -= 1")
-        
 
+    checker = entry._checker_source()
     if not entry._armed:
-        checker = entry._checker_source()
         for plan, _key in entry._candidates:
             if not plan.armed:
                 plan.arm(checker)
@@ -6221,8 +6250,8 @@ def _compile_fast_path(fn, name, entry, dispatch, is_method):
 
     import sys
     g = {
-        "_sys": sys,
-        "NotImplemented": NotImplemented,
+        "_modules": sys.modules,
+        "_tensorbase": checker._tensor,
         # The fast path reproduces `resolve`'s COERCIONS as well as its
         # predicates. It used to reproduce only `sized_int_list`'s, which was
         # invisible while the predicates admitted nothing that needed the
@@ -6269,13 +6298,13 @@ def _compile_fast_path(fn, name, entry, dispatch, is_method):
             if is_method:
                 p_name = f"p_{c_idx}_0"
                 g[p_name] = plan.positional[0].predicate
-                conds.append(f"{p_name}(self)")
+                conds.append(_inline_test(plan.positional[0], "self", p_name))
             
             for i in range(L):
                 p_name = f"p_{c_idx}_{skip + i}"
                 g[p_name] = plan.positional[skip + i].predicate
                 arg_idx = i + 1 if is_method else i
-                conds.append(f"{p_name}(args[{arg_idx}])")
+                conds.append(_inline_test(plan.positional[skip + i], f"args[{arg_idx}]", p_name))
                 
             if conds:
                 lines.append(f"        if {' and '.join(conds)}:")
@@ -6314,8 +6343,7 @@ def _compile_fast_path(fn, name, entry, dispatch, is_method):
     lines.append("    return NotImplemented")
     source = "\n".join(lines)
     exec(source, g)
-    fn._fast = g["_fast"]
-    fn._compiled = True
+    return g["_fast"]
 
 
 # Replaced with `module._capture_active` at install time (see `_install_*`).
@@ -6444,11 +6472,14 @@ def _torch_level_function(name: str, dispatch, overloads):
 
     else:
 
+        fast = None
+
         def fn(*args, **kwargs):
+            nonlocal fast
             if _MODE_STACK:
                 return _through_torch_function_modes(fn, args, kwargs)
-            if not getattr(fn, "_compiled", False):
-                _compile_fast_path(fn, name, entry, dispatch, False)
+            if fast is None:
+                fast = _compile_fast_path(entry, False)
             # **The fast path is off while a capture records.** A recording
             # made through it carries no argument names -- `dispatch` is
             # called positionally, which is the whole saving -- so the same
@@ -6467,7 +6498,7 @@ def _torch_level_function(name: str, dispatch, overloads):
             # so it is guarded by `_fast` being reached at all -- and a capture
             # is not open during decode, which is where the saving was measured.
             if not kwargs and not _CAPTURE_ACTIVE():
-                res = fn._fast(args)
+                res = fast(args)
                 if res is not NotImplemented:
                     return res
             # `_strip_python_only_kwargs({})` is `({}, False)`, and `**kwargs`
@@ -6521,13 +6552,16 @@ def _tensor_method(name: str, dispatch, entry):
     """
     is_dunder = name.startswith("__") and name.endswith("__")
 
+    fast = None
+
     def method(self, *args, **kwargs):
-        if not getattr(method, "_compiled", False):
-            _compile_fast_path(method, name, entry, dispatch, True)
+        nonlocal fast
+        if fast is None:
+            fast = _compile_fast_path(entry, True)
         # See the `fn` branch above: a recording must not depend on whether the
         # caller spelled its arguments out.
         if not kwargs and not _CAPTURE_ACTIVE():
-            res = method._fast((self,) + args)
+            res = fast((self, *args))
             if res is not NotImplemented:
                 return res
         if kwargs:
@@ -7514,9 +7548,12 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
     # hold a tensor, and `TensorBase.__eq__` now answers with a mask.
     # `tuple.index(Ellipsis)` would compare its way there elementwise.
     def _expand_ellipsis(self, index):
-        ellipses = [k for k, item in enumerate(index) if item is Ellipsis]
-        if not ellipses:
+        for item in index:
+            if item is Ellipsis:
+                break
+        else:
             return index
+        ellipses = [k for k, item in enumerate(index) if item is Ellipsis]
         if len(ellipses) > 1:
             raise IndexError("an index can only have a single ellipsis ('...')")
         # A bool/uint8 mask consumes as many dims as it has (upstream's
@@ -7712,6 +7749,8 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                 )
         return dispatch("aten.index.Tensor", result, indices)
 
+    advanced_types = (tensorbase, list, tuple)
+
     def __getitem__(self, index):
         # A bare slice (`x[:]`, not `x[:, :]`) is upstream's one-slice fast
         # path: it always dispatches `slice.Tensor`, a full slice included.
@@ -7728,9 +7767,12 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         index = _index_tuple(index)
         index = _expand_ellipsis(self, index)
 
-        if any(
-            isinstance(item, tensorbase) or _is_sequence_index(item) for item in index
-        ):
+        advanced = False
+        for item in index:
+            if isinstance(item, advanced_types):
+                advanced = True
+                break
+        if advanced:
             if any(
                 not (
                     item is None
@@ -9861,8 +9903,13 @@ def _make_tensor_class_new(module, dispatch):
         Tensor(range(...))      between this and `torch.tensor`, which infers
     """
     base = module.TensorBase
+    base_new = base.__new__
 
     def __new__(cls, *args, **kwargs):
+        # The re-wrap below, tried first: every operator result comes through
+        # here, about 1,900 times in an eager SmolLM2-135M decode step.
+        if not kwargs and len(args) == 1 and isinstance(args[0], base):
+            return base_new(cls, args[0])
         device = kwargs.pop("device", None)
         if kwargs:
             # Upstream's own answer, in shape if not word for word: it reports
