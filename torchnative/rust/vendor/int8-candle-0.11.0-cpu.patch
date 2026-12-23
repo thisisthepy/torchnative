@@ -2208,8 +2208,260 @@ index 0b53552..e1b1134 100644
                  slot.slice = unsafe { dev.alloc::<u8>(bytes)? };
                  slot.cap = bytes;
              }
+diff --git a/src/quantized/interleaved.rs b/src/quantized/interleaved.rs
+new file mode 100644
+index 0000000..72e3189
+--- /dev/null
++++ b/src/quantized/interleaved.rs
+@@ -0,0 +1,246 @@
++//! Q4_0 and Q8_0 CPU weights held four columns interleaved (torchnative, issue #505).
++//!
++//! The kernels in `neon.rs` read `k_quants::pack_to_q4_0x4`'s layout. Keeping
++//! it beside the GGML blocks would double a model's weights, so a 2-D weight is
++//! converted when its `QTensor` is made and the blocks are dropped. The layout
++//! only permutes bytes (and flips the sign bit of Q4_0's nibbles), so it takes
++//! the same space and `data` gives the original blocks back exactly.
++
++use super::k_quants::{self, BlockQ4_0, BlockQ8_0, GgmlType};
++use super::{neon, GgmlDType, QStorage, QuantizedType};
++use crate::{CpuStorage, Result, Shape};
++use half::f16;
++use std::borrow::Cow;
++
++pub(super) trait Interleave: GgmlType + Clone + Send + Sync + 'static {
++    const GROUP_BYTES: usize = 4 * std::mem::size_of::<Self>();
++    fn pack(blocks: &[Self], n: usize) -> Vec<u8>;
++    /// Column `c` of one packed block.
++    fn unpack(group: &[u8], c: usize) -> Self;
++    /// Four whole columns to `f32`.
++    fn dequantize(group: &[u8], out: [&mut [f32]; 4]);
++    fn matmul(
++        mkn: (usize, usize, usize),
++        lhs: &[f32],
++        packed: &[u8],
++        tail: &[Self],
++        dst: &mut [f32],
++    ) -> Result<()>;
++}
++
++fn scale(group: &[u8], c: usize) -> f16 {
++    f16::from_ne_bytes([group[2 * c], group[2 * c + 1]])
++}
++
++/// Byte `i` of column `c`: 4 bytes per column in turn, after the four scales.
++fn byte(group: &[u8], c: usize, i: usize) -> u8 {
++    group[8 + (i / 4) * 16 + c * 4 + i % 4]
++}
++
++impl Interleave for BlockQ4_0 {
++    fn pack(blocks: &[Self], n: usize) -> Vec<u8> {
++        k_quants::pack_to_q4_0x4(blocks, n)
++    }
++
++    fn unpack(group: &[u8], c: usize) -> Self {
++        Self {
++            d: scale(group, c),
++            qs: std::array::from_fn(|i| byte(group, c, i) ^ 0x88),
++        }
++    }
++
++    fn dequantize(group: &[u8], out: [&mut [f32]; 4]) {
++        neon::dequantize_x4::<true>(group, out)
++    }
++
++    fn matmul(
++        mkn: (usize, usize, usize),
++        lhs: &[f32],
++        packed: &[u8],
++        tail: &[Self],
++        dst: &mut [f32],
++    ) -> Result<()> {
++        k_quants::matmul_q4_0_x4(mkn, lhs, tail, packed, dst)
++    }
++}
++
++impl Interleave for BlockQ8_0 {
++    fn pack(blocks: &[Self], n: usize) -> Vec<u8> {
++        k_quants::pack_to_q8_0x4(blocks, n)
++    }
++
++    fn unpack(group: &[u8], c: usize) -> Self {
++        Self {
++            d: scale(group, c),
++            qs: std::array::from_fn(|i| byte(group, c, i) as i8),
++        }
++    }
++
++    fn dequantize(group: &[u8], out: [&mut [f32]; 4]) {
++        neon::dequantize_x4::<false>(group, out)
++    }
++
++    fn matmul(
++        mkn: (usize, usize, usize),
++        lhs: &[f32],
++        packed: &[u8],
++        tail: &[Self],
++        dst: &mut [f32],
++    ) -> Result<()> {
++        k_quants::matmul_q8_0_x4(mkn, lhs, tail, packed, dst)
++    }
++}
++
++struct Interleaved<T> {
++    packed: Vec<u8>,
++    /// The blocks of the `n % 4` rows after the last group, as GGML has them.
++    tail: Vec<T>,
++    rows: usize,
++    row_blocks: usize,
++}
++
++/// `storage`, interleaved when it is a CPU weight the kernels take.
++pub(super) fn interleave(storage: QStorage, shape: &Shape) -> QStorage {
++    let (QStorage::Cpu(cpu), &[rows, cols]) = (&storage, shape.dims()) else {
++        return storage;
++    };
++    if rows < 4 || cols == 0 {
++        return storage;
++    }
++    match cpu.dtype() {
++        GgmlDType::Q4_0 => Interleaved::<BlockQ4_0>::boxed(cpu.as_ref(), rows),
++        GgmlDType::Q8_0 => Interleaved::<BlockQ8_0>::boxed(cpu.as_ref(), rows),
++        _ => storage,
++    }
++}
++
++impl<T: Interleave> Interleaved<T> {
++    fn boxed(storage: &dyn QuantizedType, rows: usize) -> QStorage {
++        let data = storage.data();
++        let blocks = super::as_t_slice::<T>(&data);
++        let row_blocks = blocks.len() / rows;
++        QStorage::Cpu(Box::new(Self {
++            packed: T::pack(blocks, rows),
++            tail: blocks[(rows & !3) * row_blocks..].to_vec(),
++            rows,
++            row_blocks,
++        }))
++    }
++
++    /// The four rows of group `g`, packed.
++    fn group(&self, g: usize) -> &[u8] {
++        let bytes = self.row_blocks * T::GROUP_BYTES;
++        &self.packed[g * bytes..][..bytes]
++    }
++
++    /// The blocks of one row of the weight.
++    fn row(&self, row: usize) -> Cow<'_, [T]> {
++        let packed_rows = self.rows & !3;
++        if row >= packed_rows {
++            let start = (row - packed_rows) * self.row_blocks;
++            return Cow::Borrowed(&self.tail[start..start + self.row_blocks]);
++        }
++        let blocks = self.group(row / 4).chunks_exact(T::GROUP_BYTES);
++        Cow::Owned(blocks.map(|block| T::unpack(block, row % 4)).collect())
++    }
++}
++
++impl<T: Interleave> QuantizedType for Interleaved<T> {
++    fn dtype(&self) -> GgmlDType {
++        T::DTYPE
++    }
++
++    fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()> {
++        T::matmul(mkn, lhs, &self.packed, &self.tail, dst)
++    }
++
++    fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()> {
++        let lhs: Vec<f32> = lhs.iter().map(|x| x.to_f32()).collect();
++        let mut out = vec![0f32; dst.len()];
++        self.matmul_t(mkn, &lhs, &mut out)?;
++        for (d, o) in dst.iter_mut().zip(out) {
++            *d = f16::from_f32(o);
++        }
++        Ok(())
++    }
++
++    fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage> {
++        if rows != self.rows || hidden != self.row_blocks * T::BLCK_SIZE {
++            crate::bail!(
++                "quantized tensor is {} x {}, expected {rows} x {hidden}",
++                self.rows,
++                self.row_blocks * T::BLCK_SIZE
++            )
++        }
++        let mut out = vec![0f32; ids.len() * hidden];
++        for (dst, &id) in out.chunks_exact_mut(hidden).zip(ids) {
++            if id as usize >= rows {
++                crate::bail!("embedding id {id} is out of range for {rows} rows")
++            }
++            T::to_float(&self.row(id as usize), dst);
++        }
++        Ok(CpuStorage::F32(out))
++    }
++
++    fn dequantize(&self, elem_count: usize) -> Result<CpuStorage> {
++        let mut out = vec![0f32; elem_count];
++        self.dequantize_rows(self.row_blocks * T::BLCK_SIZE, 0, &mut out);
++        Ok(CpuStorage::F32(out))
++    }
++
++    fn dequantize_rows(&self, cols: usize, start: usize, out: &mut [f32]) {
++        let packed_rows = self.rows & !3;
++        let mut row = start;
++        let mut out = out;
++        while !out.is_empty() {
++            if row % 4 == 0 && row < packed_rows && out.len() >= 4 * cols {
++                let (four, rest) = out.split_at_mut(4 * cols);
++                let (a, b) = four.split_at_mut(2 * cols);
++                let ((a, b), (c, d)) = (a.split_at_mut(cols), b.split_at_mut(cols));
++                T::dequantize(self.group(row / 4), [a, b, c, d]);
++                out = rest;
++                row += 4;
++            } else {
++                let (one, rest) = out.split_at_mut(cols);
++                T::to_float(&self.row(row), one);
++                out = rest;
++                row += 1;
++            }
++        }
++    }
++
++    fn storage_size_in_bytes(&self) -> usize {
++        self.packed.len() + std::mem::size_of_val(self.tail.as_slice())
++    }
++
++    fn data(&self) -> Cow<'_, [u8]> {
++        let mut out = Vec::with_capacity(self.storage_size_in_bytes());
++        for row in 0..self.rows {
++            let blocks = self.row(row);
++            // SAFETY: both block types are `repr(C)` without padding.
++            out.extend_from_slice(unsafe {
++                std::slice::from_raw_parts(
++                    blocks.as_ptr() as *const u8,
++                    std::mem::size_of_val(blocks.as_ref()),
++                )
++            });
++        }
++        Cow::Owned(out)
++    }
++
++    fn block_size(&self) -> usize {
++        T::BLCK_SIZE
++    }
++
++    fn from_float(&mut self, _: &[f32]) {
++        unreachable!("a QTensor is interleaved after it is quantised")
++    }
++
++    fn from_float_imatrix(&mut self, _: &[f32], _: &[f32], _: usize) {
++        unreachable!("a QTensor is interleaved after it is quantised")
++    }
++
++    fn size(&self) -> usize {
++        self.storage_size_in_bytes()
++    }
++}
 diff --git a/src/quantized/k_quants.rs b/src/quantized/k_quants.rs
-index b5dd582..2432261 100644
+index b5dd582..ffd2118 100644
 --- a/src/quantized/k_quants.rs
 +++ b/src/quantized/k_quants.rs
 @@ -1,6 +1,6 @@
@@ -2345,18 +2597,20 @@ index b5dd582..2432261 100644
                  }
              }
  
-@@ -2373,10 +2428,33 @@ impl GgmlType for BlockQ8K {
+@@ -2373,10 +2428,34 @@ impl GgmlType for BlockQ8K {
  
  // https://github.com/ggml-org/llama.cpp/blob/aa3ee0eb0b80efca126cedf9bcb4fb5864b46ce3/ggml/src/ggml-cpu/ggml-cpu.c#L1205
  pub fn matmul<T: GgmlType>(
+-    (m, k, n): (usize, usize, usize),
 +    mkn: (usize, usize, usize),
-+    lhs: &[f32],
-+    rhs_t: &[T],
-+    dst: &mut [f32],
+     lhs: &[f32],
+     rhs_t: &[T],
+     dst: &mut [f32],
 +) -> Result<()> {
 +    let k = mkn.1;
 +    let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
-+    matmul_quads(mkn, lhs, rhs_t, dst, |quad_idx, lhs_row| {
++    let tail = &rhs_t[(mkn.2 & !3) * k_in_blocks..];
++    matmul_quads(mkn, lhs, tail, dst, |quad_idx, lhs_row| {
 +        let col = quad_idx * 4;
 +        let r0 = &rhs_t[col * k_in_blocks..(col + 1) * k_in_blocks];
 +        let r1 = &rhs_t[(col + 1) * k_in_blocks..(col + 2) * k_in_blocks];
@@ -2369,17 +2623,17 @@ index b5dd582..2432261 100644
 +
 +/// `matmul` with the 4-column dot supplied by the caller (torchnative, issue
 +/// #505): `quad(g, row)` is the dot of columns `4g..4g + 4` with one quantised
-+/// activation row. The 0 to 3 columns after the last group come from `rhs_t`.
++/// activation row. `rhs_tail` holds the 0 to 3 columns after the last group.
 +fn matmul_quads<T: GgmlType>(
-     (m, k, n): (usize, usize, usize),
-     lhs: &[f32],
-     rhs_t: &[T],
-     dst: &mut [f32],
++    (m, k, n): (usize, usize, usize),
++    lhs: &[f32],
++    rhs_tail: &[T],
++    dst: &mut [f32],
 +    quad: impl Fn(usize, &[T::VecDotType]) -> [f32; 4] + Send + Sync,
  ) -> Result<()> {
      debug_assert_eq!(
          T::BLCK_SIZE,
-@@ -2416,57 +2494,82 @@ pub fn matmul<T: GgmlType>(
+@@ -2416,73 +2495,96 @@ pub fn matmul<T: GgmlType>(
                  m * k_in_blocks,
              )
          };
@@ -2495,9 +2749,28 @@ index b5dd582..2432261 100644
 +            let lhs_row = &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
 +            let tail = &mut dst[row_idx * n + n_quad..(row_idx + 1) * n];
              if n_tail >= 2 {
-                 let col = n_quad;
+-                let col = n_quad;
                  let (d0, d1) = T::vec_dot_2(
-@@ -2491,6 +2594,106 @@ pub fn matmul<T: GgmlType>(
+                     k,
+-                    &rhs_t[col * k_in_blocks..(col + 1) * k_in_blocks],
+-                    &rhs_t[(col + 1) * k_in_blocks..(col + 2) * k_in_blocks],
++                    &rhs_tail[..k_in_blocks],
++                    &rhs_tail[k_in_blocks..2 * k_in_blocks],
+                     lhs_row,
+                 );
+                 tail[0] = d0;
+                 tail[1] = d1;
+             }
+             if n_tail & 1 == 1 {
+-                let col = n - 1;
+                 tail[n_tail - 1] = T::vec_dot(
+                     k,
+-                    &rhs_t[col * k_in_blocks..(col + 1) * k_in_blocks],
++                    &rhs_tail[(n_tail - 1) * k_in_blocks..n_tail * k_in_blocks],
+                     lhs_row,
+                 );
+             }
+@@ -2491,6 +2593,106 @@ pub fn matmul<T: GgmlType>(
      })
  }
  
@@ -2536,17 +2809,17 @@ index b5dd582..2432261 100644
 +}
 +
 +/// Q4_0 matmul whose 4-column groups are read from `pack_to_q4_0x4`'s layout.
-+/// `rhs_t` is the unpacked weight, for the columns after the last group.
++/// `rhs_tail` is the blocks of the columns after the last group.
 +#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 +pub(crate) fn matmul_q4_0_x4(
 +    mkn: (usize, usize, usize),
 +    lhs: &[f32],
-+    rhs_t: &[BlockQ4_0],
++    rhs_tail: &[BlockQ4_0],
 +    packed: &[u8],
 +    dst: &mut [f32],
 +) -> Result<()> {
 +    let group_bytes = mkn.1 / QK4_0 * Q4_0X4_BYTES;
-+    matmul_quads(mkn, lhs, rhs_t, dst, |g, lhs_row| {
++    matmul_quads(mkn, lhs, rhs_tail, dst, |g, lhs_row| {
 +        crate::quantized::neon::vec_dot_q4_0x4_q8_0(
 +            &packed[g * group_bytes..(g + 1) * group_bytes],
 +            lhs_row,
@@ -2583,17 +2856,17 @@ index b5dd582..2432261 100644
 +}
 +
 +/// Q8_0 matmul whose 4-column groups are read from `pack_to_q8_0x4`'s layout.
-+/// `rhs_t` is the unpacked weight, for the columns after the last group.
++/// `rhs_tail` is the blocks of the columns after the last group.
 +#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 +pub(crate) fn matmul_q8_0_x4(
 +    mkn: (usize, usize, usize),
 +    lhs: &[f32],
-+    rhs_t: &[BlockQ8_0],
++    rhs_tail: &[BlockQ8_0],
 +    packed: &[u8],
 +    dst: &mut [f32],
 +) -> Result<()> {
 +    let group_bytes = mkn.1 / QK8_0 * Q8_0X4_BYTES;
-+    matmul_quads(mkn, lhs, rhs_t, dst, |g, lhs_row| {
++    matmul_quads(mkn, lhs, rhs_tail, dst, |g, lhs_row| {
 +        crate::quantized::neon::vec_dot_q8_0x4_q8_0(
 +            &packed[g * group_bytes..(g + 1) * group_bytes],
 +            lhs_row,
@@ -2605,73 +2878,162 @@ index b5dd582..2432261 100644
  #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
  pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
 diff --git a/src/quantized/mod.rs b/src/quantized/mod.rs
-index dc1cea8..e2ddf5c 100644
+index dc1cea8..d6e8604 100644
 --- a/src/quantized/mod.rs
 +++ b/src/quantized/mod.rs
-@@ -969,6 +969,58 @@ impl crate::CustomOp1 for QTensor {
-                     }
-                 }
+@@ -11,6 +11,8 @@ mod dummy_metal;
+ pub mod ggml_file;
+ pub mod gguf_file;
+ pub mod imatrix_file;
++#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++mod interleaved;
+ pub mod k_quants;
+ #[cfg(feature = "metal")]
+ pub mod metal;
+@@ -56,6 +58,13 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
+     unsafe { std::slice::from_raw_parts(ptr as *const T, data.len() / size) }
+ }
  
-+                // torchnative (issue #505): Q4_0 columns interleaved by four.
-+                #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-+                if self_storage.dtype() == GgmlDType::Q4_0 && n >= 4 {
-+                    // SAFETY: the storage holds Q4_0 blocks, `storage_size_in_bytes` of them.
-+                    let blocks = unsafe {
-+                        std::slice::from_raw_parts(
-+                            self_storage.as_ptr() as *const BlockQ4_0,
-+                            self_storage.storage_size_in_bytes()
-+                                / std::mem::size_of::<BlockQ4_0>(),
-+                        )
-+                    };
-+                    let packed = self
-+                        .repacked_qs
-+                        .get_or_init(|| Some(k_quants::pack_to_q4_0x4(blocks, n)));
-+                    if let Some(packed) = packed {
-+                        k_quants::matmul_q4_0_x4(
-+                            (dst_shape.elem_count() / n, k, n),
-+                            slice,
-+                            blocks,
-+                            packed,
-+                            &mut dst_storage,
-+                        )?;
-+                        return Ok((crate::CpuStorage::F32(dst_storage), dst_shape));
-+                    }
-+                }
++#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++use interleaved::interleave;
++#[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
++fn interleave(storage: QStorage, _: &Shape) -> QStorage {
++    storage
++}
 +
-+                // The same for Q8_0.
-+                #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-+                if self_storage.dtype() == GgmlDType::Q8_0 && n >= 4 {
-+                    // SAFETY: the storage holds Q8_0 blocks, `storage_size_in_bytes` of them.
-+                    let blocks = unsafe {
-+                        std::slice::from_raw_parts(
-+                            self_storage.as_ptr() as *const BlockQ8_0,
-+                            self_storage.storage_size_in_bytes()
-+                                / std::mem::size_of::<BlockQ8_0>(),
-+                        )
-+                    };
-+                    let packed = self
-+                        .repacked_qs
-+                        .get_or_init(|| Some(k_quants::pack_to_q8_0x4(blocks, n)));
-+                    if let Some(packed) = packed {
-+                        k_quants::matmul_q8_0_x4(
-+                            (dst_shape.elem_count() / n, k, n),
-+                            slice,
-+                            blocks,
-+                            packed,
-+                            &mut dst_storage,
-+                        )?;
-+                        return Ok((crate::CpuStorage::F32(dst_storage), dst_shape));
-+                    }
-+                }
+ pub struct QTensor {
+     storage: QStorage,
+     shape: Shape,
+@@ -240,12 +249,7 @@ impl QStorage {
+ 
+     fn data(&self) -> Result<Cow<'_, [u8]>> {
+         match self {
+-            QStorage::Cpu(storage) => {
+-                let data_ptr = storage.as_ptr();
+-                let size_in_bytes = storage.storage_size_in_bytes();
+-                let data = unsafe { std::slice::from_raw_parts(data_ptr, size_in_bytes) };
+-                Ok(Cow::from(data))
+-            }
++            QStorage::Cpu(storage) => Ok(storage.data()),
+             QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
+             QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
+         }
+@@ -429,7 +433,11 @@ pub trait QuantizedType: Send + Sync {
+     fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage>;
+     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
+     fn storage_size_in_bytes(&self) -> usize;
+-    fn as_ptr(&self) -> *const u8;
++    /// The GGML blocks, row after row (torchnative, issue #505: a method in
++    /// place of `as_ptr`, because interleaved storage has to rebuild them).
++    fn data(&self) -> Cow<'_, [u8]>;
++    /// Rows from `start` on, as many as `out` holds, of a weight `cols` wide.
++    fn dequantize_rows(&self, cols: usize, start: usize, out: &mut [f32]);
+     fn block_size(&self) -> usize;
+     #[allow(clippy::wrong_self_convention)]
+     fn from_float(&mut self, xs: &[f32]);
+@@ -504,8 +512,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
+         self.len() * std::mem::size_of::<T>()
+     }
+ 
+-    fn as_ptr(&self) -> *const u8 {
+-        self.as_ptr() as *const u8
++    fn data(&self) -> Cow<'_, [u8]> {
++        // SAFETY: blocks are plain `repr(C)` data; this is all of them.
++        Cow::Borrowed(unsafe {
++            std::slice::from_raw_parts(self.as_ptr() as *const u8, std::mem::size_of_val(&self[..]))
++        })
++    }
 +
-                 self_storage.matmul_t(
-                     (dst_shape.elem_count() / n, k, n),
-                     slice,
++    fn dequantize_rows(&self, cols: usize, start: usize, out: &mut [f32]) {
++        let row_blocks = cols / T::BLCK_SIZE;
++        let blocks = out.len() / T::BLCK_SIZE;
++        T::to_float(&self[start * row_blocks..][..blocks], out)
+     }
+ }
+ 
+@@ -534,7 +551,7 @@ impl QTensor {
+         let shape = shape.into();
+         check_shape(&shape, storage.block_size())?;
+         Ok(Self {
+-            storage,
++            storage: interleave(storage, &shape),
+             shape,
+             repacked_qs: OnceLock::new(),
+         })
+@@ -555,7 +572,7 @@ impl QTensor {
+         let mut storage = src.device().qzeros(elem_count, dtype)?;
+         storage.quantize(&src.storage())?;
+         Ok(Self {
+-            storage,
++            storage: interleave(storage, shape),
+             shape: shape.clone(),
+             repacked_qs: OnceLock::new(),
+         })
+@@ -591,7 +608,7 @@ impl QTensor {
+         let mut storage = src.device().qzeros(elem_count, dtype)?;
+         storage.quantize_imatrix(&src.storage(), imatrix_weights, n_per_row)?;
+         Ok(Self {
+-            storage,
++            storage: interleave(storage, shape),
+             shape: shape.clone(),
+             repacked_qs: OnceLock::new(),
+         })
+@@ -635,7 +652,7 @@ impl QTensor {
+         let mut storage = dev.qzeros(elem_count, dtype)?;
+         storage.quantize_imatrix_onto(&src.storage(), imatrix_weights, n_per_row)?;
+         Ok(Self {
+-            storage,
++            storage: interleave(storage, shape),
+             shape: shape.clone(),
+             repacked_qs: OnceLock::new(),
+         })
+@@ -664,7 +681,7 @@ impl QTensor {
+         let mut storage = dev.qzeros(elem_count, dtype)?;
+         storage.quantize_onto(&src.storage())?;
+         Ok(Self {
+-            storage,
++            storage: interleave(storage, shape),
+             shape: shape.clone(),
+             repacked_qs: OnceLock::new(),
+         })
+@@ -692,6 +709,23 @@ impl QTensor {
+         crate::tensor::from_storage(storage, self.shape.clone(), none, false).to_device(device)
+     }
+ 
++    /// Rows from `start` on of a 2-D CPU weight, as many as `out` holds
++    /// (torchnative, issue #541: a caller can split the rows over threads).
++    pub fn dequantize_rows(&self, start: usize, out: &mut [f32]) -> Result<()> {
++        let (rows, cols) = self.shape.dims2()?;
++        let QStorage::Cpu(storage) = &self.storage else {
++            crate::bail!("dequantize_rows: the weight is not on the CPU")
++        };
++        if cols == 0 || !out.len().is_multiple_of(cols) || start + out.len() / cols > rows {
++            crate::bail!(
++                "dequantize_rows: {} values from row {start} of {rows} x {cols}",
++                out.len()
++            )
++        }
++        storage.dequantize_rows(cols, start, out);
++        Ok(())
++    }
++
+     pub fn dequantize_f16(&self, device: &Device) -> Result<Tensor> {
+         // In the CUDA case, we have a specialized kernel as this can be useful for volta
+         // architectures. https://github.com/huggingface/candle/issues/2136
+@@ -944,7 +978,7 @@ impl crate::CustomOp1 for QTensor {
+                     let repacked = self.repacked_qs.get_or_init(|| {
+                         let blocks = unsafe {
+                             std::slice::from_raw_parts(
+-                                self_storage.as_ptr() as *const BlockQ4K,
++                                self_storage.data().as_ptr() as *const BlockQ4K,
+                                 total_blocks,
+                             )
+                         };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..12f7a79 100644
+index 0756103..833cacd 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
-@@ -196,6 +196,181 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
+@@ -196,6 +196,221 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
      }
  }
  
@@ -2847,6 +3209,46 @@ index 0756103..12f7a79 100644
 +        let mut out = [0f32; 4];
 +        vst1q_f32(out.as_mut_ptr(), sum);
 +        out
++    }
++}
++
++/// Four packed columns back to `f32`, one output slice per column
++/// (torchnative, issue #505): `value * scale`, as `to_float` computes it.
++#[cfg(target_feature = "dotprod")]
++pub(crate) fn dequantize_x4<const NIBBLES: bool>(packed: &[u8], out: [&mut [f32]; 4]) {
++    let words = if NIBBLES { 4 } else { 8 };
++    let bytes = 8 + 16 * words;
++    let elems = packed.len() / bytes * 32;
++    assert!(out.iter().all(|o| o.len() == elems));
++    let out = out.map(|o| o.as_mut_ptr());
++    unsafe {
++        // Element `at..at + 4` of each column, from one 16-byte word.
++        let store = |v: int8x16_t, d: float32x4_t, at: usize| {
++            let (a, b) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
++            let f = |x: int32x4_t| vcvtq_f32_s32(x);
++            let cols = [
++                vmulq_laneq_f32::<0>(f(vmovl_s16(vget_low_s16(a))), d),
++                vmulq_laneq_f32::<1>(f(vmovl_high_s16(a)), d),
++                vmulq_laneq_f32::<2>(f(vmovl_s16(vget_low_s16(b))), d),
++                vmulq_laneq_f32::<3>(f(vmovl_high_s16(b)), d),
++            ];
++            for (o, col) in out.iter().zip(cols) {
++                vst1q_f32(o.add(at), col);
++            }
++        };
++        for (b, x) in packed.chunks_exact(bytes).enumerate() {
++            let d = load_f16x4_as_f32(x.as_ptr());
++            for w in 0..words {
++                let v = vld1q_s8(x.as_ptr().add(8 + 16 * w) as *const i8);
++                let at = 32 * b + 4 * w;
++                if NIBBLES {
++                    store(vshrq_n_s8::<4>(vshlq_n_s8::<4>(v)), d, at);
++                    store(vshrq_n_s8::<4>(v), d, at + 16);
++                } else {
++                    store(v, d, at);
++                }
++            }
++        }
 +    }
 +}
 +

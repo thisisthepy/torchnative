@@ -322,49 +322,30 @@ fn prefill_rows() -> usize {
 }
 
 /// `q.dequantize(cpu)` split by rows across the barrier pool: the same
-/// `to_float` per block, so the same floats. Q8_0 and Q4_0 here; any other
-/// format takes candle's own single-threaded `dequantize`.
+/// `to_float` per block, so the same floats.
 fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Result<candle_core::Tensor> {
-    use candle_core::quantized::k_quants::{BlockQ4_0, BlockQ8_0, GgmlType};
-    fn run<T: GgmlType + Sync>(bytes: &[u8], rows: usize, cols: usize) -> Option<Vec<f32>> {
-        let size = std::mem::size_of::<T>();
-        let per_row = cols / T::BLCK_SIZE;
-        if cols % T::BLCK_SIZE != 0
-            || bytes.len() != rows * per_row * size
-            || (bytes.as_ptr() as usize) % std::mem::align_of::<T>() != 0
-        {
-            return None;
-        }
-        // SAFETY: length and alignment checked above; the blocks are plain
-        // `repr(C)` data that `QTensor::data` handed out as bytes.
-        let blocks: &[T] = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const T, rows * per_row) };
-        let mut out = vec![0f32; rows * cols];
-        let pool = candle_core::utils::barrier_pool();
-        let parts = pool.n_workers() + 1;
-        let per = rows.div_ceil(parts);
-        let out_ptr = out.as_mut_ptr() as usize;
-        pool.execute(|tid| {
-            let start = (tid * per).min(rows);
-            let end = rows.min(start + per);
-            if start < end {
-                // SAFETY: each worker writes its own rows of `out`, which outlives `execute`.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start * cols), (end - start) * cols)
-                };
-                T::to_float(&blocks[start * per_row..end * per_row], dst);
+    let mut out = vec![0f32; rows * cols];
+    let pool = candle_core::utils::barrier_pool();
+    // Whole groups of four rows: interleaved weights are read four at a time.
+    let per = rows.div_ceil(pool.n_workers() + 1).next_multiple_of(4);
+    let out_ptr = out.as_mut_ptr() as usize;
+    let failed = std::sync::Mutex::new(None);
+    pool.execute(|tid| {
+        let start = (tid * per).min(rows);
+        let end = rows.min(start + per);
+        if start < end {
+            // SAFETY: each worker writes its own rows of `out`, which outlives `execute`.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(start * cols), (end - start) * cols)
+            };
+            if let Err(e) = q.dequantize_rows(start, dst) {
+                *failed.lock().unwrap() = Some(e);
             }
-        });
-        Some(out)
-    }
-    let bytes = q.data()?;
-    let out = match q.dtype() {
-        GgmlDType::Q8_0 => run::<BlockQ8_0>(&bytes, rows, cols),
-        GgmlDType::Q4_0 => run::<BlockQ4_0>(&bytes, rows, cols),
-        _ => None,
-    };
-    match out {
-        Some(out) => candle_core::Tensor::from_vec(out, (rows, cols), &Device::Cpu),
-        None => q.dequantize(&Device::Cpu),
+        }
+    });
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => candle_core::Tensor::from_vec(out, (rows, cols), &Device::Cpu),
     }
 }
 
