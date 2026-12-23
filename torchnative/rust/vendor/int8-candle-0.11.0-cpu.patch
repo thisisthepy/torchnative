@@ -2210,10 +2210,10 @@ index 0b53552..e1b1134 100644
              }
 diff --git a/src/quantized/interleaved.rs b/src/quantized/interleaved.rs
 new file mode 100644
-index 0000000..73a61bc
+index 0000000..d61955d
 --- /dev/null
 +++ b/src/quantized/interleaved.rs
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,275 @@
 +//! Q4_0 and Q8_0 CPU weights held four columns interleaved (torchnative, issue #505).
 +//!
 +//! The kernels in `neon.rs` read `k_quants::pack_to_q4_0x4`'s layout. Keeping
@@ -2327,15 +2327,28 @@ index 0000000..73a61bc
 +    })
 +}
 +
++/// The kernel four activation rows go through on this CPU.
++pub(super) fn rows_kernel() -> &'static str {
++    match (supported(), neon::has_i8mm()) {
++        (false, _) => "ggml",
++        (true, true) => "smmla",
++        (true, false) => "sdot",
++    }
++}
++
 +/// `storage`, interleaved when it is a CPU weight the kernels take.
 +pub(super) fn interleave(storage: QStorage, shape: &Shape) -> QStorage {
 +    let (QStorage::Cpu(cpu), &[rows, cols]) = (&storage, shape.dims()) else {
 +        return storage;
 +    };
-+    if rows < 4 || cols == 0 || !supported() {
++    let dtype = cpu.dtype();
++    // The kernels slice `packed` by the shape on the pool's threads, so a
++    // storage of another size keeps its blocks and candle's own checks.
++    let sized = cpu.size() == rows * (cols / dtype.block_size()) * dtype.type_size();
++    if rows < 4 || cols == 0 || !sized || !supported() {
 +        return storage;
 +    }
-+    match cpu.dtype() {
++    match dtype {
 +        GgmlDType::Q4_0 => Interleaved::<BlockQ4_0>::boxed(cpu.as_ref(), rows),
 +        GgmlDType::Q8_0 => Interleaved::<BlockQ8_0>::boxed(cpu.as_ref(), rows),
 +        _ => storage,
@@ -2897,7 +2910,7 @@ index b5dd582..87b594e 100644
  #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
  pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
 diff --git a/src/quantized/mod.rs b/src/quantized/mod.rs
-index dc1cea8..f73f726 100644
+index dc1cea8..686b34f 100644
 --- a/src/quantized/mod.rs
 +++ b/src/quantized/mod.rs
 @@ -11,6 +11,8 @@ mod dummy_metal;
@@ -2909,10 +2922,20 @@ index dc1cea8..f73f726 100644
  pub mod k_quants;
  #[cfg(feature = "metal")]
  pub mod metal;
-@@ -56,6 +58,13 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
+@@ -56,6 +58,23 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
      unsafe { std::slice::from_raw_parts(ptr as *const T, data.len() / size) }
  }
  
++/// What multiplies several activation rows by a Q4_0 or Q8_0 CPU weight:
++/// `smmla`, `sdot`, or `ggml` for the one-row kernels below (torchnative,
++/// issue #541). For a test to say which one it tested.
++pub fn rows_kernel() -> &'static str {
++    #[cfg(target_arch = "aarch64")]
++    return interleaved::rows_kernel();
++    #[cfg(not(target_arch = "aarch64"))]
++    "ggml"
++}
++
 +#[cfg(target_arch = "aarch64")]
 +use interleaved::interleave;
 +#[cfg(not(target_arch = "aarch64"))]
@@ -2923,7 +2946,7 @@ index dc1cea8..f73f726 100644
  pub struct QTensor {
      storage: QStorage,
      shape: Shape,
-@@ -240,12 +249,7 @@ impl QStorage {
+@@ -240,12 +259,7 @@ impl QStorage {
  
      fn data(&self) -> Result<Cow<'_, [u8]>> {
          match self {
@@ -2937,7 +2960,7 @@ index dc1cea8..f73f726 100644
              QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
              QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
          }
-@@ -429,7 +433,15 @@ pub trait QuantizedType: Send + Sync {
+@@ -429,7 +443,15 @@ pub trait QuantizedType: Send + Sync {
      fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage>;
      fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
      fn storage_size_in_bytes(&self) -> usize;
@@ -2954,7 +2977,7 @@ index dc1cea8..f73f726 100644
      fn block_size(&self) -> usize;
      #[allow(clippy::wrong_self_convention)]
      fn from_float(&mut self, xs: &[f32]);
-@@ -504,8 +516,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
+@@ -504,8 +526,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
          self.len() * std::mem::size_of::<T>()
      }
  
@@ -2974,7 +2997,7 @@ index dc1cea8..f73f726 100644
      }
  }
  
-@@ -534,7 +555,7 @@ impl QTensor {
+@@ -534,7 +565,7 @@ impl QTensor {
          let shape = shape.into();
          check_shape(&shape, storage.block_size())?;
          Ok(Self {
@@ -2983,7 +3006,7 @@ index dc1cea8..f73f726 100644
              shape,
              repacked_qs: OnceLock::new(),
          })
-@@ -555,7 +576,7 @@ impl QTensor {
+@@ -555,7 +586,7 @@ impl QTensor {
          let mut storage = src.device().qzeros(elem_count, dtype)?;
          storage.quantize(&src.storage())?;
          Ok(Self {
@@ -2992,7 +3015,7 @@ index dc1cea8..f73f726 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -591,7 +612,7 @@ impl QTensor {
+@@ -591,7 +622,7 @@ impl QTensor {
          let mut storage = src.device().qzeros(elem_count, dtype)?;
          storage.quantize_imatrix(&src.storage(), imatrix_weights, n_per_row)?;
          Ok(Self {
@@ -3001,7 +3024,7 @@ index dc1cea8..f73f726 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -635,7 +656,7 @@ impl QTensor {
+@@ -635,7 +666,7 @@ impl QTensor {
          let mut storage = dev.qzeros(elem_count, dtype)?;
          storage.quantize_imatrix_onto(&src.storage(), imatrix_weights, n_per_row)?;
          Ok(Self {
@@ -3010,7 +3033,7 @@ index dc1cea8..f73f726 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -664,7 +685,7 @@ impl QTensor {
+@@ -664,7 +695,7 @@ impl QTensor {
          let mut storage = dev.qzeros(elem_count, dtype)?;
          storage.quantize_onto(&src.storage())?;
          Ok(Self {
@@ -3019,7 +3042,7 @@ index dc1cea8..f73f726 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -692,6 +713,29 @@ impl QTensor {
+@@ -692,6 +723,29 @@ impl QTensor {
          crate::tensor::from_storage(storage, self.shape.clone(), none, false).to_device(device)
      }
  
@@ -3049,7 +3072,7 @@ index dc1cea8..f73f726 100644
      pub fn dequantize_f16(&self, device: &Device) -> Result<Tensor> {
          // In the CUDA case, we have a specialized kernel as this can be useful for volta
          // architectures. https://github.com/huggingface/candle/issues/2136
-@@ -944,7 +988,7 @@ impl crate::CustomOp1 for QTensor {
+@@ -944,7 +998,7 @@ impl crate::CustomOp1 for QTensor {
                      let repacked = self.repacked_qs.get_or_init(|| {
                          let blocks = unsafe {
                              std::slice::from_raw_parts(
@@ -3059,7 +3082,7 @@ index dc1cea8..f73f726 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..ce4ac15 100644
+index 0756103..a004cc6 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
 @@ -196,6 +196,441 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
@@ -3292,7 +3315,7 @@ index 0756103..ce4ac15 100644
 +}
 +
 +#[cfg(target_arch = "aarch64")]
-+fn has_i8mm() -> bool {
++pub(super) fn has_i8mm() -> bool {
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 +    *ON.get_or_init(|| {
 +        std::arch::is_aarch64_feature_detected!("i8mm")

@@ -110,6 +110,14 @@ fn _quantized_formats() -> Vec<&'static str> {
     ALL_FORMATS.into_iter().map(format_name).collect()
 }
 
+/// `_C._quantized_rows_kernel()` -- what multiplies several activation rows by
+/// a `q4_0` or `q8_0` weight on this CPU: `smmla`, `sdot`, or `ggml` for
+/// candle's own one-row kernels (issue #541).
+#[pyfunction]
+fn _quantized_rows_kernel() -> &'static str {
+    candle_core::quantized::rows_kernel()
+}
+
 /// `_C._quantize(t, format)` -- a dense tensor to a block-quantised one.
 ///
 /// The result's dtype tag is `float32` and not a `q*` tag; the argument for
@@ -521,6 +529,7 @@ fn quantized_to(
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_to, m)?)?;
     m.add_function(wrap_pyfunction!(_quantized_formats, m)?)?;
+    m.add_function(wrap_pyfunction!(_quantized_rows_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(quantize, m)?)?;
     m.add_function(wrap_pyfunction!(dequantize, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_format, m)?)?;
