@@ -39,10 +39,10 @@ import _C
 import _skip
 
 _FORMATS = ("q4_0", "q8_0", "q4_k")
-# rows: below four, one four-row group, below one tile, one tile + 1, a prefill that is not a tile multiple
-_ROWS = (2, 4, 5, 17, 130)
-# out features: tails of 0, 1, 2 and 3 columns after the 4-column groups
-_COLS = (8, 9, 10, 11)
+# rows: below four, one four-row group and 1 or 3 more, below one tile, one tile + 1, a prefill that is not a tile multiple
+_ROWS = (2, 3, 4, 5, 7, 17, 130)
+# out features: no 4-column group at all, then tails of 0, 1, 2 and 3 columns after two groups
+_COLS = (3, 8, 9, 10, 11)
 
 
 def _dense(values, shape):

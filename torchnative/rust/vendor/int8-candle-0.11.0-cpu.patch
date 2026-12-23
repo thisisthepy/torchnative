@@ -2210,10 +2210,10 @@ index 0b53552..e1b1134 100644
              }
 diff --git a/src/quantized/interleaved.rs b/src/quantized/interleaved.rs
 new file mode 100644
-index 0000000..3116ced
+index 0000000..d61955d
 --- /dev/null
 +++ b/src/quantized/interleaved.rs
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,275 @@
 +//! Q4_0 and Q8_0 CPU weights held four columns interleaved (torchnative, issue #505).
 +//!
 +//! The kernels in `neon.rs` read `k_quants::pack_to_q4_0x4`'s layout. Keeping
@@ -2341,10 +2341,14 @@ index 0000000..3116ced
 +    let (QStorage::Cpu(cpu), &[rows, cols]) = (&storage, shape.dims()) else {
 +        return storage;
 +    };
-+    if rows < 4 || cols == 0 || !supported() {
++    let dtype = cpu.dtype();
++    // The kernels slice `packed` by the shape on the pool's threads, so a
++    // storage of another size keeps its blocks and candle's own checks.
++    let sized = cpu.size() == rows * (cols / dtype.block_size()) * dtype.type_size();
++    if rows < 4 || cols == 0 || !sized || !supported() {
 +        return storage;
 +    }
-+    match cpu.dtype() {
++    match dtype {
 +        GgmlDType::Q4_0 => Interleaved::<BlockQ4_0>::boxed(cpu.as_ref(), rows),
 +        GgmlDType::Q8_0 => Interleaved::<BlockQ8_0>::boxed(cpu.as_ref(), rows),
 +        _ => storage,
