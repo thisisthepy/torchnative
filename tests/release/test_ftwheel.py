@@ -138,13 +138,21 @@ def test_every_target_is_either_derivable_or_refused_by_name():
         assert why.strip() and "3.15t" in why, (key, why)
 
 
-def test_ios_device_and_android_x86_64_name_why_they_are_refused():
-    for key in ("ios-arm64", "android-x86_64"):
-        assert key in ftabi.FT_REFUSALS, key
-        assert "free-threaded" in ftabi.FT_REFUSALS[key], key
-    # The device slice exists in python-multiplatform's XCframework (#437), so the
-    # refusal may not say that no distribution exists.
-    assert "no free-threaded 3.15t distribution exists" not in ftabi.FT_REFUSALS["ios-arm64"]
+def test_android_x86_64_names_why_it_is_refused():
+    assert "free-threaded" in ftabi.FT_REFUSALS["android-x86_64"]
+
+
+def test_ios_device_is_derivable_and_links_the_framework():
+    """examples/ios on an iPhone (#437). The four values are the ios-arm64 slice's own
+    (`_sysconfigdata_t_ios_arm64-iphoneos.py`, the archive of `IOS_SIM_FT` below)."""
+    assert "ios-arm64" in ftabi.FT_TARGETS
+    ident = ftabi.ft_identity({"Py_GIL_DISABLED": 1, "VERSION": "3.15", "SOABI": "cpython-315t-iphoneos",
+                               "EXT_SUFFIX": ".cpython-315t-iphoneos.so"})
+    assert ident.tag_prefix == "cp315-cp315t", ident
+    assert ident.member == "torch/_C.cpython-315t-iphoneos.so", ident
+    assert "ios_ft_prefix.py --device" in ftabi.FT_PREFIX_HINTS["ios-arm64"]
+    cmd = ftabi.FT_REBUILD_HINTS["ios-arm64"]
+    assert "--target aarch64-apple-ios " in cmd and "TORCHNATIVE_PYTHON_FRAMEWORK_DIR=" in cmd, cmd
 
 
 #: python-multiplatform's iOS 3.15t XCframework (release cpython-3.15.0t-mobile,
@@ -204,11 +212,11 @@ def test_android_ft_carries_the_executorch_runtime():
     assert "--features executorch" in cmd, cmd
 
 
-def test_android_ft_is_published_and_only_the_ios_simulator_stays_local():
+def test_android_ft_is_published_and_only_the_ios_wheels_stay_local():
     """#477: Gemstone (LogitAI/Gemstone#42) installs torchnative on Android through
     toolchain pip, whose runtime is CPython 3.15.0t; an abi3 wheel cannot load there.
-    The iOS simulator wheel stays local (AGENTS.md section 7)."""
-    assert ftabi.FT_LOCAL_ONLY == ("ios-arm64-sim",), ftabi.FT_LOCAL_ONLY
+    The iOS wheels stay local (AGENTS.md section 7)."""
+    assert ftabi.FT_LOCAL_ONLY == ("ios-arm64-sim", "ios-arm64"), ftabi.FT_LOCAL_ONLY
     assert set(ftabi.FT_LOCAL_ONLY) <= set(ftabi.FT_TARGETS)
 
 
@@ -304,7 +312,11 @@ def _fake_xcframework(root, with_sysconfig=True):
     files = {x + "/lib/python3.15t/os.py": b"# stdlib\n",
              s + "/Python.framework/Python": b"\xcf\xfa\xed\xfe",
              s + "/Python.framework/Headers/Python.h": b"/* header */\n",
-             s + "/bin/arm64-apple-ios-simulator-clang": b"#!/bin/sh\n"}
+             s + "/bin/arm64-apple-ios-simulator-clang": b"#!/bin/sh\n",
+             x + "/ios-arm64/Python.framework/Python": b"\xcf\xfa\xed\xfe device",
+             x + "/ios-arm64/Python.framework/Headers/Python.h": b"/* header */\n",
+             x + "/ios-arm64/bin/arm64-apple-ios-clang": b"#!/bin/sh\n",
+             x + "/ios-arm64/lib-arm64/python3.15t/_sysconfigdata_t_ios_arm64-iphoneos.py": b"build_time_vars = {}\n"}
     if with_sysconfig:
         files[s + "/lib-arm64/python3.15t/_sysconfigdata_t_ios_arm64-iphonesimulator.py"] = b"build_time_vars = {}\n"
     path = root / "python-3.15.0t-iOS-XCframework.tar.gz"
@@ -339,6 +351,19 @@ def test_the_ios_prefix_is_composed_from_the_xcframework_simulator_slice():
             assert (dest / rel).is_file(), rel
 
 
+def test_the_ios_device_prefix_takes_the_device_slice_only():
+    import tempfile
+    import ios_ft_prefix
+    with tempfile.TemporaryDirectory(dir=REPO / ".scratch") as tmp:
+        tmp = pathlib.Path(tmp)
+        archive = _fake_xcframework(tmp)
+        dest = ios_ft_prefix.compose(archive, tmp / "device", sha256=_sha256(archive), target="ios-arm64")
+        assert (dest / "Python.framework/Python").read_bytes().endswith(b"device")
+        assert [p.name for p in (dest / "lib/python3.15t").glob("_sysconfigdata_*")] == [
+            "_sysconfigdata_t_ios_arm64-iphoneos.py"]
+        assert (dest / "bin/arm64-apple-ios-clang").is_file()
+
+
 def test_the_ios_prefix_refuses_a_different_archive_by_name():
     import tempfile
     import ios_ft_prefix
@@ -370,20 +395,14 @@ def test_the_ios_prefix_refuses_an_archive_without_the_simulator_sysconfig():
 
 def test_the_pinned_ios_archive_is_the_one_the_hint_names():
     import ios_ft_prefix
-    assert ios_ft_prefix.ARCHIVE_SHA256 in ftabi.FT_PREFIX_HINTS["ios-arm64-sim"]
-    assert ios_ft_prefix.ARCHIVE_NAME in ftabi.FT_PREFIX_HINTS["ios-arm64-sim"]
+    for key in ios_ft_prefix.SLICES:
+        assert ios_ft_prefix.ARCHIVE_SHA256 in ftabi.FT_PREFIX_HINTS[key], key
+        assert ios_ft_prefix.ARCHIVE_NAME in ftabi.FT_PREFIX_HINTS[key], key
 
 
 def _run_build(*args, env=None):
     return subprocess.run([sys.executable, str(BUILD_PY), *args], capture_output=True,
                           text=True, cwd=REPO, timeout=120, env=env)
-
-
-def test_abi_ft_on_ios_refuses_by_name_before_building():
-    r = _run_build("--abi", "ft", "--target", "ios-arm64")
-    assert r.returncode != 0, r.stdout
-    out = r.stdout + r.stderr
-    assert "--abi ft" in out and "ios-arm64" in out and "free-threaded" in out, out
 
 
 def test_abi_ft_on_android_x86_64_refuses_by_name_before_building():

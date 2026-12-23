@@ -112,12 +112,12 @@ def interpreter_variables(python: str) -> dict:
 #: reads python-multiplatform's 3.15t prefix, the runtime toolchain's apps ship
 #: (`PythonSdk.PUBLISHED = ["3.15.0t"]`), so the abi3 wheel cannot load there
 #: (issue #437, examples/android).
-FT_TARGETS = ("host", "linux-x86_64", "linux-aarch64", "android-arm64-v8a", "ios-arm64-sim")
+FT_TARGETS = ("host", "linux-x86_64", "linux-aarch64", "android-arm64-v8a", "ios-arm64-sim", "ios-arm64")
 
 #: Derivable and built here, but not in publish-pypi.yml's `build-ft` job: a
-#: cp315t iOS simulator wheel on PyPI is a new published artefact, which waits for
+#: cp315t iOS wheel on PyPI is a new published artefact, which waits for
 #: the owner's approval (AGENTS.md section 7). The Android one is published (#477).
-FT_LOCAL_ONLY = ("ios-arm64-sim",)
+FT_LOCAL_ONLY = ("ios-arm64-sim", "ios-arm64")
 
 #: Where a target's 3.15t prefix comes from, named when it is missing. The
 #: Android one is python-multiplatform's own release asset, the same file (and
@@ -139,6 +139,10 @@ FT_PREFIX_HINTS = {
         "lib-arm64/python3.15t/_sysconfigdata_t_ios_arm64-iphonesimulator.py), "
         "Python.framework, bin and include/python3.15t (the framework's Headers), all from "
         "Python.xcframework/ios-arm64_x86_64-simulator"),
+    "ios-arm64": (
+        "download python-3.15.0t-iOS-XCframework.tar.gz from the release the ios-arm64-sim hint names "
+        "(sha256 b8c0a4b32d31738f6ead7ace28acee0cb2a590bd0ca7015e9c32af613445e6b5) and run "
+        "`python scripts/wheel/ios_ft_prefix.py --device <archive>`"),
 }
 
 #: The cargo command that builds a target's ft extension, named when it is
@@ -159,6 +163,16 @@ FT_REBUILD_HINTS = {
         "suppress_build_script_link_lines=true; docs/platform/WHEEL.md 7.1 has the 3.13 one> "
         "IPHONEOS_DEPLOYMENT_TARGET=13.0 "
         "cargo build --target aarch64-apple-ios-sim --release --no-default-features)"),
+    # The device slice links Python.framework, which build.rs finds through
+    # TORCHNATIVE_PYTHON_FRAMEWORK_DIR (docs/platform/RUST_CROSSBUILD.md section 0.5).
+    "ios-arm64": (
+        "(cd torchnative/rust/torch_c && CARGO_TARGET_DIR=$TORCHNATIVE_FT_CARGO_TARGET_DIR "
+        "PYO3_CROSS=1 PYO3_CROSS_PYTHON_VERSION=3.15 "
+        "PYO3_CROSS_LIB_DIR=.caches/target-python/aarch64-apple-ios-freethreaded/lib "
+        "TORCHNATIVE_PYTHON_FRAMEWORK_DIR=.caches/target-python/aarch64-apple-ios-freethreaded "
+        "PYO3_CONFIG_FILE=<the file the ios-arm64-sim command describes> "
+        "IPHONEOS_DEPLOYMENT_TARGET=13.0 "
+        "cargo build --target aarch64-apple-ios --release --no-default-features)"),
 }
 
 _WINDOWS = ("Windows CPython ships no _sysconfigdata, and WindowsTarget is written "
@@ -171,9 +185,6 @@ _ANDROID_X86 = ("the android-x86_64 target itself is refused (build.py: no "
 FT_REFUSALS = {
     "windows-x86_64": f"cannot build for 3.15t: {_WINDOWS}",
     "windows-arm64": f"cannot build for 3.15t: {_WINDOWS}",
-    "ios-arm64": ("cannot build for 3.15t yet: python-multiplatform's iOS XCframework has a "
-                  "free-threaded ios-arm64 slice, but the device target is not wired here "
-                  "(its framework link and signing differ from the simulator's; #437)"),
     "android-x86_64": f"cannot build for 3.15t (free-threaded): {_ANDROID_X86}",
     "wasm32-emscripten": ("cannot build for 3.15t: Pyodide is not a "
                           "free-threaded interpreter"),
