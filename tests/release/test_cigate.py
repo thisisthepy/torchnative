@@ -1077,5 +1077,41 @@ def _main():
     return 1 if failures else 0
 
 
+def test_every_host_gets_a_flatc_it_can_run():
+    """CI run 51269411854: flatbuffers' only Linux release of v24.3.25 is x86-64, and an arm64
+    runner stopped in "Exec format error". arm64 Linux takes the one in ExecuTorch's wheel."""
+    sys.path.insert(0, str(REPO / "scripts" / "vendor"))
+    import fetch_upstream as FU
+    arm = FU.flatc_source("Linux", "aarch64")
+    assert "aarch64.whl" in arm[0] and arm[2].endswith("/flatc") and len(arm[1]) == 64, arm
+    pin = (REPO / ".github/scripts/gate-requirements-executorch.txt").read_text(encoding="utf-8")
+    version = arm[0].rsplit("/", 1)[1].split("-")[1]
+    assert f"executorch=={version}\n" in pin, (version, "the gate installs another executorch")
+    x86 = FU.flatc_source("Linux", "x86_64")
+    assert x86[0].endswith("/v24.3.25/Linux.flatc.binary.clang++-15.zip") and x86[2] == "flatc", x86
+    assert FU.flatc_source("Darwin", "arm64")[0].endswith("/Mac.flatc.binary.zip")
+    print("ok   cigate: arm64 Linux takes ExecuTorch's flatc, pinned; the other hosts take flatbuffers' own")
+
+
+def test_the_arm64_quant_input_runs_that_job_and_no_other():
+    """Issue #541: a quick look at `smmla` must not start the gate, and the gate must not depend on it."""
+    try:
+        import yaml
+    except ImportError:
+        _skip.skip("pyyaml is not installed in this interpreter")
+        return
+    jobs = yaml.safe_load((REPO / ".github/workflows/test.yml").read_text(encoding="utf-8"))["jobs"]
+    quick = jobs.pop("arm64-quant")
+    assert quick["if"] == "${{ inputs.arm64_quant_only }}" and quick["runs-on"] == "ubuntu-24.04-arm", quick
+    for name, job in jobs.items():
+        needs = job.get("needs") or []
+        needs = [needs] if isinstance(needs, str) else needs
+        assert "arm64-quant" not in needs, name
+        off = "!inputs.arm64_quant_only" in str(job.get("if"))
+        assert off or ("vendor" in needs and "always()" not in str(job.get("if"))), name
+    assert "quant_rows.sh" in quick["steps"][-1]["run"], quick["steps"][-1]
+    print("ok   cigate: arm64_quant_only runs arm64-quant alone")
+
+
 if __name__ == "__main__":
     raise SystemExit(_main())
