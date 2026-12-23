@@ -1,6 +1,6 @@
 # What is left to fuse in a compiled decode step
 
-Issue #536. Written 2026-12-23. An agent proposal; A, B, C and D of §3 are written, E and F are not.
+Issue #536. Written 2026-12-23. An agent proposal; A, B, C, D and F of §3 are written, E is not.
 
 ## 1. Where the step goes
 
@@ -77,7 +77,9 @@ Conditions each must meet, or the match is refused by name as the existing ones 
   errors.
 - **C.** Each view is read only by the next and nothing writes in between: a merge of several rows
   copies, and the copy has to see the memory as it was. The strides are eager's as well.
-- **D.** Same shape, both contiguous `float32`, no broadcasting, no `alpha`; else the add kernel.
+- **D.** Same shape, both contiguous `float32`, no broadcasting, no `alpha`; else the dispatcher. (The add kernel alone
+  drops the strides a strided operand's sum keeps in eager, and a later `mean` then adds in another
+  order: the replay did that before this issue.)
 - **E.** Same input node, same format, no bias, and no node between the products that reads one of
   their results and feeds another. The activation is quantised once; the dots are unchanged.
 
