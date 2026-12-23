@@ -110,6 +110,14 @@ fn _quantized_formats() -> Vec<&'static str> {
     ALL_FORMATS.into_iter().map(format_name).collect()
 }
 
+/// `_C._quantized_rows_kernel()` -- what multiplies several activation rows by
+/// a `q4_0` or `q8_0` weight on this CPU: `smmla`, `sdot`, or `ggml` for
+/// candle's own one-row kernels (issue #541).
+#[pyfunction]
+fn _quantized_rows_kernel() -> &'static str {
+    candle_core::quantized::rows_kernel()
+}
+
 /// `_C._quantize(t, format)` -- a dense tensor to a block-quantised one.
 ///
 /// The result's dtype tag is `float32` and not a `q*` tag; the argument for
@@ -349,17 +357,11 @@ fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Re
     }
 }
 
-/// Which prefill route: `int` (the `qgemm` integer tiles, where the CPU has
-/// them) or `dense` (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL`
-/// picks one; the default is `dense` on Apple and `int` elsewhere.
-///
-/// Why the split (measured on an M1, which has dotprod and not i8mm): the
-/// float GEMM there is Accelerate's, on the AMX unit, and the `sdot` tiles do
-/// not beat it. SmolLM2-135M TTFT, q8_0, 128 / 512 tokens: int 92.4 / 437.3 ms,
-/// dense 96.3 / 368.9 ms, float32 85.7 / 354.4 ms. Where there is no AMX (the
-/// Android phones this project targets, Linux AArch64) the float GEMM is
-/// candle's own NEON one and the integer route is the one expected to win;
-/// that is unmeasured until a device run.
+/// Which prefill route an interleaved Q4_0/Q8_0 weight takes: `int` (QMatMul's
+/// four-row `sdot`/`smmla` tiles, the decode path's own bits) or `dense`
+/// (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL` picks one; the
+/// default is `dense` on Apple, whose float GEMM runs on the AMX unit, and
+/// `int` elsewhere, where the float GEMM is candle's own NEON one.
 fn prefill_kernel_is_int() -> bool {
     static INT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *INT.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
@@ -375,6 +377,7 @@ fn prefill_dense(rows: usize, q: &QTensor) -> bool {
         && rows >= threshold
         && q.device().is_cpu()
         && !matches!(q.dtype(), GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
+        && !(q.is_interleaved() && prefill_kernel_is_int())
 }
 
 /// The node name a capture records `_C._quantized_linear` under.
@@ -446,29 +449,11 @@ fn quantized_linear(
     // F32/F16/BF16, where it dequantises -- but those are the control path,
     // not the shipping one.
     let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
-    // Interleaved weights have their own `sdot` kernel in QMatMul, which reads
-    // them as they are held; `qgemm` would rebuild the GGML blocks first, and
-    // that is worth it only where it can use `smmla`.
-    let interleaved = prefill_kernel_is_int() && q.is_interleaved() && !crate::qgemm::use_i8mm();
-    let prefill = prefill_dense(rows, q) && !interleaved;
-    let int_kernel = prefill && prefill_kernel_is_int();
-    let integer = if int_kernel {
-        let x2 = x.reshape((rows, in_features)).map_err(|e| candle_err(OP, e))?;
-        crate::qgemm::try_qgemm(q, &x2, rows, in_features, out_features)
-    } else {
-        None
-    };
-    let mut out = if let Some(product) = integer {
-        // Issue #541 (a): the integer tile kernel, `qgemm`.
-        let mut dims = x.dims().to_vec();
-        *dims.last_mut().unwrap() = out_features;
-        product.and_then(|o| o.reshape(dims)).map_err(|e| candle_err(OP, e))?
-    } else if prefill {
+    let mut out = if prefill_dense(rows, q) {
         // Issue #541: a prefill multiplies many activation rows by the same
-        // weight. QMatMul quantises every row and runs an integer dot per
-        // (row, column); the dense GEMM (Accelerate's on Apple) is 3-4x faster
-        // at 128 rows, and dequantising the weight costs about one such GEMM,
-        // so from `prefill_rows()` rows the weight is dequantised once and the
+        // weight, and there a fast dense GEMM (Accelerate's on Apple) beats
+        // the integer kernels even with the weight dequantised first, so from
+        // `prefill_rows()` rows the weight is dequantised once and the
         // activation is not quantised at all. The result is not the decode
         // path's bits (no activation rounding), which is the trade the issue
         // asked for; tokens are checked by the bench.
@@ -544,6 +529,7 @@ fn quantized_to(
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_to, m)?)?;
     m.add_function(wrap_pyfunction!(_quantized_formats, m)?)?;
+    m.add_function(wrap_pyfunction!(_quantized_rows_kernel, m)?)?;
     m.add_function(wrap_pyfunction!(quantize, m)?)?;
     m.add_function(wrap_pyfunction!(dequantize, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_format, m)?)?;

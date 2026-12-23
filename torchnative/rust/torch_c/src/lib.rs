@@ -50,7 +50,6 @@ mod libcxx_sort;
 mod libstdcxx_sort;
 mod msvc_sort;
 mod quant;
-mod qgemm;
 mod reduced;
 mod rng;
 #[cfg(target_vendor = "apple")]

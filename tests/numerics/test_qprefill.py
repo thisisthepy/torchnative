@@ -18,8 +18,8 @@ import os
 import struct
 
 os.environ.pop("TORCHNATIVE_QPREFILL_ROWS", None)
-# The claims below are the dense route's; the integer route (`qgemm.rs`, the
-# default off Apple) is checked bit for bit by its own crate test.
+# The claims below are the dense route's; the integer route (the default off
+# Apple) is held to one-row calls bit for bit by test_qgemm.py.
 os.environ["TORCHNATIVE_QPREFILL_KERNEL"] = "dense"
 
 import _C  # noqa: E402
