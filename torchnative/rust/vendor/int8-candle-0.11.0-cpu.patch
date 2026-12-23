@@ -2209,7 +2209,7 @@ index 0b53552..e1b1134 100644
                  slot.cap = bytes;
              }
 diff --git a/src/quantized/k_quants.rs b/src/quantized/k_quants.rs
-index b5dd582..6f7a840 100644
+index b5dd582..2432261 100644
 --- a/src/quantized/k_quants.rs
 +++ b/src/quantized/k_quants.rs
 @@ -1,6 +1,6 @@
@@ -2497,7 +2497,7 @@ index b5dd582..6f7a840 100644
              if n_tail >= 2 {
                  let col = n_quad;
                  let (d0, d1) = T::vec_dot_2(
-@@ -2491,6 +2594,59 @@ pub fn matmul<T: GgmlType>(
+@@ -2491,6 +2594,106 @@ pub fn matmul<T: GgmlType>(
      })
  }
  
@@ -2554,14 +2554,61 @@ index b5dd582..6f7a840 100644
 +    })
 +}
 +
++/// Bytes of one packed group block: 4 columns x 1 `BlockQ8_0`.
++#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++pub(crate) const Q8_0X4_BYTES: usize = 4 * std::mem::size_of::<BlockQ8_0>();
++
++/// `pack_to_q4_0x4` for Q8_0: four `f16` scales, then the columns' bytes dealt
++/// out 4 per column in turn, unchanged (torchnative, issue #505).
++#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++pub(crate) fn pack_to_q8_0x4(blocks: &[BlockQ8_0], n: usize) -> Vec<u8> {
++    debug_assert_eq!(blocks.len() % n, 0);
++    let k_blocks = blocks.len() / n;
++    let mut packed = Vec::with_capacity((n / 4) * k_blocks * Q8_0X4_BYTES);
++    for g in 0..n / 4 {
++        for b in 0..k_blocks {
++            let cols: [&BlockQ8_0; 4] =
++                std::array::from_fn(|c| &blocks[(g * 4 + c) * k_blocks + b]);
++            for c in cols {
++                packed.extend_from_slice(&c.d.to_ne_bytes());
++            }
++            for word in 0..8 {
++                for c in cols {
++                    packed.extend(c.qs[word * 4..word * 4 + 4].iter().map(|&q| q as u8));
++                }
++            }
++        }
++    }
++    packed
++}
++
++/// Q8_0 matmul whose 4-column groups are read from `pack_to_q8_0x4`'s layout.
++/// `rhs_t` is the unpacked weight, for the columns after the last group.
++#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++pub(crate) fn matmul_q8_0_x4(
++    mkn: (usize, usize, usize),
++    lhs: &[f32],
++    rhs_t: &[BlockQ8_0],
++    packed: &[u8],
++    dst: &mut [f32],
++) -> Result<()> {
++    let group_bytes = mkn.1 / QK8_0 * Q8_0X4_BYTES;
++    matmul_quads(mkn, lhs, rhs_t, dst, |g, lhs_row| {
++        crate::quantized::neon::vec_dot_q8_0x4_q8_0(
++            &packed[g * group_bytes..(g + 1) * group_bytes],
++            lhs_row,
++        )
++    })
++}
++
  /// Pack Q4K blocks into the 8-column interleaved format for 8 x GEMV
  #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
  pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
 diff --git a/src/quantized/mod.rs b/src/quantized/mod.rs
-index dc1cea8..7814a21 100644
+index dc1cea8..e2ddf5c 100644
 --- a/src/quantized/mod.rs
 +++ b/src/quantized/mod.rs
-@@ -969,6 +969,32 @@ impl crate::CustomOp1 for QTensor {
+@@ -969,6 +969,58 @@ impl crate::CustomOp1 for QTensor {
                      }
                  }
  
@@ -2591,14 +2638,40 @@ index dc1cea8..7814a21 100644
 +                    }
 +                }
 +
++                // The same for Q8_0.
++                #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++                if self_storage.dtype() == GgmlDType::Q8_0 && n >= 4 {
++                    // SAFETY: the storage holds Q8_0 blocks, `storage_size_in_bytes` of them.
++                    let blocks = unsafe {
++                        std::slice::from_raw_parts(
++                            self_storage.as_ptr() as *const BlockQ8_0,
++                            self_storage.storage_size_in_bytes()
++                                / std::mem::size_of::<BlockQ8_0>(),
++                        )
++                    };
++                    let packed = self
++                        .repacked_qs
++                        .get_or_init(|| Some(k_quants::pack_to_q8_0x4(blocks, n)));
++                    if let Some(packed) = packed {
++                        k_quants::matmul_q8_0_x4(
++                            (dst_shape.elem_count() / n, k, n),
++                            slice,
++                            blocks,
++                            packed,
++                            &mut dst_storage,
++                        )?;
++                        return Ok((crate::CpuStorage::F32(dst_storage), dst_shape));
++                    }
++                }
++
                  self_storage.matmul_t(
                      (dst_shape.elem_count() / n, k, n),
                      slice,
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..1a8430d 100644
+index 0756103..12f7a79 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
-@@ -196,6 +196,129 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
+@@ -196,6 +196,181 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
      }
  }
  
@@ -2659,6 +2732,21 @@ index 0756103..1a8430d 100644
 +    }
 +}
 +
++/// The four `f16` at `x`, widened.
++#[cfg(target_feature = "dotprod")]
++#[inline(always)]
++unsafe fn load_f16x4_as_f32(x: *const u8) -> float32x4_t {
++    let d: float32x4_t;
++    core::arch::asm!(
++        "ldr {d:d}, [{x}]",
++        "fcvtl {d:v}.4s, {d:v}.4h",
++        x = in(reg) x,
++        d = out(vreg) d,
++        options(pure, readonly, nostack),
++    );
++    d
++}
++
 +/// Four Q4_0 columns packed by `k_quants::pack_to_q4_0x4` against one Q8_0
 +/// activation row (torchnative, issue #505).
 +///
@@ -2708,16 +2796,53 @@ index 0756103..1a8430d 100644
 +                yh = in(vreg) yh,
 +                options(pure, nomem, nostack),
 +            );
-+            let xd: float32x4_t;
-+            core::arch::asm!(
-+                "ldr {d:d}, [{x}]",
-+                "fcvtl {d:v}.4s, {d:v}.4h",
-+                x = in(reg) x,
-+                d = out(vreg) xd,
-+                options(pure, readonly, nostack),
-+            );
-+            let scale = vmulq_n_f32(xd, y.d.to_f32());
++            let scale = vmulq_n_f32(load_f16x4_as_f32(x), y.d.to_f32());
 +            sum = vfmaq_f32(sum, vcvtq_n_f32_s32::<4>(acc), scale);
++        }
++        let mut out = [0f32; 4];
++        vst1q_f32(out.as_mut_ptr(), sum);
++        out
++    }
++}
++
++/// Four Q8_0 columns packed by `k_quants::pack_to_q8_0x4` against one Q8_0
++/// activation row (torchnative, issue #505): lane `c` belongs to column `c`,
++/// as in `vec_dot_q4_0x4_q8_0`. A block sum is an exact integer below 2^19.
++#[cfg(target_feature = "dotprod")]
++#[inline(always)]
++pub(crate) fn vec_dot_q8_0x4_q8_0(packed: &[u8], ys: &[BlockQ8_0]) -> [f32; 4] {
++    use super::k_quants::Q8_0X4_BYTES;
++    assert_eq!(packed.len(), ys.len() * Q8_0X4_BYTES);
++    unsafe {
++        let mut sum = vdupq_n_f32(0.0);
++        for (x, y) in packed.chunks_exact(Q8_0X4_BYTES).zip(ys) {
++            let x = x.as_ptr();
++            let q = x.add(8);
++            let mut acc = vdupq_n_s32(0);
++            core::arch::asm!(
++                "sdot {acc:v}.4s, {x0:v}.16b, {yl:v}.4b[0]",
++                "sdot {acc:v}.4s, {x1:v}.16b, {yl:v}.4b[1]",
++                "sdot {acc:v}.4s, {x2:v}.16b, {yl:v}.4b[2]",
++                "sdot {acc:v}.4s, {x3:v}.16b, {yl:v}.4b[3]",
++                "sdot {acc:v}.4s, {x4:v}.16b, {yh:v}.4b[0]",
++                "sdot {acc:v}.4s, {x5:v}.16b, {yh:v}.4b[1]",
++                "sdot {acc:v}.4s, {x6:v}.16b, {yh:v}.4b[2]",
++                "sdot {acc:v}.4s, {x7:v}.16b, {yh:v}.4b[3]",
++                acc = inout(vreg) acc,
++                x0 = in(vreg) vld1q_u8(q),
++                x1 = in(vreg) vld1q_u8(q.add(16)),
++                x2 = in(vreg) vld1q_u8(q.add(32)),
++                x3 = in(vreg) vld1q_u8(q.add(48)),
++                x4 = in(vreg) vld1q_u8(q.add(64)),
++                x5 = in(vreg) vld1q_u8(q.add(80)),
++                x6 = in(vreg) vld1q_u8(q.add(96)),
++                x7 = in(vreg) vld1q_u8(q.add(112)),
++                yl = in(vreg) vld1q_s8(y.qs.as_ptr()),
++                yh = in(vreg) vld1q_s8(y.qs.as_ptr().add(16)),
++                options(pure, nomem, nostack),
++            );
++            let scale = vmulq_n_f32(load_f16x4_as_f32(x), y.d.to_f32());
++            sum = vfmaq_f32(sum, vcvtq_f32_s32(acc), scale);
 +        }
 +        let mut out = [0f32; 4];
 +        vst1q_f32(out.as_mut_ptr(), sum);
