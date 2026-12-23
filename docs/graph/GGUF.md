@@ -168,6 +168,11 @@ close what it cannot.
 - candle's aarch64 `+dotprod` build lazily keeps a **second, repacked copy** of Q4_K weights
   (`BlockQ4Kx8`) when `out_features % 8 == 0`: a memory cost, not a correctness one; the blob
   stays in GGUF layout.
+- The same build keeps a second copy of **Q4_0** weights, four columns interleaved, from the first
+  CPU matmul on (`pack_to_q4_0x4` in the candle patch, issue #505). It takes as many bytes as the
+  blocks it copies. The sums round in a different order than the one-column dot, so outputs can
+  differ from older builds in the last bits; `tests/numerics/test_q4ref.py` holds both to the same
+  bound.
 
 ### 2.4 One disagreement found, in the reference
 
