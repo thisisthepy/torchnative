@@ -142,6 +142,27 @@ def test_lossless_operands_give_the_exact_integer_matmul():
           f"over m in {_ROWS} x n in {_COLS}")
 
 
+def test_the_blocks_come_back_unchanged_from_the_interleaved_storage():
+    """A CPU build with dotprod holds q4_0/q8_0 weights interleaved (issue #505);
+    the blob, the dense values and a run in between must not show it."""
+    rnd = random.Random(5050)
+    k = 96
+    for fmt, size in (("q4_0", 18), ("q8_0", 34)):
+        for n in (1, 3, 4, 5, 7, 8, 11):
+            blob = b"".join(
+                struct.pack("<e", rnd.uniform(-1, 1)) + rnd.randbytes(size - 2) for _ in range(n * k // 32)
+            )
+            q = _C._quantized_from_blob(blob, [n, k], fmt)
+            assert bytes(_C._quantized_blob(q)) == blob, f"{fmt} n={n}"
+            _C._quantized_linear(_dense([1.0] * k, [1, k]), q, None)
+            assert bytes(_C._quantized_blob(q)) == blob, f"{fmt} n={n} after a matmul"
+            rows = [
+                _flat(_C._dequantize(_C._quantized_from_blob(blob[i * size * 3:(i + 1) * size * 3], [1, k], fmt)))
+                for i in range(n)  # one row is never interleaved
+            ]
+            assert _bits(_flat(_C._dequantize(q))) == _bits([v for r in rows for v in r]), f"{fmt} n={n} dense"
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_qgemm")
