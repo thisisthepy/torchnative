@@ -6,12 +6,11 @@ checked against upstream torch's, recorded on a host in
 `src/commonMain/python/src/main/tn_example/reference.json`. Then the same model with
 `.to(device.npu)` through ExecuTorch (#423).
 
-Status: `partial`. The app and the common task are written, and the task agrees with upstream on a
-host (below). torchnative's cp315t Android wheel builds and computes on the phone (below). The APK
-is not built yet: `pip { jit }` is not wired in the toolchain plugin, the four recipes in
-`recipes/` come from the toolchain team, and python-multiplatform 3.15.0 and the toolchain plugin
-1.0.0 come from mavenLocal only, since nothing is published to Maven Central (owner, 2026-12-11;
-#437).
+Status: the APK builds from source and agrees with upstream on the Galaxy Z Flip4, on `cpu` and on
+`npu` (2026-12-12, below). `npu` is ExecuTorch's XNNPACK delegate there, which runs on the CPU; the
+Hexagon NPU through QNN has not been run in this example, and neither has the Galaxy Tab S9 Ultra.
+python-multiplatform 3.15.0 and the toolchain plugin 1.0.0 come from mavenLocal only, since nothing
+is published to Maven Central (owner, 2026-12-11; #437).
 
 ## Hardware
 
