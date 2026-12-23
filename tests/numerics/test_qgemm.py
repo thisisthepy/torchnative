@@ -5,7 +5,10 @@ activation row, each one streaming the whole weight matrix. The tiled form
 (one parallel region, each worker walking every row for its own column range)
 reorders *which (row, column) pair is computed when*, never *how* one is: each
 output element is still one `vec_dot` over the same quantised blocks. So the
-claim is exact, not a tolerance:
+claim is exact, not a tolerance. On AArch64 the interleaved q4_0/q8_0 kernels also
+take four rows at a time, with `sdot` or, where the CPU has i8mm, `smmla` (issue
+#541); a single row always goes through `sdot`, so the same comparison holds all three
+to each other:
 
 * *rows*: `_quantized_linear(x)` for an `m`-row `x` equals, bit for bit, the
   `m` one-row calls `_quantized_linear(x[i:i+1])`, for q4_0, q8_0 and q4_k, at
@@ -33,8 +36,8 @@ import _C
 import _skip
 
 _FORMATS = ("q4_0", "q8_0", "q4_k")
-# rows: 1 (gemv), below one tile, one tile + 1, a prefill that is not a tile multiple
-_ROWS = (2, 5, 17, 130)
+# rows: below four, one four-row group, below one tile, one tile + 1, a prefill that is not a tile multiple
+_ROWS = (2, 4, 5, 17, 130)
 # out features: tails of 0, 1, 2 and 3 columns after the 4-column groups
 _COLS = (8, 9, 10, 11)
 
