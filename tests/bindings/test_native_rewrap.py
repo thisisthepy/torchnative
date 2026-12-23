@@ -10,20 +10,22 @@ import pathlib
 import sys
 import weakref
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "_support"))
+_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_VENDOR_DIR = _ROOT / "torchnative" / "python"
+for _path in (_ROOT / "tests" / "_support", _VENDOR_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import _skip
 
 
 def _torch():
-    try:
-        import torch
-    except ImportError:
+    if not (_VENDOR_DIR / "torch" / "__init__.py").is_file():
         _skip.skip("vendored tree not built")
         return None
-    if not hasattr(torch._C, "_aten_dispatch"):
-        _skip.skip("this torch is not the shim")
-        return None
+    import torch
+
+    assert hasattr(torch._C, "_aten_implemented"), "upstream torch, not the shim"
     return torch
 
 
