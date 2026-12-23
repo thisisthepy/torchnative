@@ -271,3 +271,25 @@ $ TORCH_C_DYLD_LIBRARY_PATH=$V VK_DRIVER_FILES=$V/libkosmickrisp_icd.json \
 * **`f32 -> f64` 가 Metal 에 없다.** `widen_f64` 를 부르는 모든 것의 벽이고, `read_flat` 의
   부동소수 경로가 조용하지 않았던 이유이기도 합니다. candle 쪽 문제입니다.
 * **`mps` 의 f64 `full`**: `VULKAN3.md` §7 이 남긴 그대로입니다.
+
+## 8. bfloat16 비정규수는 `mps` 에서 0 이 된다 (이슈 #549)
+
+M1 GPU 의 동작이고, 우리 셰이더나 fast-math 설정 때문이 아니다. upstream torch 의 `mps` 도 같은 답을 낸다.
+
+**하드웨어인가.** 독립된 Metal 프로그램으로 쟀다(M1, 2026-12-23). `MTLMathMode` 의 `fast`,
+`relaxed`, `safe` 세 가지 모두에서, float32 비정규수를 읽고 쓰는 것과 bfloat16 에서 float32 로
+바꾸는 것은 값을 보존하고, `a * b`, `a + b`, `fma` 는 비정규 피연산자와 비정규 결과를 0 으로 만든다.
+bfloat16 의 비정규수는 float32 로도 비정규수라서, 넓혀서 계산하면 여기에 걸린다. float16 의
+비정규수는 float32 의 정규수라서 걸리지 않는다.
+
+**upstream 과 같은가.** 모든 16비트 패턴을 섞은 짝과 묶은 65,536 쌍을 `add`, `sub`, `mul` 로 계산했다.
+
+| | `mps` 와 CPU 가 다른 수 | 그중 비정규 피연산자나 결과가 있는 수 | upstream torch 2.13.0 의 `mps` 와 다른 수 |
+|---|---|---|---|
+| bfloat16 `add` | 16 | 16 | 0 |
+| bfloat16 `sub` | 15 | 15 | 0 |
+| bfloat16 `mul` | 1259 | 1259 | 0 |
+| float16 `add`, `sub`, `mul` | 0 | 0 | 0 |
+
+NaN 끼리는 같은 것으로 셌다. 그래서 고치지 않는다. CPU 와 맞추려면 GPU 에서 정수 연산으로 부동소수점
+곱셈을 흉내 내야 하고, 그러면 upstream 의 `mps` 와는 달라진다.
