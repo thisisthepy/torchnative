@@ -2325,6 +2325,9 @@ pub(crate) enum Kind {
     /// The `add` of `x * cos + rotate_half(x) * sin`, which runs the rotary
     /// embedding as one kernel.
     Rope(Rope),
+    /// A residual `add` of two `float32` host tensors: the sum is taken
+    /// straight from the operands, without an argument tuple or the dispatcher.
+    ResidualAdd(Ref, Ref),
     /// A scaled dot-product attention whose key and value were each the
     /// grouped-query repeat of a cache (`c[:, :, None].expand(..).reshape(..)`):
     /// run with the caches themselves, which the kernel indexes by group.
@@ -2423,6 +2426,9 @@ const CSE_OPS: &[&str] = &[
     "aten.bitwise_or.Tensor",
     "aten.logical_not.default",
     "aten._to_copy.default",
+    // A view rather than a value: two of one tensor read the same memory, and
+    // nothing writes to it. Every layer unsqueezes the one cos and sin.
+    "aten.unsqueeze.default",
 ];
 
 /// Appends `arg` to a merge key: a literal by its type and `repr`, an operand
@@ -3044,7 +3050,8 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
     }
 
     // Residual adds: the `add` an RMSNorm reads (`h = a + b`, then `norm(h)`),
-    // which the replay runs through the add kernel itself without the dispatcher.
+    // which the replay sums itself, or through the add kernel without the
+    // dispatcher where the operands are not two dense tensors of one shape.
     // Not folded into the norm's kernel: `h` is also the next residual's operand,
     // so it has to exist, and the sum is then the same rounding either way.
     let mut fast_adds = 0usize;
@@ -3057,22 +3064,20 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         if nodes[h].op != "aten.add.Tensor" || !matches!(kinds[h], Kind::Plain) {
             continue;
         }
-        let two_tensors = arity(&nodes[h]) == 2
-            && value_of(arg_at(&nodes[h], 0, "self")).is_some()
-            && value_of(arg_at(&nodes[h], 1, "other")).is_some();
-        if !two_tensors {
+        let operands = (value_of(arg_at(&nodes[h], 0, "self")), value_of(arg_at(&nodes[h], 1, "other")));
+        let (2, (Some(a), Some(b))) = (arity(&nodes[h]), operands) else {
             refusals.push(format!("residual add node {h}: not add(tensor, tensor) without alpha"));
             continue;
-        }
-        let both_f32_host = [arg_at(&nodes[h], 0, "self"), arg_at(&nodes[h], 1, "other")]
+        };
+        let both_f32_host = [a, b]
             .into_iter()
-            .all(|a| matches!(value_of(a).and_then(|r| trace.meta_of(r)),
+            .all(|r| matches!(trace.meta_of(r),
                 Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu")));
         if !both_f32_host {
             refusals.push(format!("residual add node {h}: an operand is not float32 on the host"));
             continue;
         }
-        kinds[h] = Kind::ViewOnly;
+        kinds[h] = Kind::ResidualAdd(a, b);
         view_only += 1;
         fast_adds += 1;
     }
@@ -3647,7 +3652,7 @@ impl PyCaptureTrace {
         // Kernels a replay issues: every node, less the ones folded away. Of
         // those, `view_only` skip the dispatcher.
         out.set_item("issued", self.nodes.len() - folded)?;
-        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope)?;
+        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.same - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope)?;
         out.set_item("refusals", PyList::new(py, plan.refusals.iter())?)?;
         Ok(out)
     }
@@ -4171,6 +4176,22 @@ impl PyCaptureTrace {
                     };
                     env.nodes.push(slots);
                 }
+                Some(Kind::ResidualAdd(a, b)) => {
+                    let started = REPLAY_PROFILE
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .then(std::time::Instant::now);
+                    let slots = match self.residual_add(py, &env, *a, *b)? {
+                        Some(out) => {
+                            REPLAY_VIEW_ONLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(started) = started {
+                                profile_add("aten.add.Tensor", started);
+                            }
+                            vec![out]
+                        }
+                        None => self.exec_node(py, &env, index, true)?,
+                    };
+                    env.nodes.push(slots);
+                }
                 other => {
                     let slots = self.exec_node(py, &env, index, matches!(other, Some(Kind::ViewOnly)))?;
                     env.nodes.push(slots);
@@ -4364,6 +4385,16 @@ impl PyCaptureTrace {
                 note_fallback(&reason);
                 Ok(None)
             }
+        }
+    }
+
+    /// The sum of a residual, or `None` when `aten::residual_add_f32` does not
+    /// take these operands and the add kernel has to.
+    fn residual_add(&self, py: Python<'_>, env: &Env, a: Ref, b: Ref) -> PyResult<Option<Py<PyAny>>> {
+        let (a, b) = (env.get(py, a)?, env.get(py, b)?);
+        match (a.cast::<PyTensorBase>(), b.cast::<PyTensorBase>()) {
+            (Ok(a), Ok(b)) => crate::aten::residual_add_f32(py, &a.borrow(), &b.borrow()),
+            _ => Ok(None),
         }
     }
 

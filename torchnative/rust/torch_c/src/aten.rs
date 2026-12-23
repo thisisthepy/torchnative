@@ -11768,6 +11768,35 @@ pub(crate) fn silu_mul_f32_fused(
     Ok(Ok(crate::tensor::promote(py, out)?))
 }
 
+/// `a + b` for two dense, contiguous `float32` host tensors of one shape, with
+/// grad mode off: one rounding an element, as the add kernel does. `None` is
+/// any other pair, which the add kernel takes (issue #536).
+pub(crate) fn residual_add_f32(py: Python<'_>, a: &PyTensorBase, b: &PyTensorBase) -> PyResult<Option<Py<PyAny>>> {
+    use candle_core::{CpuStorage, Storage};
+    if crate::tensor::grad_enabled_flag() || a.tag() != TorchDType::Float32 || b.tag() != TorchDType::Float32 {
+        return Ok(None);
+    }
+    let (Ok(at), Ok(bt)) = (a.tensor(), b.tensor()) else {
+        return Ok(None);
+    };
+    if at.dims() != bt.dims() {
+        return Ok(None);
+    }
+    let sum: Vec<f32> = {
+        let (ag, al) = at.storage_and_layout();
+        let (bg, bl) = bt.storage_and_layout();
+        let (Storage::Cpu(CpuStorage::F32(ad)), Storage::Cpu(CpuStorage::F32(bd))) = (&*ag, &*bg) else {
+            return Ok(None);
+        };
+        let (Some((a0, a1)), Some((b0, b1))) = (al.contiguous_offsets(), bl.contiguous_offsets()) else {
+            return Ok(None);
+        };
+        ad[a0..a1].iter().zip(&bd[b0..b1]).map(|(x, y)| x + y).collect()
+    };
+    let out = Tensor::from_vec(sum, at.dims(), &Device::Cpu).map_err(|e| candle_err("aten.add.Tensor (residual)", e))?;
+    Ok(Some(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+}
+
 /// `x * cos + cat([-x2, x1], -1) * sin` (rotary position embedding, `x1`/`x2`
 /// the two halves of the last dim) as one host pass over `float32`, bit-equal
 /// to the five eager operators: every element is the same two products and one

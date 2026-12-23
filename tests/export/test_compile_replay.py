@@ -712,6 +712,11 @@ def test_a_residual_add_read_by_an_rmsnorm_runs_without_the_dispatcher_bit_equal
         assert counters["fused_rms_norm"] == 1, counters
         want = block(a2, b2, w)
         assert all(torch.equal(h, e) for h, e in zip(have, want)), "the residual add is not bit-equal"
+        # Operands that are not contiguous take the add kernel, with the same answer.
+        a3, b3 = torch.randn(1, 64, 3).transpose(1, 2), torch.randn(2, 3, 64)[1:]
+        assert not a3.is_contiguous()
+        have = trace.replay([a3, b3, w])
+        assert all(torch.equal(h, e) for h, e in zip(have, block(a3, b3, w))), "a strided residual add differs"
         a, b = torch.randn(1, 3, 64, dtype=torch.float64), torch.randn(1, 3, 64, dtype=torch.float64)
         w = torch.randn(64, dtype=torch.float64)
         torch._C._capture_begin([a, b, w])
@@ -722,6 +727,38 @@ def test_a_residual_add_read_by_an_rmsnorm_runs_without_the_dispatcher_bit_equal
         assert all(torch.equal(h, e) for h, e in zip(have, block(a, b, w)))
     print("ok   compile_replay: a residual add read by an RMSNorm runs without the dispatcher, bit-equal; others "
           "stay on it")
+
+
+def test_a_repeated_unsqueeze_is_made_once_unless_a_write_reaches_it():
+    """Issue #536: every Llama layer unsqueezes the same cos and sin. The second view of one tensor along one
+    dimension is the first; another dimension is another view, and a tensor written between them is left alone."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+
+    def views(x, y):
+        c = x * 2.0
+        return c.unsqueeze(1) * y + c.unsqueeze(1), c.unsqueeze(0) + y
+
+    def written(x, y):
+        c = x * 2.0
+        a = c.unsqueeze(1) * y
+        c.add_(1.0)
+        return a, c.unsqueeze(1) * y
+
+    with torch.no_grad():
+        for fn, merged in ((views, 1), (written, 0)):
+            x, y = torch.randn(3, 4), torch.randn(3, 3, 4)
+            torch._C._capture_begin([x, y], in_place=True)
+            outs = fn(x, y)
+            trace = torch._C._capture_end(list(outs))
+            assert trace.fusion()["same"] == merged, (fn.__name__, trace.fusion())
+            x, y = torch.randn(3, 4), torch.randn(3, 3, 4)
+            have = trace.replay([x, y])
+            assert all(torch.equal(h, e) for h, e in zip(have, fn(x, y))), fn.__name__
+    print("ok   compile_replay: a repeated unsqueeze is made once, and not across a write")
 
 
 def test_without_the_mode_an_in_place_operator_is_still_refused():
