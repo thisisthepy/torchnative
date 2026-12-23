@@ -6,6 +6,7 @@ collection, the storage and the dtype; and the Python constructor must still ser
 """
 
 import gc
+import os
 import pathlib
 import sys
 import weakref
@@ -17,6 +18,9 @@ for _path in (_ROOT / "tests" / "_support", _VENDOR_DIR):
         sys.path.insert(0, str(_path))
 
 import _skip
+
+# The vendored tree has no libtorch_global_deps to load (VENDOR.md wall 1).
+os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
 
 
 def _torch():
