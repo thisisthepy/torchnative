@@ -11545,6 +11545,57 @@ fn rsqrt_default(
     finish(py, tensor, tag)
 }
 
+/// The fused RMSNorm in one pass over each row (issue #505), for a contiguous
+/// `f32` input whose weight is one row of the same length; `None` otherwise,
+/// and the caller runs the candle chain below. The steps are that chain's, in
+/// its order, each rounded once to `f32` as it is: `x * x`, the row sum by
+/// candle's own `VecOps::vec_reduce_sum` (the reduction `mean_keepdim`'s
+/// `sum_impl` runs on a contiguous row), `sum * (1 / n) + 0` (`affine`), `+ eps`
+/// (the scalar `arith_scalar` builds), `sqrt`, `1 / r` (`recip`), `x * inv`,
+/// then times the weight. What is saved is seven intermediate tensors, not any
+/// arithmetic; tests/export/test_compile_replay.py holds it to the chain bit
+/// for bit.
+fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64) -> candle_core::Result<Option<Tensor>> {
+    use candle_core::cpu::kernels::VecOps;
+    let n = *xt.dims().last().unwrap_or(&0);
+    if n == 0 || wt.dims() != [n] {
+        return Ok(None);
+    }
+    let tag = TorchDType::Float32;
+    let narrow = float_narrower(tag);
+    let narrow_other = scalar_operand_narrower(tag, xt.device());
+    let eps = narrow(narrow_other(eps) * narrow(1.0)) as f32;
+    let scale = (1f64 / n as f64) as f32;
+    let x = xt.flatten_all()?.to_vec1::<f32>()?;
+    let w = wt.to_vec1::<f32>()?;
+    let mut squared = vec![0f32; n];
+    let shifted: Vec<f32> = x
+        .chunks_exact(n)
+        .map(|row| {
+            for (s, &v) in squared.iter_mut().zip(row) {
+                *s = v * v;
+            }
+            let mut sum = 0f32;
+            // SAFETY: `squared` holds `n` floats and `sum` is one.
+            unsafe { f32::vec_reduce_sum(squared.as_ptr(), &mut sum, n) };
+            (sum * scale + 0f32) + eps
+        })
+        .collect();
+    // The square roots by candle's own `sqrt` over the column of row values,
+    // as the chain takes them: on Apple that is Accelerate's `vvsqrtf`, which
+    // is not `f32::sqrt` in the last bit.
+    let rows = shifted.len();
+    let roots = Tensor::from_vec(shifted, rows, xt.device())?.sqrt()?.to_vec1::<f32>()?;
+    let mut out = vec![0f32; x.len()];
+    for ((row, dst), &root) in x.chunks_exact(n).zip(out.chunks_exact_mut(n)).zip(&roots) {
+        let inv = root.recip();
+        for ((d, &v), &g) in dst.iter_mut().zip(row).zip(&w) {
+            *d = (v * inv) * g;
+        }
+    }
+    Tensor::from_vec(out, xt.shape(), xt.device()).map(Some)
+}
+
 /// RMSNorm over the last axis as one kernel (issue #536): the six recorded
 /// operators `pow(x, 2)`, `mean(-1, keepdim)`, `add(eps)`, `rsqrt`, `mul(x, r)`,
 /// `mul(weight, y)` for a `float32` host tensor, issued by the replay as one
@@ -11611,13 +11662,17 @@ pub(crate) fn rms_norm_f32_fused(
     }
     let storage = candle_core::DType::F32;
     let err = |e| candle_err(OP, e);
+    let tag = TorchDType::Float32;
+    if let Some(out) = rms_norm_rows(&xt, &wt, eps).map_err(err)? {
+        let out = finish(py, out, tag)?;
+        return Ok(Ok(crate::tensor::promote(py, out)?));
+    }
     let squared = xt.mul(xt).map_err(err)?;
     let mean = squared
         .fast_to(storage)
         .and_then(|t| t.mean_keepdim(vec![rank - 1]))
         .and_then(|t| t.fast_to(storage))
         .map_err(err)?;
-    let tag = TorchDType::Float32;
     let narrow = float_narrower(tag);
     let narrow_other = scalar_operand_narrower(tag, mean.device());
     let scaled = narrow(narrow_other(eps) * narrow(1.0));
