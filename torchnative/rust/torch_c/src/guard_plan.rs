@@ -4,7 +4,7 @@
 //! managers holding about 3,200 leaf guards, and `torchnative/_dynamo_guards.py`
 //! walks it in Python before every call: 1.5 ms a token after the tree's own
 //! helper calls were written out. Almost all of it is seven kinds of leaf and
-//! three kinds of accessor, each a pointer comparison or a dictionary lookup.
+//! eight kinds of accessor, each a pointer comparison, a lookup or a field.
 //! `_dynamo_guards.py` lists the tree in walk order (`_plan_ops`) and this
 //! module walks the list.
 //!
@@ -57,6 +57,14 @@ enum Op {
     OwnDict,
     /// `getattr(v, name)`
     Attr(Py<PyString>),
+    /// `list.__getitem__(v, index)`, for a `list`.
+    ListItem(usize),
+    /// `tuple.__getitem__(v, index)`, for a `tuple`.
+    TupleItem(usize),
+    /// `type(v)`
+    TypeOf,
+    /// `v.__code__`, of the function where `v` is a bound method.
+    Code,
     /// `accessor.get`, called.
     PyAccessor(Py<PyAny>),
     /// Back to the value the last accessor was applied to.
@@ -106,6 +114,9 @@ pub struct PyGuardPlan {
     distinct_sets: usize,
     marker: Py<PyString>,
     own_dict: Py<PyString>,
+    code: Py<PyString>,
+    /// `types.MethodType` and the name of what one holds.
+    method: (usize, Py<PyString>),
 }
 
 /// An accessor that raised: Python's walk catches `Exception` and fails the
@@ -164,6 +175,10 @@ impl PyGuardPlan {
                 20 => Op::DictItem(arg(1)?),
                 21 => Op::OwnDict,
                 22 => Op::Attr(item.get_item(1)?.cast_into::<PyString>().map_err(PyErr::from)?.unbind()),
+                23 => Op::ListItem(item.get_item(1)?.extract()?),
+                24 => Op::TupleItem(item.get_item(1)?.extract()?),
+                25 => Op::TypeOf,
+                26 => Op::Code,
                 29 => Op::PyAccessor(arg(1)?),
                 30 => Op::Pop,
                 31 => Op::PyManager(arg(1)?),
@@ -187,6 +202,11 @@ impl PyGuardPlan {
             distinct_sets,
             marker: pyo3::intern!(py, "_dynamo_has_dynamic_marking").clone().unbind(),
             own_dict: pyo3::intern!(py, "__dict__").clone().unbind(),
+            code: pyo3::intern!(py, "__code__").clone().unbind(),
+            method: (
+                py.import("types")?.getattr("MethodType")?.as_ptr() as usize,
+                pyo3::intern!(py, "__func__").clone().unbind(),
+            ),
         })
     }
 
@@ -343,6 +363,29 @@ impl PyGuardPlan {
                             return Ok(false);
                         }
                     },
+                    Op::ListItem(index) => match v.cast::<PyList>().ok().and_then(|list| list.get_item(*index).ok()) {
+                        Some(item) => Some(item),
+                        None => return Ok(false),
+                    },
+                    Op::TupleItem(index) => match v.cast::<PyTuple>().ok().and_then(|tuple| tuple.get_item(*index).ok()) {
+                        Some(item) => Some(item),
+                        None => return Ok(false),
+                    },
+                    Op::TypeOf => Some(v.get_type().into_any()),
+                    Op::Code => {
+                        let got = if v.get_type().as_ptr() as usize == self.method.0 {
+                            v.getattr(self.method.1.bind(py)).and_then(|f| f.getattr(self.code.bind(py)))
+                        } else {
+                            v.getattr(self.code.bind(py))
+                        };
+                        match got {
+                            Ok(code) => Some(code),
+                            Err(error) => {
+                                swallowed(py, error)?;
+                                return Ok(false);
+                            }
+                        }
+                    }
                     Op::PyAccessor(get) => match get.bind(py).call1((v,)) {
                         Ok(got) => Some(got),
                         Err(error) => {

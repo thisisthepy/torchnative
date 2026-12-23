@@ -807,8 +807,8 @@ _PLAN_AFTER = 3
 def _plan_ops(mgr, ops, sets):
     """`mgr`'s subtree as `torch._C._GuardPlan` operations, in the order `_check` walks it.
 
-    Seven kinds of leaf and three kinds of accessor are spelled out (a pointer
-    comparison or a dictionary lookup each), and so is a dictionary manager's
+    Seven kinds of leaf and eight kinds of accessor are spelled out (a pointer
+    comparison, a lookup or a field each), and so is a dictionary manager's
     walk over its keyed managers (`_plan_manager`); every other object is
     handed over as its own bound method, so the plan asks it the question the
     walk would. The codes are `guard_plan.rs`'s.
@@ -847,6 +847,16 @@ def _plan_ops(mgr, ops, sets):
             ops.append((21,))
         elif t is GetAttrGuardAccessor and type(a._key) is str:
             ops.append((22, a._key))
+        elif t is ListGetItemGuardAccessor and type(a._key) is int and a._key >= 0:
+            ops.append((23, a._key))
+        elif t is TupleGetItemGuardAccessor and type(a._key) is int and a._key >= 0:
+            ops.append((24, a._key))
+        elif t is TypeGuardAccessor:
+            ops.append((25,))
+        elif t is TypeMROGuardAccessor:
+            ops.append((22, "__mro__"))
+        elif t is CodeGuardAccessor:
+            ops.append((26,))
         else:
             ops.append((29, a.get))
         _plan_manager(a._mgr, ops, sets)
