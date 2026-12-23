@@ -2210,10 +2210,10 @@ index 0b53552..e1b1134 100644
              }
 diff --git a/src/quantized/interleaved.rs b/src/quantized/interleaved.rs
 new file mode 100644
-index 0000000..1d7f3b8
+index 0000000..72e3189
 --- /dev/null
 +++ b/src/quantized/interleaved.rs
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,246 @@
 +//! Q4_0 and Q8_0 CPU weights held four columns interleaved (torchnative, issue #505).
 +//!
 +//! The kernels in `neon.rs` read `k_quants::pack_to_q4_0x4`'s layout. Keeping
@@ -2223,7 +2223,7 @@ index 0000000..1d7f3b8
 +//! the same space and `data` gives the original blocks back exactly.
 +
 +use super::k_quants::{self, BlockQ4_0, BlockQ8_0, GgmlType};
-+use super::{GgmlDType, QStorage, QuantizedType};
++use super::{neon, GgmlDType, QStorage, QuantizedType};
 +use crate::{CpuStorage, Result, Shape};
 +use half::f16;
 +use std::borrow::Cow;
@@ -2233,6 +2233,8 @@ index 0000000..1d7f3b8
 +    fn pack(blocks: &[Self], n: usize) -> Vec<u8>;
 +    /// Column `c` of one packed block.
 +    fn unpack(group: &[u8], c: usize) -> Self;
++    /// Four whole columns to `f32`.
++    fn dequantize(group: &[u8], out: [&mut [f32]; 4]);
 +    fn matmul(
 +        mkn: (usize, usize, usize),
 +        lhs: &[f32],
@@ -2263,6 +2265,10 @@ index 0000000..1d7f3b8
 +        }
 +    }
 +
++    fn dequantize(group: &[u8], out: [&mut [f32]; 4]) {
++        neon::dequantize_x4::<true>(group, out)
++    }
++
 +    fn matmul(
 +        mkn: (usize, usize, usize),
 +        lhs: &[f32],
@@ -2284,6 +2290,10 @@ index 0000000..1d7f3b8
 +            d: scale(group, c),
 +            qs: std::array::from_fn(|i| byte(group, c, i) as i8),
 +        }
++    }
++
++    fn dequantize(group: &[u8], out: [&mut [f32]; 4]) {
++        neon::dequantize_x4::<false>(group, out)
 +    }
 +
 +    fn matmul(
@@ -2333,6 +2343,12 @@ index 0000000..1d7f3b8
 +        }))
 +    }
 +
++    /// The four rows of group `g`, packed.
++    fn group(&self, g: usize) -> &[u8] {
++        let bytes = self.row_blocks * T::GROUP_BYTES;
++        &self.packed[g * bytes..][..bytes]
++    }
++
 +    /// The blocks of one row of the weight.
 +    fn row(&self, row: usize) -> Cow<'_, [T]> {
 +        let packed_rows = self.rows & !3;
@@ -2340,9 +2356,7 @@ index 0000000..1d7f3b8
 +            let start = (row - packed_rows) * self.row_blocks;
 +            return Cow::Borrowed(&self.tail[start..start + self.row_blocks]);
 +        }
-+        let group_bytes = self.row_blocks * T::GROUP_BYTES;
-+        let group = &self.packed[row / 4 * group_bytes..][..group_bytes];
-+        let blocks = group.chunks_exact(T::GROUP_BYTES);
++        let blocks = self.group(row / 4).chunks_exact(T::GROUP_BYTES);
 +        Cow::Owned(blocks.map(|block| T::unpack(block, row % 4)).collect())
 +    }
 +}
@@ -2391,8 +2405,23 @@ index 0000000..1d7f3b8
 +    }
 +
 +    fn dequantize_rows(&self, cols: usize, start: usize, out: &mut [f32]) {
-+        for (i, dst) in out.chunks_exact_mut(cols).enumerate() {
-+            T::to_float(&self.row(start + i), dst);
++        let packed_rows = self.rows & !3;
++        let mut row = start;
++        let mut out = out;
++        while !out.is_empty() {
++            if row % 4 == 0 && row < packed_rows && out.len() >= 4 * cols {
++                let (four, rest) = out.split_at_mut(4 * cols);
++                let (a, b) = four.split_at_mut(2 * cols);
++                let ((a, b), (c, d)) = (a.split_at_mut(cols), b.split_at_mut(cols));
++                T::dequantize(self.group(row / 4), [a, b, c, d]);
++                out = rest;
++                row += 4;
++            } else {
++                let (one, rest) = out.split_at_mut(cols);
++                T::to_float(&self.row(row), one);
++                out = rest;
++                row += 1;
++            }
 +        }
 +    }
 +
@@ -3001,10 +3030,10 @@ index dc1cea8..d6e8604 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..12f7a79 100644
+index 0756103..833cacd 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
-@@ -196,6 +196,181 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
+@@ -196,6 +196,221 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
      }
  }
  
@@ -3180,6 +3209,46 @@ index 0756103..12f7a79 100644
 +        let mut out = [0f32; 4];
 +        vst1q_f32(out.as_mut_ptr(), sum);
 +        out
++    }
++}
++
++/// Four packed columns back to `f32`, one output slice per column
++/// (torchnative, issue #505): `value * scale`, as `to_float` computes it.
++#[cfg(target_feature = "dotprod")]
++pub(crate) fn dequantize_x4<const NIBBLES: bool>(packed: &[u8], out: [&mut [f32]; 4]) {
++    let words = if NIBBLES { 4 } else { 8 };
++    let bytes = 8 + 16 * words;
++    let elems = packed.len() / bytes * 32;
++    assert!(out.iter().all(|o| o.len() == elems));
++    let out = out.map(|o| o.as_mut_ptr());
++    unsafe {
++        // Element `at..at + 4` of each column, from one 16-byte word.
++        let store = |v: int8x16_t, d: float32x4_t, at: usize| {
++            let (a, b) = (vmovl_s8(vget_low_s8(v)), vmovl_high_s8(v));
++            let f = |x: int32x4_t| vcvtq_f32_s32(x);
++            let cols = [
++                vmulq_laneq_f32::<0>(f(vmovl_s16(vget_low_s16(a))), d),
++                vmulq_laneq_f32::<1>(f(vmovl_high_s16(a)), d),
++                vmulq_laneq_f32::<2>(f(vmovl_s16(vget_low_s16(b))), d),
++                vmulq_laneq_f32::<3>(f(vmovl_high_s16(b)), d),
++            ];
++            for (o, col) in out.iter().zip(cols) {
++                vst1q_f32(o.add(at), col);
++            }
++        };
++        for (b, x) in packed.chunks_exact(bytes).enumerate() {
++            let d = load_f16x4_as_f32(x.as_ptr());
++            for w in 0..words {
++                let v = vld1q_s8(x.as_ptr().add(8 + 16 * w) as *const i8);
++                let at = 32 * b + 4 * w;
++                if NIBBLES {
++                    store(vshrq_n_s8::<4>(vshlq_n_s8::<4>(v)), d, at);
++                    store(vshrq_n_s8::<4>(v), d, at + 16);
++                } else {
++                    store(v, d, at);
++                }
++            }
++        }
 +    }
 +}
 +

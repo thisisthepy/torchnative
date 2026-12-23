@@ -326,7 +326,8 @@ fn prefill_rows() -> usize {
 fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Result<candle_core::Tensor> {
     let mut out = vec![0f32; rows * cols];
     let pool = candle_core::utils::barrier_pool();
-    let per = rows.div_ceil(pool.n_workers() + 1);
+    // Whole groups of four rows: interleaved weights are read four at a time.
+    let per = rows.div_ceil(pool.n_workers() + 1).next_multiple_of(4);
     let out_ptr = out.as_mut_ptr() as usize;
     let failed = std::sync::Mutex::new(None);
     pool.execute(|tid| {
