@@ -3111,8 +3111,8 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
     }
 
     // Residual adds: the `add` an RMSNorm reads (`h = a + b`, then `norm(h)`),
-    // which the replay sums itself, or through the add kernel without the
-    // dispatcher where the operands are not two dense tensors of one shape.
+    // which the replay sums itself, or through the dispatcher where the operands
+    // are not two contiguous tensors of one shape.
     // Not folded into the norm's kernel: `h` is also the next residual's operand,
     // so it has to exist, and the sum is then the same rounding either way.
     let mut fast_adds = 0usize;
@@ -4446,7 +4446,9 @@ impl PyCaptureTrace {
                             }
                             vec![out]
                         }
-                        None => self.exec_node(py, &env, index, true)?,
+                        // The dispatcher, not the add kernel alone: a strided operand's sum keeps its
+                        // strides there, and a later `mean` adds up in the order they give (#536).
+                        None => self.exec_node(py, &env, index, false)?,
                     };
                     env.nodes.push(slots);
                 }

@@ -12002,7 +12002,6 @@ pub(crate) fn view_only_fast(
             | "aten.slice.Tensor"
             | "aten.select.int"
             | "aten._to_copy.default"
-            | "aten.add.Tensor"
     ) || crate::tensor::grad_enabled_flag()
     {
         return Ok(None);
@@ -12030,22 +12029,6 @@ pub(crate) fn view_only_fast(
     );
     if !plain_tag || !host_dense {
         return Ok(None);
-    }
-    if op == "aten.add.Tensor" {
-        // The residual add: the add kernel itself (`add_tensor`), without the
-        // dispatcher, for two float32 host tensors and no `alpha`. Same kernel,
-        // same bits.
-        let second = optional(args, kwargs, 1, "other").ok().flatten();
-        let both_f32 = args.len() + kwargs.map_or(0, |k| k.len()) == 2
-            && input.tag() == TorchDType::Float32
-            && second.as_ref().and_then(|b| b.extract::<PyTensorBase>().ok()).is_some_and(|b| {
-                b.tag() == TorchDType::Float32
-                    && matches!(b.repr(), crate::tensor::Repr::Dense(inner) if inner.device().is_cpu())
-            });
-        if !both_f32 {
-            return Ok(None);
-        }
-        return Ok(Some(crate::tensor::promote(py, add_tensor(py, args, kwargs)?)?));
     }
     let out = match op {
         // A `to` that changes nothing: the plan has already checked that no

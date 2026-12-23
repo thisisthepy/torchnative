@@ -712,7 +712,7 @@ def test_a_residual_add_read_by_an_rmsnorm_runs_without_the_dispatcher_bit_equal
         assert counters["fused_rms_norm"] == 1, counters
         want = block(a2, b2, w)
         assert all(torch.equal(h, e) for h, e in zip(have, want)), "the residual add is not bit-equal"
-        # Operands that are not contiguous take the add kernel, with the same answer.
+        # Operands that are not contiguous go through the dispatcher, which keeps their strides.
         a3, b3 = torch.randn(1, 64, 3).transpose(1, 2), torch.randn(2, 3, 64)[1:]
         assert not a3.is_contiguous()
         have = trace.replay([a3, b3, w])
