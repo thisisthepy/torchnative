@@ -400,7 +400,7 @@ def gamma(k):
 
 
 def accumulation_k(fmt, in_features):
-    if fmt == "q4_0":
+    if fmt in ("q4_0", "q8_0"):  # the same float steps around the block's integer sum
         return in_features // QK4_0 + 3
     if fmt == "q4_k":
         return 9 * (in_features // QK_K) + 3
@@ -454,7 +454,16 @@ def exact_linear_q4_0(x_q8_blob, w_blob, rows, out_features, in_features):
     that can be. `abs_sum` is the element-level `sum |t|` the float32 bound is
     written in.
     """
-    dw, qw = _q4_0_parts(w_blob, out_features, in_features)
+    return _exact_linear(x_q8_blob, _q4_0_parts(w_blob, out_features, in_features), rows, in_features)
+
+
+def exact_linear_q8_0(x_q8_blob, w_blob, rows, out_features, in_features):
+    """`exact_linear_q4_0` for a Q8_0 weight (11 + 11 + 19 bits per block term)."""
+    return _exact_linear(x_q8_blob, _q8_0_parts(w_blob, out_features, in_features), rows, in_features)
+
+
+def _exact_linear(x_q8_blob, weight_parts, rows, in_features):
+    dw, qw = weight_parts
     dx, qx = _q8_0_parts(x_q8_blob, rows, in_features)
     ints = np.einsum("rbk,obk->rob", qx, qw)  # exact int64 (rows, out, nb)
     absints = np.einsum("rbk,obk->rob", np.abs(qx), np.abs(qw))

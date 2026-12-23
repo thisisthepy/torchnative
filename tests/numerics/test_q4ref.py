@@ -216,7 +216,7 @@ def _tie_free_gauss(rows, cols, seed, fmt):
     """
     rng = np.random.default_rng(seed)
     x = (rng.standard_normal((rows, cols)) * 1.7).astype(np.float32)
-    if fmt == "q4_0":
+    if fmt != "q4_k":
         assert gguf_ref.q8_0_ties(x) == 0 and gguf_ref.signed_max_ties(x, 32) == 0
     else:
         assert gguf_ref.q8_k_ties(x) == 0 and gguf_ref.signed_max_ties(x, 256) == 0
@@ -231,9 +231,10 @@ def _check_linear(fmt, rows, out_features, in_features, seed):
     got = np.array(_flat(_C._quantized_linear(_dense(x.reshape(-1).tolist(), x.shape), qw, None)))
     got = got.reshape(rows, out_features)
 
-    if fmt == "q4_0":
+    if fmt != "q4_k":
         xq = ggml_ref.quantize_q8_0(x.reshape(-1).tolist())
-        exact, abs_sum, ref_err = gguf_ref.exact_linear_q4_0(xq, blob, rows, out_features, in_features)
+        exact_linear = {"q4_0": gguf_ref.exact_linear_q4_0, "q8_0": gguf_ref.exact_linear_q8_0}[fmt]
+        exact, abs_sum, ref_err = exact_linear(xq, blob, rows, out_features, in_features)
     else:
         xd, xq = gguf_ref.quantize_q8_k_ref(x)
         exact, abs_sum, ref_err = gguf_ref.exact_linear_q4_k(
@@ -267,6 +268,13 @@ def test_q4_0_linear_is_within_the_counted_float32_bound_of_its_exact_value():
     """
     for rows, out_f, in_f, seed in ((1, 8, 64, 11), (3, 12, 512, 12), (2, 5, 1024, 13)):
         _check_linear("q4_0", rows, out_f, in_f, seed)
+
+
+def test_q8_0_linear_is_within_the_counted_float32_bound_of_its_exact_value():
+    """Q8_0 x Q8_0 on the same shapes (issue #505: its columns are summed
+    interleaved too, which rounds in another order than one column alone)."""
+    for rows, out_f, in_f, seed in ((1, 8, 64, 11), (3, 12, 512, 12), (2, 5, 1024, 13)):
+        _check_linear("q8_0", rows, out_f, in_f, seed)
 
 
 def test_q4_k_linear_is_within_the_counted_float32_bound_of_its_exact_value():
