@@ -693,7 +693,8 @@ def run_plan_tests():
     assert hasattr(torch._C, "_GuardPlan"), "this shim has no _GuardPlan"
 
     class Box:
-        pass
+        def go(self):
+            return 1
 
     def build():
         root = gm.RootGuardManager()
@@ -719,13 +720,24 @@ def run_plan_tests():
         gm.install_no_tensor_aliasing_guard([m_t1, m_t2], ["t1", "t2"], ["no alias"], None)
         m_len = root.dict_getitem_manager("seq", "L['seq']", None, GM)
         m_len.add_length_check_guard(2, ["len(L['seq']) == 2"], None)  # a leaf the plan hands back to Python
+        m_len.list_getitem_manager(1, "L['seq'][1]", None, GM).add_equals_match_guard(2, [], None)
+        m_tup = root.dict_getitem_manager("tup", "L['tup']", None, GM)
+        m_tup.tuple_getitem_manager(1, "L['tup'][1]", None, GM).add_equals_match_guard("b", [], None)
+        for name in ("fn", "method"):   # a function's code, and the function's behind a bound method
+            m_fn = root.dict_getitem_manager(name, f"L['{name}']", None, GM)
+            m_fn.code_manager(f"L['{name}'].__code__", None, GM).add_id_match_guard(id(Box.go.__code__), [], None)
+        m_ty = m_b.type_manager("type(L['b'])", None, GM)
+        m_ty.add_id_match_guard(id(Box), [], None)
+        m_ty.type_mro_manager("type(L['b']).__mro__", None, GM).tuple_getitem_manager(
+            1, "type(L['b']).__mro__[1]", None, GM).add_id_match_guard(id(object), [], None)
         return root
 
     def frame(**changes):
         box = Box()
         box.flag = True
         f = {"x": torch.randn(2, 3), "n": 7, "b": box, "none": None,
-             "d": {"alpha": 10, "beta": 20}, "t1": torch.randn(1), "t2": torch.randn(1), "seq": [1, 2]}
+             "d": {"alpha": 10, "beta": 20}, "t1": torch.randn(1), "t2": torch.randn(1), "seq": [1, 2],
+             "tup": ("a", "b"), "fn": Box.go, "method": box.go}
         f.update(changes)
         return f
 
@@ -749,6 +761,14 @@ def run_plan_tests():
             ("the guarded dictionary one longer", frame(d={"alpha": 10, "beta": 20, "c": 1}), False),
             ("two names for one tensor", frame(t1=shared, t2=shared), False),
             ("the Python-held leaf fails", frame(seq=[1, 2, 3]), False),
+            ("another item second in the list", frame(seq=[1, 3]), False),
+            ("a tuple where the list was", frame(seq=(1, 2)), False),
+            ("another item second in the tuple", frame(tup=("a", "c")), False),
+            ("a tuple too short for the item", frame(tup=("a",)), False),
+            ("a list where the tuple was", frame(tup=["a", "b"]), False),
+            ("another function", frame(fn=lambda self: 1), False),
+            ("another bound method", frame(method="x".upper), False),
+            ("not a function", frame(fn=3), False),
             ("not a dict at all", [1, 2], False),
         ]
 
@@ -765,6 +785,10 @@ def run_plan_tests():
     held = plan_root.__dict__.get("_plan")
     assert held is not None and type(held[1]).__name__ == "_GuardPlan", "no plan was built"
     assert len(held[1]) > 20, len(held[1])
+    # The accessors above are the plan's own: none is handed back to Python.
+    listed = []
+    dg._plan_ops(plan_root, listed, {})
+    assert {23, 24, 25, 26} <= {op[0] for op in listed} and 29 not in {op[0] for op in listed}, listed
     for (name, _, want), w, p in zip(cases(), walk, planned):
         assert w[0] is want, (name, "the walk", w)
         assert p == w, (name, "plan", p, "walk", w)  # the verdict and the failure count
