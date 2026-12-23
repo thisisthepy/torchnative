@@ -69,7 +69,7 @@ pub(crate) fn available() -> bool {
     }
 }
 
-fn use_i8mm() -> bool {
+pub(crate) fn use_i8mm() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
