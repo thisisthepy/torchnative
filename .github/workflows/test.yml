@@ -315,6 +315,18 @@ jobs:
           grep -E '^(FAIL|X86KNOWN|SUMMARY|EXIT=)' "$RUNNER_TEMP/golden.log"
           exit 0
 
+      # Issue #541: the arm64 runner is the only CI machine with i8mm, so the
+      # `smmla` kernel is checked here by name: the first run fails if another
+      # kernel answered. The second and third force the other two paths.
+      - name: quantised rows, smmla, sdot and ggml (issue 541)
+        if: always() && runner.arch == 'ARM64'
+        run: |
+          grep -m1 Features /proc/cpuinfo
+          export PYTHONPATH="$TORCH_C_STAGE:tests/_support:tests"
+          TORCHNATIVE_EXPECT_ROWS_KERNEL=smmla python tests/numerics/test_qgemm.py
+          TORCHNATIVE_EXPECT_ROWS_KERNEL=sdot TORCHNATIVE_I8MM=0 python tests/numerics/test_qgemm.py
+          TORCHNATIVE_EXPECT_ROWS_KERNEL=ggml TORCHNATIVE_INTERLEAVE=0 python tests/numerics/test_qgemm.py
+
       # Issue #437: the Linux example (examples/linux/run.py), on the shim this
       # job installed, after the gate and the golden step so it never changes
       # what they measured (leader, 2026-11-26: the aarch64 Linux example runs
