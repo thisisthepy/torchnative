@@ -1,6 +1,6 @@
 # What is left to fuse in a compiled decode step
 
-Issue #536. Written 2026-12-23. An agent proposal; A and D of §3 are written, B, C, E and F are not.
+Issue #536. Written 2026-12-23. An agent proposal; A, B and D of §3 are written, C, E and F are not.
 
 ## 1. Where the step goes
 
@@ -72,8 +72,9 @@ Conditions each must meet, or the match is refused by name as the existing ones 
 - **A.** No write reaches the operand or either view, the rule `CSE_OPS` already applies.
 - **B.** Both writes, the position's increment and their order are kept: the caches and the position
   are the caller's own tensors and must hold after the step what the recorded nodes leave in them,
-  including their versions. The index must be one contiguous run inside the cache; anything else
-  goes node by node, which also keeps `index_copy_`'s own errors.
+  including their versions. The four nodes must be next to each other and the
+  positions inside the cache; anything else goes node by node, which also keeps `index_copy_`'s own
+  errors.
 - **C.** The view chain has one reader. Rotary already takes any strided layout, so it can read
   `[batch, length, heads, head_dim]` directly. The value path has no rotary and folds into B. The merge
   is a no-op when the length is 1; for longer inputs it stays as it is.

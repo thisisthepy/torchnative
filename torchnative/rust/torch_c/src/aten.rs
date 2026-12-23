@@ -38171,6 +38171,104 @@ impl<'a> candle_core::InplaceOp1 for IndexCopyCpuOp<'a> {
     }
 }
 
+/// `length` plus a number, in place, for the one `int64` of a static cache.
+struct AddToLength(i64);
+
+impl candle_core::InplaceOp1 for AddToLength {
+    fn name(&self) -> &'static str {
+        "torch._C shim: static cache length"
+    }
+
+    fn cpu_fwd(&self, storage: &mut candle_core::CpuStorage, layout: &candle_core::Layout) -> candle_core::Result<()> {
+        match storage {
+            candle_core::CpuStorage::I64(data) => {
+                let at = &mut data[layout.start_offset()];
+                *at = at.wrapping_add(self.0);
+                Ok(())
+            }
+            _ => Err(candle_core::Error::Msg("the length is not int64 host storage".to_string())),
+        }
+    }
+}
+
+/// A static cache's append (issue #536): `count` rows of each source go to
+/// positions `length..length + count` of dim 2 of its cache, then `length`
+/// grows by `step`. The rows are copied by `index_copy_`'s own kernel.
+///
+/// `Ok(Err(reason))` is a call this does not take, and then nothing has been
+/// written: every condition, `index_copy_`'s errors included, is checked first
+/// and the recorded operators raise what they raise. The caller counts the
+/// writes (`capture::note_write`).
+pub(crate) fn kv_append_f32(
+    length: &PyTensorBase,
+    step: i64,
+    count: usize,
+    pairs: [(&PyTensorBase, &PyTensorBase); 2],
+) -> PyResult<Result<(), String>> {
+    const OP: &str = "aten.index_copy_.default (fused cache append)";
+    let no = |why: &str| Ok(Err(why.to_owned()));
+    if crate::tensor::grad_enabled_flag() {
+        return no("grad mode is on");
+    }
+    let dense = |t: &PyTensorBase, tag: TorchDType| -> Option<Tensor> {
+        t.tensor().ok().filter(|inner| t.tag() == tag && inner.device().is_cpu()).cloned()
+    };
+    let Some(len) = dense(length, TorchDType::Int64).filter(|t| t.dims().is_empty()) else {
+        return no("the length is not one int64 on the host");
+    };
+    let mut writes = Vec::with_capacity(2);
+    for (cache, source) in pairs {
+        let (Some(cache), Some(source)) = (dense(cache, TorchDType::Float32), dense(source, TorchDType::Float32)) else {
+            return no("a cache or its source is not float32 on the host");
+        };
+        let (c, s) = (cache.dims(), source.dims());
+        if c.len() != 4 || s.len() != 4 || s != [c[0], c[1], count, c[3]] {
+            return no("a source is not that many rows of its cache");
+        }
+        if !cache.is_contiguous() {
+            return no("a cache is not contiguous");
+        }
+        writes.push((cache, source));
+    }
+    let identity = crate::storage::storage_identity;
+    let written = [identity(&len), identity(&writes[0].0), identity(&writes[1].0)];
+    if written[0] == written[1]
+        || written[0] == written[2]
+        || written[1] == written[2]
+        || writes.iter().any(|(_, source)| written.contains(&identity(source)))
+    {
+        return no("two of the operands share storage");
+    }
+    let at = match read_indices_cpu(&len).map_err(|e| candle_err(OP, e))?.as_slice() {
+        [at] => *at,
+        _ => return no("the length is not one number"),
+    };
+    let room = writes.iter().map(|(cache, _)| cache.dims()[2]).min().unwrap_or(0);
+    if at < 0 || usize::try_from(at).ok().and_then(|a| a.checked_add(count)).is_none_or(|end| end > room) {
+        return no("the positions run past the cache");
+    }
+    // One guard for the three: the barrier's lock is not re-entrant.
+    let barrier = match crate::storage::write_is_barred(&len) {
+        Some(None) => return no("the length is barred from being written"),
+        Some(Some(guard)) => Some(guard),
+        None => None,
+    };
+    if barrier.as_ref().and_then(|b| b.as_ref()).is_some_and(|barred| written.iter().any(|key| barred.contains_key(key))) {
+        return no("a cache is barred from being written");
+    }
+    let indices: Vec<i64> = (at..at + count as i64).collect();
+    for (cache, source) in &writes {
+        let (guard, layout) = source.storage_and_layout();
+        let candle_core::Storage::Cpu(storage) = &*guard else {
+            return Err(not_implemented(format!("{OP}: a host tensor without host storage")));
+        };
+        let copy = IndexCopyCpuOp { src_storage: storage, src_layout: layout, dim: 2, indices: &indices };
+        cache.inplace_op1(&copy).map_err(|e| candle_err(OP, e))?;
+    }
+    len.inplace_op1(&AddToLength(step)).map_err(|e| candle_err(OP, e))?;
+    Ok(Ok(()))
+}
+
 fn index_copy_cpu(
     py: Python<'_>,
     receiver: &Bound<'_, PyTensorBase>,

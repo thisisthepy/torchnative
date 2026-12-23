@@ -1598,9 +1598,14 @@ pub fn note_mutation(op: &str, args: &Bound<'_, PyTuple>, kwargs: Option<&Bound<
         return;
     }
     if let Some(receiver) = inplace_receiver(args, kwargs) {
-        if let Some(key) = bump_receiver(&receiver) {
-            poison_on_write_to_recorded_storage(args.py(), key);
-        }
+        note_write(&receiver);
+    }
+}
+
+/// A write to `receiver`'s storage, for the version count and the eager tape.
+fn note_write(receiver: &Bound<'_, PyTensorBase>) {
+    if let Some(key) = bump_receiver(receiver) {
+        poison_on_write_to_recorded_storage(receiver.py(), key);
     }
 }
 
@@ -2325,6 +2330,9 @@ pub(crate) enum Kind {
     /// The `add` of `x * cos + rotate_half(x) * sin`, which runs the rotary
     /// embedding as one kernel.
     Rope(Rope),
+    /// The value write of a static cache's append, which runs the four nodes
+    /// of it as one kernel.
+    KvAppend(KvAppend),
     /// A residual `add` of two `float32` host tensors: the sum is taken
     /// straight from the operands, without an argument tuple or the dispatcher.
     ResidualAdd(Ref, Ref),
@@ -2339,6 +2347,22 @@ pub(crate) enum Kind {
     /// `cat([empty, k])`), where no write reaches the result or the tensor:
     /// its value is the tensor's, which is handed on without the copy.
     Alias(Ref),
+}
+
+/// What transformers' `StaticCache.update` records, four nodes in a row:
+/// `p = arange(count) + length`, `length.add_(step)`,
+/// `key.index_copy_(2, p, k)` and `value.index_copy_(2, p, v)`.
+pub(crate) struct KvAppend {
+    pub(crate) length: Ref,
+    pub(crate) step: i64,
+    pub(crate) count: usize,
+    /// The key cache and what is written to it.
+    pub(crate) key: (Ref, Ref),
+    pub(crate) value: (Ref, Ref),
+    /// Whether anything reads the result of the `add_` and of the key write,
+    /// each of which is its receiver.
+    pub(crate) length_read: bool,
+    pub(crate) key_read: bool,
 }
 
 /// The caches an attention node reads in place of its repeated key and value.
@@ -2390,6 +2414,7 @@ pub(crate) struct Plan {
     pub(crate) fused: usize,
     pub(crate) fused_silu_mul: usize,
     pub(crate) fused_rope: usize,
+    pub(crate) fused_kv_append: usize,
     pub(crate) gqa_sdpa: usize,
     pub(crate) view_only: usize,
     /// Nodes that are another node's pure call repeated (`Kind::Same`).
@@ -2887,6 +2912,20 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         }
     }
 
+    // Appends to a static cache, found from the add that makes the positions.
+    let mut fused_kv_append = 0usize;
+    for p in 0..n {
+        match match_kv_append(py, trace, &consumers, &returned, &kinds, p) {
+            Ok(Some(found)) => {
+                (p..p + 3).for_each(|inner| kinds[inner] = Kind::Inner(p + 3));
+                kinds[p + 3] = Kind::KvAppend(found);
+                fused_kv_append += 1;
+            }
+            Ok(None) => {}
+            Err(reason) => refusals.push(format!("cache append at node {p}: {reason}")),
+        }
+    }
+
     // Attention over grouped-query caches, without the repeat copies.
     let mut gqa_sdpa = 0usize;
     for at in 0..n {
@@ -3081,7 +3120,7 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         view_only += 1;
         fast_adds += 1;
     }
-    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, gqa_sdpa, view_only, same, blhd, fast_adds, maybe_noop_to }
+    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, fused_kv_append, gqa_sdpa, view_only, same, blhd, fast_adds, maybe_noop_to }
 }
 
 /// The caches behind the attention at `at`, `Ok(None)` when neither operand is
@@ -3203,6 +3242,78 @@ fn int_arg(py: Python<'_>, a: Option<&Arg>) -> Option<i64> {
         Some(Arg::Literal(v)) => v.bind(py).extract::<i64>().ok(),
         _ => None,
     }
+}
+
+/// The cache append whose positions node `p` makes: `Ok(None)` when `p` and the
+/// three nodes after it are not one, or why a likely one is not taken.
+///
+/// The four have to be next to each other. Then nothing can read a cache or the
+/// length between two of the writes, and running all of them at the last is the
+/// recorded order.
+fn match_kv_append(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    p: usize,
+) -> Result<Option<KvAppend>, String> {
+    let Some(run) = trace.nodes.get(p..p + 4) else { return Ok(None) };
+    let ops = ["aten.add.Tensor", "aten.add_.Scalar", "aten.index_copy_.default", "aten.index_copy_.default"];
+    if !run.iter().zip(ops).all(|(node, op)| node.op == op) || !kinds[p..p + 4].iter().all(|k| matches!(k, Kind::Plain)) {
+        return Ok(None);
+    }
+    let tensor = |node: usize, index: usize, name: &str| value_of(arg_at(&run[node], index, name));
+    let (Some(range), Some(length)) = (node_of(arg_at(&run[0], 0, "self")), tensor(0, 1, "other")) else {
+        return Ok(None);
+    };
+    let range = &trace.nodes[range];
+    if range.op != "aten.arange.default" || tensor(1, 0, "self") != Some(length) || arity(&run[0]) != 2 {
+        return Ok(None);
+    }
+    let (Some(count), Some(step)) = (int_arg(py, arg_at(range, 0, "end")), int_arg(py, arg_at(&run[1], 1, "other"))) else {
+        return Err("its length or its step is not a recorded integer".to_owned());
+    };
+    let count = usize::try_from(count).map_err(|_| "its length is negative".to_owned())?;
+    if count == 0 || arity(&run[1]) != 2 {
+        return Err("it writes nothing, or the step has an alpha".to_owned());
+    }
+    if returned[p] || consumers[p] != [p + 2, p + 3] {
+        return Err("its positions are read by something else".to_owned());
+    }
+    let here = Ref::Node { node: p, output: 0 };
+    let mut writes = Vec::with_capacity(2);
+    for node in [2, 3] {
+        if arity(&run[node]) != 4 || int_arg(py, arg_at(&run[node], 1, "dim")) != Some(2) || tensor(node, 2, "index") != Some(here) {
+            return Err(format!("node {} does not write those positions of dim 2", p + node));
+        }
+        let (Some(cache), Some(source)) = (tensor(node, 0, "self"), tensor(node, 3, "source")) else {
+            return Err(format!("node {} does not write a tensor to a tensor", p + node));
+        };
+        for r in [cache, source] {
+            match trace.meta_of(r) {
+                Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu") && m.shape.len() == 4 => {}
+                Some(m) => return Err(format!("an operand is torch.{}{:?} on {}", m.dtype.name(), m.shape, m.device)),
+                None => return Err("an operand is not a recorded tensor".to_owned()),
+            }
+        }
+        writes.push((cache, source));
+    }
+    // A write that reads the length, or what the first write returns, would see
+    // it before the others have run.
+    let inside = |r: Ref| r == length || matches!(r, Ref::Node { node, .. } if node >= p);
+    if writes.iter().any(|&(cache, source)| inside(cache) || inside(source)) {
+        return Err("a write reads what another node of the append makes".to_owned());
+    }
+    Ok(Some(KvAppend {
+        length,
+        step,
+        count,
+        key: writes[0],
+        value: writes[1],
+        length_read: returned[p + 1] || !consumers[p + 1].is_empty(),
+        key_read: returned[p + 2] || !consumers[p + 2].is_empty(),
+    }))
 }
 
 struct FoundRope {
@@ -3521,6 +3632,7 @@ static REPLAY_VIEW_ONLY: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static REPLAY_FUSED_RMS_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_SILU_MUL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_ROPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_KV_APPEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_GQA_SDPA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_QUANTIZED_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3567,6 +3679,7 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("fused_rms_norm", take(&REPLAY_FUSED_RMS_NORM))?;
     out.set_item("fused_silu_mul", take(&REPLAY_FUSED_SILU_MUL))?;
     out.set_item("fused_rope", take(&REPLAY_FUSED_ROPE))?;
+    out.set_item("fused_kv_append", take(&REPLAY_FUSED_KV_APPEND))?;
     out.set_item("gqa_sdpa", take(&REPLAY_GQA_SDPA))?;
     out.set_item("same", take(&REPLAY_SAME))?;
     out.set_item("quantized_linear", take(&REPLAY_QUANTIZED_LINEAR))?;
@@ -3643,6 +3756,7 @@ impl PyCaptureTrace {
         out.set_item("fused_rms_norm", plan.fused)?;
         out.set_item("fused_silu_mul", plan.fused_silu_mul)?;
         out.set_item("fused_rope", plan.fused_rope)?;
+        out.set_item("fused_kv_append", plan.fused_kv_append)?;
         out.set_item("gqa_sdpa", plan.gqa_sdpa)?;
         out.set_item("same", plan.same)?;
         out.set_item("folded_into_fused", folded)?;
@@ -3652,7 +3766,7 @@ impl PyCaptureTrace {
         // Kernels a replay issues: every node, less the ones folded away. Of
         // those, `view_only` skip the dispatcher.
         out.set_item("issued", self.nodes.len() - folded)?;
-        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.same - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope)?;
+        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.same - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope - plan.fused_kv_append)?;
         out.set_item("refusals", PyList::new(py, plan.refusals.iter())?)?;
         Ok(out)
     }
@@ -4176,6 +4290,34 @@ impl PyCaptureTrace {
                     };
                     env.nodes.push(slots);
                 }
+                Some(Kind::KvAppend(append)) => {
+                    let started = REPLAY_PROFILE
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .then(std::time::Instant::now);
+                    if self.kv_append(py, &env, append)? {
+                        REPLAY_FUSED_KV_APPEND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(started) = started {
+                            profile_add("fused.kv_append_f32", started);
+                        }
+                        // An in-place node's result is its receiver.
+                        if append.length_read {
+                            env.nodes[index - 2] = vec![env.get(py, append.length)?.unbind()];
+                        }
+                        if append.key_read {
+                            env.nodes[index - 1] = vec![env.get(py, append.key.0)?.unbind()];
+                        }
+                        let value = env.get(py, append.value.0)?.unbind();
+                        env.nodes.push(vec![value]);
+                    } else {
+                        // The four nodes, as recorded.
+                        for inner in index - 3..index {
+                            let slots = self.exec_node(py, &env, inner, false)?;
+                            env.nodes[inner] = slots;
+                        }
+                        let slots = self.exec_node(py, &env, index, false)?;
+                        env.nodes.push(slots);
+                    }
+                }
                 Some(Kind::ResidualAdd(a, b)) => {
                     let started = REPLAY_PROFILE
                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -4386,6 +4528,39 @@ impl PyCaptureTrace {
                 Ok(None)
             }
         }
+    }
+
+    /// The cache append, all of it, or false with nothing written when
+    /// `aten::kv_append_f32` does not take these operands.
+    fn kv_append(&self, py: Python<'_>, env: &Env, append: &KvAppend) -> PyResult<bool> {
+        let (length, key, value) =
+            (env.get(py, append.length)?, env.get(py, append.key.0)?, env.get(py, append.value.0)?);
+        let (key_new, value_new) = (env.get(py, append.key.1)?, env.get(py, append.value.1)?);
+        let (Ok(length), Ok(key), Ok(value), Ok(key_new), Ok(value_new)) = (
+            length.cast::<PyTensorBase>(),
+            key.cast::<PyTensorBase>(),
+            value.cast::<PyTensorBase>(),
+            key_new.cast::<PyTensorBase>(),
+            value_new.cast::<PyTensorBase>(),
+        ) else {
+            note_fallback("an operand is not a tensor");
+            return Ok(false);
+        };
+        let done = crate::aten::kv_append_f32(
+            &length.borrow(),
+            append.step,
+            append.count,
+            [(&key.borrow(), &key_new.borrow()), (&value.borrow(), &value_new.borrow())],
+        )?;
+        if let Err(reason) = done {
+            note_fallback(&reason);
+            return Ok(false);
+        }
+        // What the dispatcher does for the receiver of an in-place operator.
+        for written in [length, key, value] {
+            note_write(written);
+        }
+        Ok(true)
     }
 
     /// The sum of a residual, or `None` when `aten::residual_add_f32` does not

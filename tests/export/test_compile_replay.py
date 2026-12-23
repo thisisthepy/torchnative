@@ -729,6 +729,80 @@ def test_a_residual_add_read_by_an_rmsnorm_runs_without_the_dispatcher_bit_equal
           "stay on it")
 
 
+def _append(torch, length, kc, vc, k, v):
+    """`transformers`' `StaticCache.update`, then a read of both caches and of the length."""
+    pos = torch.arange(k.shape[2], device=k.device) + length
+    length.add_(k.shape[2])
+    kc.index_copy_(2, pos, k)
+    vc.index_copy_(2, pos, v)
+    return kc * 2.0 + vc, length + 1
+
+
+def test_a_static_cache_append_replays_as_one_kernel_and_writes_what_the_four_operators_write():
+    """Issue #536: the positions, the length's increment and the two `index_copy_` are one kernel. Caches,
+    length and results are `torch.equal` to eager's, for one row and several, from a strided source, over
+    repeated appends. Past the end of the cache eager's own error is raised and eager's own state is left."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(8)
+
+    def fresh(n, at=0, dtype=torch.float32):
+        k, v = (torch.randn(1, n, 3, 16, dtype=dtype).transpose(1, 2) for _ in range(2))
+        return [torch.tensor(at), torch.randn(1, 3, 10, 16, dtype=dtype), torch.randn(1, 3, 10, 16, dtype=dtype), k, v]
+
+    def record(args):
+        args = [a.clone() for a in args[:3]] + args[3:]
+        torch._C._capture_begin(args, in_place=True)
+        return torch._C._capture_end(list(_append(torch, *args)))
+
+    with torch.no_grad():
+        for n in (1, 4):
+            trace = record(fresh(n))
+            assert trace.fusion()["fused_kv_append"] == 1, trace.fusion()
+            args = fresh(n, at=2)
+            mine, eager = ([a.clone() for a in args[:3]] for _ in range(2))
+            for _ in range(2):
+                torch._C._capture_replay_counters(True)
+                have = trace.replay(mine + args[3:])
+                counters = torch._C._capture_replay_counters(True)
+                assert counters["fused_kv_append"] == 1 and counters["fused_fallbacks"] == 0, counters
+                want = _append(torch, *eager, *args[3:])
+                assert all(torch.equal(h, e) for h, e in zip(have, want)), n
+                assert all(torch.equal(h, e) for h, e in zip(mine, eager)), n
+        # Row 9 of 10 has room for one more, not for four.
+        args = fresh(4, at=9)
+        mine, eager = ([a.clone() for a in args[:3]] for _ in range(2))
+        said = []
+        for run, state in ((lambda *a: trace.replay(list(a)), mine), (lambda *a: _append(torch, *a), eager)):
+            try:
+                run(*state, *args[3:])
+            except IndexError as exc:
+                said.append(str(exc))
+        assert len(said) == 2 and said[0] == said[1], said
+        assert all(torch.equal(h, e) for h, e in zip(mine, eager)), "the state after the error differs"
+        # One tensor as both caches: the kernel declines and the four operators run.
+        args = fresh(4)
+        mine, eager = ([a.clone() for a in args[:2]] for _ in range(2))
+        torch._C._capture_replay_counters(True)
+        have = trace.replay([mine[0], mine[1], mine[1]] + args[3:])
+        counters = torch._C._capture_replay_counters(True)
+        assert counters["fused_kv_append"] == 0 and counters["fused_fallbacks"] == 1, counters
+        want = _append(torch, eager[0], eager[1], eager[1], *args[3:])
+        assert all(torch.equal(h, e) for h, e in zip(have + tuple(mine), want + tuple(eager)))
+        # float64 is refused by name and replays unfused.
+        args = fresh(1, dtype=torch.float64)
+        trace = record(args)
+        report = trace.fusion()
+        assert report["fused_kv_append"] == 0 and any("float64" in r for r in report["refusals"]), report
+        mine, eager = ([a.clone() for a in args[:3]] for _ in range(2))
+        have, want = trace.replay(mine + args[3:]), _append(torch, *eager, *args[3:])
+        assert all(torch.equal(h, e) for h, e in zip(have + tuple(mine), want + tuple(eager)))
+    print("ok   compile_replay: a static cache append is one kernel, with eager's writes, results and errors")
+
+
 def test_a_repeated_unsqueeze_is_made_once_unless_a_write_reaches_it():
     """Issue #536: every Llama layer unsqueezes the same cos and sin. The second view of one tensor along one
     dimension is the first; another dimension is another view, and a tensor written between them is left alone."""
