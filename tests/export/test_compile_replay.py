@@ -729,6 +729,63 @@ def test_a_residual_add_read_by_an_rmsnorm_runs_without_the_dispatcher_bit_equal
           "stay on it")
 
 
+def test_a_chain_of_views_is_made_at_once_unless_something_reads_or_writes_between():
+    """Issue #536: the split and the merge of the attention heads are one node each, with eager's values,
+    shape and strides, for one row (where the merge copies nothing) and several (where it copies). A chain
+    stops at a view something else reads, and one with a write inside is left alone."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(9)
+
+    def heads(x):
+        b, n, _ = x.shape
+        q = x.view(b, n, -1, 8).transpose(1, 2)                                    # 2 nodes
+        return (q * 2.0).transpose(1, 2).contiguous().reshape(b, n, -1).contiguous() + 1.0    # 4 nodes
+
+    def read_between(x):
+        a = x.view(x.shape[0], x.shape[1], -1, 8)
+        return a.transpose(1, 2) * 2.0, a + 1.0
+
+    def written_between(x, c):
+        held = c.transpose(0, 1).contiguous()     # a copy of c as it is here
+        x = x * 2.0
+        c.add_(1.0)
+        return held.view(-1) + 0.0, x
+
+    with torch.no_grad():
+        for n in (1, 5):
+            for fn, folded in ((heads, 4), (read_between, 0)):
+                x = torch.randn(1, n, 24)
+                torch._C._capture_begin([x])
+                outs = fn(x)
+                outs = list(outs) if isinstance(outs, tuple) else [outs]
+                trace = torch._C._capture_end(outs)
+                report = trace.fusion()
+                assert report["folded_views"] == folded and report["refusals"] == [], (fn.__name__, report)
+                x = torch.randn(1, n, 24)
+                torch._C._capture_replay_counters(True)
+                have = trace.replay([x])
+                counters = torch._C._capture_replay_counters(True)
+                assert counters["view_only"] == report["view_only"], (counters, report)
+                want = fn(x)
+                want = want if isinstance(want, tuple) else (want,)
+                for h, e in zip(have, want):
+                    assert torch.equal(h, e) and h.shape == e.shape and h.stride() == e.stride(), (fn.__name__, n)
+        x, c = torch.randn(3), torch.randn(3, 4)
+        given = [x, c.clone()]
+        torch._C._capture_begin(given, in_place=True)
+        trace = torch._C._capture_end(list(written_between(*given)))
+        assert trace.fusion()["folded_views"] <= 1, trace.fusion()
+        mine, eager = c.clone(), c.clone()
+        have, want = trace.replay([x, mine]), written_between(x, eager)
+        assert all(torch.equal(h, e) for h, e in zip(have, want)) and torch.equal(mine, eager)
+        assert torch.equal(have[0], c.t().reshape(-1)), "the copy was taken after the write"
+    print("ok   compile_replay: a chain of views is one node, with eager's strides, and stops at a reader or a write")
+
+
 def _append(torch, length, kc, vc, k, v):
     """`transformers`' `StaticCache.update`, then a read of both caches and of the length."""
     pos = torch.arange(k.shape[2], device=k.device) + length

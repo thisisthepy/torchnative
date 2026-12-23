@@ -1,6 +1,6 @@
 # What is left to fuse in a compiled decode step
 
-Issue #536. Written 2026-12-23. An agent proposal; A, B and D of §3 are written, C, E and F are not.
+Issue #536. Written 2026-12-23. An agent proposal; A, B, C and D of §3 are written, E and F are not.
 
 ## 1. Where the step goes
 
@@ -56,12 +56,12 @@ replay loop for each, minus the cost of what replaces them.
 |---|---|---|---|
 | A | Merge repeated `unsqueeze` (add it to `CSE_OPS`) | 58 | 0.06 ms |
 | B | Cache append as one kernel a layer | 90 | 0.2 to 0.25 ms |
-| C | Head split and merge folded into the kernels that read and write them | up to 300 | 0.25 to 0.3 ms |
+| C | Head split and merge as one view each | 180 | 0.15 to 0.2 ms |
 | D | Residual add summed straight from its two operands (it already skips the dispatcher) | 0 | 0.05 to 0.1 ms |
 | E | q, k, v as one product call, gate and up as another | 90 | 0.05 ms, more with threads (below) |
 | F | Guard plan: `__code__`, `type`, `__mro__`, tuple and list items read in Rust instead of by a Python call | 0 | 0.05 to 0.1 ms |
 
-Together about 0.65 to 0.85 ms of 4.7, or 1.16 to 1.22 times the tokens per second at one thread.
+Together about 0.55 to 0.75 ms of 4.7, or 1.13 to 1.19 times the tokens per second at one thread.
 That alone does not close the gap to llama.cpp.
 
 **E is the one that may matter most at four threads**, where a step opens 211 parallel regions and
@@ -75,9 +75,8 @@ Conditions each must meet, or the match is refused by name as the existing ones 
   including their versions. The four nodes must be next to each other and the
   positions inside the cache; anything else goes node by node, which also keeps `index_copy_`'s own
   errors.
-- **C.** The view chain has one reader. Rotary already takes any strided layout, so it can read
-  `[batch, length, heads, head_dim]` directly. The value path has no rotary and folds into B. The merge
-  is a no-op when the length is 1; for longer inputs it stays as it is.
+- **C.** Each view is read only by the next and nothing writes in between: a merge of several rows
+  copies, and the copy has to see the memory as it was. The strides are eager's as well.
 - **D.** Same shape, both contiguous `float32`, no broadcasting, no `alpha`; else the add kernel.
 - **E.** Same input node, same format, no bias, and no node between the products that reads one of
   their results and feeds another. The activation is quantised once; the dots are unchanged.
@@ -87,7 +86,7 @@ None changes an arithmetic operation, so every result must be **bit-equal** to t
 ## 4. Order
 
 1. A, D: small, and they check the estimate of 0.6 us a node.
-2. B, then C, which reuses B's matcher for the value path.
+2. B, then C.
 3. Measure the cost of a parallel region alone. E if it is worth it.
 4. F.
 

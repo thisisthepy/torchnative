@@ -11768,6 +11768,37 @@ pub(crate) fn silu_mul_f32_fused(
     Ok(Ok(crate::tensor::promote(py, out)?))
 }
 
+/// The views of `steps` one after another, by the calls the operators
+/// themselves make, with one wrapper at the end (issue #536). `None` with grad
+/// mode on, for anything but a dense `float32` host tensor, and where a step
+/// refuses: the recorded operators then run and say why.
+pub(crate) fn view_chain(
+    py: Python<'_>,
+    source: &PyTensorBase,
+    steps: &[crate::capture::ViewStep],
+) -> PyResult<Option<Py<PyAny>>> {
+    use crate::capture::ViewStep;
+    if crate::tensor::grad_enabled_flag() || source.tag() != TorchDType::Float32 {
+        return Ok(None);
+    }
+    let Ok(mut at) = source.tensor().cloned() else { return Ok(None) };
+    if !at.device().is_cpu() {
+        return Ok(None);
+    }
+    for step in steps {
+        const OP: &str = "aten.view.default (chain)";
+        let next = match step {
+            ViewStep::Transpose(a, b) => at.transpose(*a, *b).ok(),
+            ViewStep::View(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::Refuse).ok(),
+            ViewStep::Reshape(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::Copy).ok(),
+            ViewStep::Contiguous => contiguous_blocked(&at).ok(),
+        };
+        let Some(next) = next else { return Ok(None) };
+        at = next;
+    }
+    Ok(Some(crate::tensor::promote(py, finish(py, at, TorchDType::Float32)?)?))
+}
+
 /// `a + b` for two dense, contiguous `float32` host tensors of one shape, with
 /// grad mode off: one rounding an element, as the add kernel does. `None` is
 /// any other pair, which the add kernel takes (issue #536).

@@ -2330,6 +2330,9 @@ pub(crate) enum Kind {
     /// The `add` of `x * cos + rotate_half(x) * sin`, which runs the rotary
     /// embedding as one kernel.
     Rope(Rope),
+    /// The last of a run of views read only by the next one: the run is made
+    /// at once, and only its last tensor is handed to Python.
+    ViewChain(ViewChain),
     /// The value write of a static cache's append, which runs the four nodes
     /// of it as one kernel.
     KvAppend(KvAppend),
@@ -2347,6 +2350,23 @@ pub(crate) enum Kind {
     /// `cat([empty, k])`), where no write reaches the result or the tensor:
     /// its value is the tensor's, which is handed on without the copy.
     Alias(Ref),
+}
+
+/// `transpose`, `view`, `reshape`, `_unsafe_view` and `contiguous` nodes, each
+/// read only by the next: the split and the merge of the attention heads.
+pub(crate) struct ViewChain {
+    /// Every node of the chain but its last, in order.
+    pub(crate) inner: Vec<usize>,
+    pub(crate) source: Ref,
+    pub(crate) steps: Vec<ViewStep>,
+}
+
+pub(crate) enum ViewStep {
+    Transpose(usize, usize),
+    /// To the shape the record has there.
+    View(Vec<usize>),
+    Reshape(Vec<usize>),
+    Contiguous,
 }
 
 /// What transformers' `StaticCache.update` records, four nodes in a row:
@@ -2415,6 +2435,8 @@ pub(crate) struct Plan {
     pub(crate) fused_silu_mul: usize,
     pub(crate) fused_rope: usize,
     pub(crate) fused_kv_append: usize,
+    /// Of `view_only`: nodes folded into the last of their chain.
+    pub(crate) folded_views: usize,
     pub(crate) gqa_sdpa: usize,
     pub(crate) view_only: usize,
     /// Nodes that are another node's pure call repeated (`Kind::Same`).
@@ -3120,7 +3142,73 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         view_only += 1;
         fast_adds += 1;
     }
-    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, fused_kv_append, gqa_sdpa, view_only, same, blhd, fast_adds, maybe_noop_to }
+
+    // Chains of the views above, on the host. A `contiguous` that copies may
+    // move to the end of its chain only while nothing writes in between.
+    let mut folded_views = 0usize;
+    let chains: Vec<(usize, ViewChain)> = {
+        let writes: Vec<usize> = (0..n)
+            .filter(|&i| is_mutating(&nodes[i].op) || MUTATES_WITHOUT_UNDERSCORE.contains(&nodes[i].op.as_str()))
+            .collect();
+        let step_of = |i: usize| -> Option<(Ref, ViewStep)> {
+            let node = &nodes[i];
+            let contiguous = node.op == "aten.contiguous.default";
+            if written[i] || returned[i] || !matches!((&kinds[i], contiguous), (Kind::ViewOnly, false) | (Kind::Plain, true)) {
+                return None;
+            }
+            let source = value_of(arg_at(node, 0, "self"))?;
+            let (from, to) = (trace.meta_of(source)?, trace.meta_of(Ref::Node { node: i, output: 0 })?);
+            if from.dtype != TorchDType::Float32 || !from.device.starts_with("cpu") {
+                return None;
+            }
+            let dim = |index: usize, name: &str| -> Option<usize> {
+                let (d, rank) = (int_arg(py, arg_at(node, index, name))?, from.shape.len() as i64);
+                usize::try_from(if d < 0 { d + rank } else { d }).ok().filter(|&d| d < rank as usize)
+            };
+            let step = match node.op.as_str() {
+                "aten.transpose.int" => ViewStep::Transpose(dim(1, "dim0")?, dim(2, "dim1")?),
+                "aten.view.default" | "aten._unsafe_view.default" => ViewStep::View(to.shape.clone()),
+                "aten.reshape.default" => ViewStep::Reshape(to.shape.clone()),
+                "aten.contiguous.default" if arity(node) == 1 => ViewStep::Contiguous,
+                _ => return None,
+            };
+            Some((source, step))
+        };
+        let mut taken = vec![false; n];
+        let mut chains = Vec::new();
+        for first in 0..n {
+            if taken[first] {
+                continue;
+            }
+            let Some((source, step)) = step_of(first) else { continue };
+            let (mut run, mut steps) = (vec![first], vec![step]);
+            while let [next] = consumers[run[run.len() - 1]].as_slice() {
+                let last = run[run.len() - 1];
+                match step_of(*next) {
+                    Some((from, step)) if from == (Ref::Node { node: last, output: 0 }) && !writes.iter().any(|w| (first..*next).contains(w)) => {
+                        run.push(*next);
+                        steps.push(step);
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(last) = run.pop().filter(|_| !run.is_empty()) {
+                run.iter().for_each(|&i| taken[i] = true);
+                taken[last] = true;
+                chains.push((last, ViewChain { inner: run, source, steps }));
+            }
+        }
+        chains
+    };
+    for (last, chain) in chains {
+        view_only += chain.steps.iter().filter(|s| matches!(s, ViewStep::Contiguous)).count();
+        folded_views += chain.inner.len();
+        for &inner in &chain.inner {
+            kinds[inner] = Kind::Inner(last);
+        }
+        kinds[last] = Kind::ViewChain(chain);
+    }
+    Plan { kinds, refusals, fused, fused_silu_mul, fused_rope, fused_kv_append, folded_views, gqa_sdpa, view_only, same, blhd, fast_adds, maybe_noop_to }
 }
 
 /// The caches behind the attention at `at`, `Ok(None)` when neither operand is
@@ -3759,14 +3847,15 @@ impl PyCaptureTrace {
         out.set_item("fused_kv_append", plan.fused_kv_append)?;
         out.set_item("gqa_sdpa", plan.gqa_sdpa)?;
         out.set_item("same", plan.same)?;
-        out.set_item("folded_into_fused", folded)?;
+        out.set_item("folded_into_fused", folded - plan.folded_views)?;
+        out.set_item("folded_views", plan.folded_views)?;
         out.set_item("view_only", plan.view_only)?;
         out.set_item("fast_residual_adds", plan.fast_adds)?;
         out.set_item("maybe_noop_to", plan.maybe_noop_to)?;
         // Kernels a replay issues: every node, less the ones folded away. Of
         // those, `view_only` skip the dispatcher.
         out.set_item("issued", self.nodes.len() - folded)?;
-        out.set_item("through_dispatcher", self.nodes.len() - folded - plan.same - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope - plan.fused_kv_append)?;
+        out.set_item("through_dispatcher", self.nodes.len() - (folded - plan.folded_views) - plan.same - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope - plan.fused_kv_append)?;
         out.set_item("refusals", PyList::new(py, plan.refusals.iter())?)?;
         Ok(out)
     }
@@ -4286,6 +4375,33 @@ impl PyCaptureTrace {
                             let slots = self.exec_node(py, &env, fused.silu, false)?;
                             env.nodes[fused.silu] = slots;
                             self.exec_node(py, &env, index, false)?
+                        }
+                    };
+                    env.nodes.push(slots);
+                }
+                Some(Kind::ViewChain(chain)) => {
+                    let started = REPLAY_PROFILE
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .then(std::time::Instant::now);
+                    let source = env.get(py, chain.source)?;
+                    let made = match source.cast::<PyTensorBase>() {
+                        Ok(source) => crate::aten::view_chain(py, &source.borrow(), &chain.steps)?,
+                        Err(_) => None,
+                    };
+                    let slots = match made {
+                        Some(out) => {
+                            REPLAY_VIEW_ONLY.fetch_add(chain.steps.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(started) = started {
+                                profile_add("fused.view_chain", started);
+                            }
+                            vec![out]
+                        }
+                        None => {
+                            for &inner in &chain.inner {
+                                let slots = self.exec_node(py, &env, inner, true)?;
+                                env.nodes[inner] = slots;
+                            }
+                            self.exec_node(py, &env, index, true)?
                         }
                     };
                     env.nodes.push(slots);
