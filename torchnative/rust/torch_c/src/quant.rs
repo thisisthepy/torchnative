@@ -446,7 +446,12 @@ fn quantized_linear(
     // F32/F16/BF16, where it dequantises -- but those are the control path,
     // not the shipping one.
     let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
-    let int_kernel = prefill_dense(rows, q) && prefill_kernel_is_int();
+    // Interleaved weights have their own `sdot` kernel in QMatMul, which reads
+    // them as they are held; `qgemm` would rebuild the GGML blocks first, and
+    // that is worth it only where it can use `smmla`.
+    let interleaved = prefill_kernel_is_int() && q.is_interleaved() && !crate::qgemm::use_i8mm();
+    let prefill = prefill_dense(rows, q) && !interleaved;
+    let int_kernel = prefill && prefill_kernel_is_int();
     let integer = if int_kernel {
         let x2 = x.reshape((rows, in_features)).map_err(|e| candle_err(OP, e))?;
         crate::qgemm::try_qgemm(q, &x2, rows, in_features, out_features)
@@ -458,7 +463,7 @@ fn quantized_linear(
         let mut dims = x.dims().to_vec();
         *dims.last_mut().unwrap() = out_features;
         product.and_then(|o| o.reshape(dims)).map_err(|e| candle_err(OP, e))?
-    } else if prefill_dense(rows, q) {
+    } else if prefill {
         // Issue #541: a prefill multiplies many activation rows by the same
         // weight. QMatMul quantises every row and runs an integer dot per
         // (row, column); the dense GEMM (Accelerate's on Apple) is 3-4x faster

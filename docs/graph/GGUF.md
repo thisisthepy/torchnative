@@ -168,7 +168,7 @@ close what it cannot.
 - candle's aarch64 `+dotprod` build lazily keeps a **second, repacked copy** of Q4_K weights
   (`BlockQ4Kx8`) when `out_features % 8 == 0`: a memory cost, not a correctness one; the blob
   stays in GGUF layout.
-- The same build holds 2-D **Q4_0** and **Q8_0** CPU weights of four rows or more with their
+- On an AArch64 CPU with dotprod (asked at run time; `TORCHNATIVE_INTERLEAVE=0` turns it off) the shim holds 2-D **Q4_0** and **Q8_0** CPU weights of four rows or more with their
   columns interleaved by four, **instead of** the GGML blocks (`quantized/interleaved.rs` in the
   candle patch, issue #505). The layout permutes the bytes and flips Q4_0's nibble sign bits, so it
   takes the same space, and reading the blocks back (`_quantized_blob`, `.to("mps")`) rebuilds them

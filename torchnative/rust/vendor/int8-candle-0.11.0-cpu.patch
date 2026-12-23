@@ -2210,10 +2210,10 @@ index 0b53552..e1b1134 100644
              }
 diff --git a/src/quantized/interleaved.rs b/src/quantized/interleaved.rs
 new file mode 100644
-index 0000000..72e3189
+index 0000000..73a61bc
 --- /dev/null
 +++ b/src/quantized/interleaved.rs
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,262 @@
 +//! Q4_0 and Q8_0 CPU weights held four columns interleaved (torchnative, issue #505).
 +//!
 +//! The kernels in `neon.rs` read `k_quants::pack_to_q4_0x4`'s layout. Keeping
@@ -2315,12 +2315,24 @@ index 0000000..72e3189
 +    row_blocks: usize,
 +}
 +
++/// Whether this CPU runs the interleaved kernels. Asked at run time, because of
++/// the AArch64 targets only macOS has dotprod in its baseline: an Android, iOS
++/// or Linux build must also run on a CPU without it, which keeps the GGML
++/// blocks and candle's own kernels. `TORCHNATIVE_INTERLEAVE=0` forces that.
++fn supported() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::arch::is_aarch64_feature_detected!("dotprod")
++            && !matches!(std::env::var("TORCHNATIVE_INTERLEAVE").as_deref(), Ok("0"))
++    })
++}
++
 +/// `storage`, interleaved when it is a CPU weight the kernels take.
 +pub(super) fn interleave(storage: QStorage, shape: &Shape) -> QStorage {
 +    let (QStorage::Cpu(cpu), &[rows, cols]) = (&storage, shape.dims()) else {
 +        return storage;
 +    };
-+    if rows < 4 || cols == 0 {
++    if rows < 4 || cols == 0 || !supported() {
 +        return storage;
 +    }
 +    match cpu.dtype() {
@@ -2364,6 +2376,10 @@ index 0000000..72e3189
 +impl<T: Interleave> QuantizedType for Interleaved<T> {
 +    fn dtype(&self) -> GgmlDType {
 +        T::DTYPE
++    }
++
++    fn is_interleaved(&self) -> bool {
++        true
 +    }
 +
 +    fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()> {
@@ -2461,7 +2477,7 @@ index 0000000..72e3189
 +    }
 +}
 diff --git a/src/quantized/k_quants.rs b/src/quantized/k_quants.rs
-index b5dd582..ffd2118 100644
+index b5dd582..50fa281 100644
 --- a/src/quantized/k_quants.rs
 +++ b/src/quantized/k_quants.rs
 @@ -1,6 +1,6 @@
@@ -2770,12 +2786,12 @@ index b5dd582..ffd2118 100644
                      lhs_row,
                  );
              }
-@@ -2491,6 +2593,106 @@ pub fn matmul<T: GgmlType>(
+@@ -2491,6 +2593,104 @@ pub fn matmul<T: GgmlType>(
      })
  }
  
 +/// Bytes of one packed group block: 4 columns x 1 `BlockQ4_0`.
-+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++#[cfg(target_arch = "aarch64")]
 +pub(crate) const Q4_0X4_BYTES: usize = 4 * std::mem::size_of::<BlockQ4_0>();
 +
 +/// Interleave Q4_0 blocks four columns at a time (torchnative, issue #505).
@@ -2786,7 +2802,7 @@ index b5dd582..ffd2118 100644
 +/// xored with 0x88, which turns the stored `v + 8` nibbles into two's
 +/// complement `v`: the kernel then needs no subtraction. The bytes add up to
 +/// what the source blocks took. The `n % 4` columns left over are not packed.
-+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++#[cfg(target_arch = "aarch64")]
 +pub(crate) fn pack_to_q4_0x4(blocks: &[BlockQ4_0], n: usize) -> Vec<u8> {
 +    debug_assert_eq!(blocks.len() % n, 0);
 +    let k_blocks = blocks.len() / n;
@@ -2810,7 +2826,7 @@ index b5dd582..ffd2118 100644
 +
 +/// Q4_0 matmul whose 4-column groups are read from `pack_to_q4_0x4`'s layout.
 +/// `rhs_tail` is the blocks of the columns after the last group.
-+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++#[cfg(target_arch = "aarch64")]
 +pub(crate) fn matmul_q4_0_x4(
 +    mkn: (usize, usize, usize),
 +    lhs: &[f32],
@@ -2820,20 +2836,19 @@ index b5dd582..ffd2118 100644
 +) -> Result<()> {
 +    let group_bytes = mkn.1 / QK4_0 * Q4_0X4_BYTES;
 +    matmul_quads(mkn, lhs, rhs_tail, dst, |g, lhs_row| {
-+        crate::quantized::neon::vec_dot_q4_0x4_q8_0(
-+            &packed[g * group_bytes..(g + 1) * group_bytes],
-+            lhs_row,
-+        )
++        let group = &packed[g * group_bytes..(g + 1) * group_bytes];
++        // SAFETY: only `interleaved.rs` packs weights, after finding dotprod.
++        unsafe { crate::quantized::neon::vec_dot_q4_0x4_q8_0(group, lhs_row) }
 +    })
 +}
 +
 +/// Bytes of one packed group block: 4 columns x 1 `BlockQ8_0`.
-+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++#[cfg(target_arch = "aarch64")]
 +pub(crate) const Q8_0X4_BYTES: usize = 4 * std::mem::size_of::<BlockQ8_0>();
 +
 +/// `pack_to_q4_0x4` for Q8_0: four `f16` scales, then the columns' bytes dealt
 +/// out 4 per column in turn, unchanged (torchnative, issue #505).
-+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++#[cfg(target_arch = "aarch64")]
 +pub(crate) fn pack_to_q8_0x4(blocks: &[BlockQ8_0], n: usize) -> Vec<u8> {
 +    debug_assert_eq!(blocks.len() % n, 0);
 +    let k_blocks = blocks.len() / n;
@@ -2857,7 +2872,7 @@ index b5dd582..ffd2118 100644
 +
 +/// Q8_0 matmul whose 4-column groups are read from `pack_to_q8_0x4`'s layout.
 +/// `rhs_tail` is the blocks of the columns after the last group.
-+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++#[cfg(target_arch = "aarch64")]
 +pub(crate) fn matmul_q8_0_x4(
 +    mkn: (usize, usize, usize),
 +    lhs: &[f32],
@@ -2867,10 +2882,9 @@ index b5dd582..ffd2118 100644
 +) -> Result<()> {
 +    let group_bytes = mkn.1 / QK8_0 * Q8_0X4_BYTES;
 +    matmul_quads(mkn, lhs, rhs_tail, dst, |g, lhs_row| {
-+        crate::quantized::neon::vec_dot_q8_0x4_q8_0(
-+            &packed[g * group_bytes..(g + 1) * group_bytes],
-+            lhs_row,
-+        )
++        let group = &packed[g * group_bytes..(g + 1) * group_bytes];
++        // SAFETY: only `interleaved.rs` packs weights, after finding dotprod.
++        unsafe { crate::quantized::neon::vec_dot_q8_0x4_q8_0(group, lhs_row) }
 +    })
 +}
 +
@@ -2878,14 +2892,14 @@ index b5dd582..ffd2118 100644
  #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
  pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
 diff --git a/src/quantized/mod.rs b/src/quantized/mod.rs
-index dc1cea8..d6e8604 100644
+index dc1cea8..f73f726 100644
 --- a/src/quantized/mod.rs
 +++ b/src/quantized/mod.rs
 @@ -11,6 +11,8 @@ mod dummy_metal;
  pub mod ggml_file;
  pub mod gguf_file;
  pub mod imatrix_file;
-+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++#[cfg(target_arch = "aarch64")]
 +mod interleaved;
  pub mod k_quants;
  #[cfg(feature = "metal")]
@@ -2894,9 +2908,9 @@ index dc1cea8..d6e8604 100644
      unsafe { std::slice::from_raw_parts(ptr as *const T, data.len() / size) }
  }
  
-+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
++#[cfg(target_arch = "aarch64")]
 +use interleaved::interleave;
-+#[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
++#[cfg(not(target_arch = "aarch64"))]
 +fn interleave(storage: QStorage, _: &Shape) -> QStorage {
 +    storage
 +}
@@ -2918,7 +2932,7 @@ index dc1cea8..d6e8604 100644
              QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
              QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
          }
-@@ -429,7 +433,11 @@ pub trait QuantizedType: Send + Sync {
+@@ -429,7 +433,15 @@ pub trait QuantizedType: Send + Sync {
      fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage>;
      fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
      fn storage_size_in_bytes(&self) -> usize;
@@ -2926,12 +2940,16 @@ index dc1cea8..d6e8604 100644
 +    /// The GGML blocks, row after row (torchnative, issue #505: a method in
 +    /// place of `as_ptr`, because interleaved storage has to rebuild them).
 +    fn data(&self) -> Cow<'_, [u8]>;
++    /// Whether the blocks are held interleaved, for the kernels that read that.
++    fn is_interleaved(&self) -> bool {
++        false
++    }
 +    /// Rows from `start` on, as many as `out` holds, of a weight `cols` wide.
 +    fn dequantize_rows(&self, cols: usize, start: usize, out: &mut [f32]);
      fn block_size(&self) -> usize;
      #[allow(clippy::wrong_self_convention)]
      fn from_float(&mut self, xs: &[f32]);
-@@ -504,8 +512,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
+@@ -504,8 +516,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
          self.len() * std::mem::size_of::<T>()
      }
  
@@ -2951,7 +2969,7 @@ index dc1cea8..d6e8604 100644
      }
  }
  
-@@ -534,7 +551,7 @@ impl QTensor {
+@@ -534,7 +555,7 @@ impl QTensor {
          let shape = shape.into();
          check_shape(&shape, storage.block_size())?;
          Ok(Self {
@@ -2960,7 +2978,7 @@ index dc1cea8..d6e8604 100644
              shape,
              repacked_qs: OnceLock::new(),
          })
-@@ -555,7 +572,7 @@ impl QTensor {
+@@ -555,7 +576,7 @@ impl QTensor {
          let mut storage = src.device().qzeros(elem_count, dtype)?;
          storage.quantize(&src.storage())?;
          Ok(Self {
@@ -2969,7 +2987,7 @@ index dc1cea8..d6e8604 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -591,7 +608,7 @@ impl QTensor {
+@@ -591,7 +612,7 @@ impl QTensor {
          let mut storage = src.device().qzeros(elem_count, dtype)?;
          storage.quantize_imatrix(&src.storage(), imatrix_weights, n_per_row)?;
          Ok(Self {
@@ -2978,7 +2996,7 @@ index dc1cea8..d6e8604 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -635,7 +652,7 @@ impl QTensor {
+@@ -635,7 +656,7 @@ impl QTensor {
          let mut storage = dev.qzeros(elem_count, dtype)?;
          storage.quantize_imatrix_onto(&src.storage(), imatrix_weights, n_per_row)?;
          Ok(Self {
@@ -2987,7 +3005,7 @@ index dc1cea8..d6e8604 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -664,7 +681,7 @@ impl QTensor {
+@@ -664,7 +685,7 @@ impl QTensor {
          let mut storage = dev.qzeros(elem_count, dtype)?;
          storage.quantize_onto(&src.storage())?;
          Ok(Self {
@@ -2996,10 +3014,16 @@ index dc1cea8..d6e8604 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -692,6 +709,23 @@ impl QTensor {
+@@ -692,6 +713,29 @@ impl QTensor {
          crate::tensor::from_storage(storage, self.shape.clone(), none, false).to_device(device)
      }
  
++    /// Whether this is a CPU weight in the interleaved layout (torchnative,
++    /// issue #505), whose `data` is rebuilt on every call.
++    pub fn is_interleaved(&self) -> bool {
++        matches!(&self.storage, QStorage::Cpu(storage) if storage.is_interleaved())
++    }
++
 +    /// Rows from `start` on of a 2-D CPU weight, as many as `out` holds
 +    /// (torchnative, issue #541: a caller can split the rows over threads).
 +    pub fn dequantize_rows(&self, start: usize, out: &mut [f32]) -> Result<()> {
@@ -3020,7 +3044,7 @@ index dc1cea8..d6e8604 100644
      pub fn dequantize_f16(&self, device: &Device) -> Result<Tensor> {
          // In the CUDA case, we have a specialized kernel as this can be useful for volta
          // architectures. https://github.com/huggingface/candle/issues/2136
-@@ -944,7 +978,7 @@ impl crate::CustomOp1 for QTensor {
+@@ -944,7 +988,7 @@ impl crate::CustomOp1 for QTensor {
                      let repacked = self.repacked_qs.get_or_init(|| {
                          let blocks = unsafe {
                              std::slice::from_raw_parts(
@@ -3030,7 +3054,7 @@ index dc1cea8..d6e8604 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..833cacd 100644
+index 0756103..ddf3d7a 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
 @@ -196,6 +196,221 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
@@ -3095,7 +3119,7 @@ index 0756103..833cacd 100644
 +}
 +
 +/// The four `f16` at `x`, widened.
-+#[cfg(target_feature = "dotprod")]
++#[cfg(target_arch = "aarch64")]
 +#[inline(always)]
 +unsafe fn load_f16x4_as_f32(x: *const u8) -> float32x4_t {
 +    let d: float32x4_t;
@@ -3118,8 +3142,8 @@ index 0756103..833cacd 100644
 +/// they read as `16 v`; the block sum is therefore 16 times too large and the
 +/// fixed-point conversion (4 fraction bits) takes the 16 back out. Both steps
 +/// are exact: the sum is at most 32 * 128 * 128 = 2^19 in magnitude.
-+#[cfg(target_feature = "dotprod")]
-+#[inline(always)]
++#[cfg(target_arch = "aarch64")]
++#[target_feature(enable = "dotprod")]
 +pub(crate) fn vec_dot_q4_0x4_q8_0(packed: &[u8], ys: &[BlockQ8_0]) -> [f32; 4] {
 +    use super::k_quants::Q4_0X4_BYTES;
 +    assert_eq!(packed.len(), ys.len() * Q4_0X4_BYTES);
@@ -3170,8 +3194,8 @@ index 0756103..833cacd 100644
 +/// Four Q8_0 columns packed by `k_quants::pack_to_q8_0x4` against one Q8_0
 +/// activation row (torchnative, issue #505): lane `c` belongs to column `c`,
 +/// as in `vec_dot_q4_0x4_q8_0`. A block sum is an exact integer below 2^19.
-+#[cfg(target_feature = "dotprod")]
-+#[inline(always)]
++#[cfg(target_arch = "aarch64")]
++#[target_feature(enable = "dotprod")]
 +pub(crate) fn vec_dot_q8_0x4_q8_0(packed: &[u8], ys: &[BlockQ8_0]) -> [f32; 4] {
 +    use super::k_quants::Q8_0X4_BYTES;
 +    assert_eq!(packed.len(), ys.len() * Q8_0X4_BYTES);
@@ -3214,7 +3238,7 @@ index 0756103..833cacd 100644
 +
 +/// Four packed columns back to `f32`, one output slice per column
 +/// (torchnative, issue #505): `value * scale`, as `to_float` computes it.
-+#[cfg(target_feature = "dotprod")]
++#[cfg(target_arch = "aarch64")]
 +pub(crate) fn dequantize_x4<const NIBBLES: bool>(packed: &[u8], out: [&mut [f32]; 4]) {
 +    let words = if NIBBLES { 4 } else { 8 };
 +    let bytes = 8 + 16 * words;
