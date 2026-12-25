@@ -418,6 +418,13 @@ impl TensorMeta {
         }
     }
 
+    /// Whether this is what `of` would answer, for a tensor on the CPU, found
+    /// without allocating. False says nothing: compare `of`'s answer.
+    fn describes(&self, tensor: &Bound<'_, PyTensorBase>) -> bool {
+        let borrowed = tensor.borrow();
+        self.dtype == borrowed.tag() && self.device == "cpu" && borrowed.is_on_cpu() && self.shape == borrowed.dims()
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("shape", self.shape.clone())?;
@@ -4839,8 +4846,9 @@ impl PyCaptureTrace {
                     value.get_type().name().map(|n| n.to_string()).unwrap_or_default()
                 ))
             })?;
-            let seen = TensorMeta::of(tensor);
-            self.check_guard(index, &seen)?;
+            if !self.inputs[index].describes(tensor) {
+                self.check_guard(index, &TensorMeta::of(tensor))?;
+            }
             env.inputs.push(value.clone().unbind());
         }
 

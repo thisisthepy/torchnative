@@ -1356,6 +1356,16 @@ impl PyTensorBase {
         }
     }
 
+    /// Whether `device_label` would say `cpu`, without making a label: a replay
+    /// asks this of every weight before each token.
+    pub(crate) fn is_on_cpu(&self) -> bool {
+        match &self.inner {
+            Repr::Dense(tensor) => tensor.device().is_cpu(),
+            Repr::Quantized(q) => q.device().is_cpu(),
+            _ => false,
+        }
+    }
+
     /// The device label, for either representation.
     ///
     /// For a dense tensor this is `PyDevice::from_candle`, with the lossy
