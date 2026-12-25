@@ -14,6 +14,14 @@
 //! right only when it passes, and anything this file does not model exactly is
 //! handed back to the Python object it came from (`PyLeaf`, `PyAccessor`,
 //! `PyManager`), inside the same walk and in the same order.
+//!
+//! **The walk is announced to the cache.** A token's matrix products stream the
+//! whole model through the caches, so the walk after them found almost nothing
+//! it reads still there and waited for memory one object at a time (about 325
+//! cycles an operation on a phone). `Hints` keeps the cache lines one passing
+//! walk read, and `check` asks for all of them at once before it starts. A hint
+//! is an address and nothing else: it is never read through, a stale one costs
+//! a wasted fetch, and no answer depends on it.
 
 use std::sync::OnceLock;
 
@@ -22,6 +30,77 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::tensor::PyTensorBase;
+
+/// The cache lines a passing walk read, in the order it read them.
+type Hints = Box<[usize]>;
+
+const LINE: usize = 64;
+/// At most this many lines (256 KB), which a phone's big core holds in its L2.
+const MAX_LINES: usize = 4096;
+
+/// `TORCHNATIVE_GUARD_PREFETCH=0` walks without asking ahead, for an A/B on the
+/// same binary.
+fn prefetch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("TORCHNATIVE_GUARD_PREFETCH").as_deref(), Ok("0")))
+}
+
+/// Asks for the line at `address`, which need not be mapped.
+#[inline(always)]
+fn prefetch(address: usize) {
+    // SAFETY: a prefetch reads nothing the program sees and never faults.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) address, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(address as *const i8);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = address;
+}
+
+/// Collects `Hints` during one walk.
+#[derive(Default)]
+struct Noted {
+    seen: std::collections::HashSet<usize>,
+    lines: Vec<usize>,
+}
+
+impl Noted {
+    fn span(&mut self, from: usize, bytes: usize) {
+        if from < 4096 {
+            return;
+        }
+        for line in from / LINE..=(from + bytes.max(1) - 1) / LINE {
+            if self.lines.len() < MAX_LINES && self.seen.insert(line) {
+                self.lines.push(line * LINE);
+            }
+        }
+    }
+
+    /// The lines reading `v` touches: the object with what CPython keeps just
+    /// before it, its type's slots, and of a `dict` the start of its key table.
+    fn object(&mut self, v: &Bound<'_, PyAny>) {
+        let at = v.as_ptr() as usize;
+        let ty = v.get_type();
+        let size = ty.getattr("__basicsize__").and_then(|n| n.extract::<usize>()).unwrap_or(LINE);
+        self.span(at.saturating_sub(32), 32 + size.clamp(16, 512));
+        self.span(ty.as_ptr() as usize, 5 * LINE);
+        if v.is_instance_of::<PyDict>() {
+            for word in [4, 5] {
+                // The pointers to the key table and to split values in CPython's
+                // `dict`. The limited API does not promise the place, and need
+                // not: whatever is there is used as a hint only.
+                // SAFETY: `v` is a live `dict`, which is at least six words long.
+                let table = unsafe { std::sync::atomic::AtomicUsize::from_ptr((at as *mut usize).add(word)) }
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                self.span(table, 8 * LINE);
+            }
+        }
+    }
+}
 
 enum Op {
     /// `id(type(v)) == a`
@@ -143,6 +222,9 @@ pub struct PyGuardPlan {
     code: Py<PyString>,
     /// `types.MethodType` and the name of what one holds.
     method: (usize, Py<PyString>),
+    /// What a passing walk read; empty until one has passed, and for good
+    /// where prefetching is off.
+    hints: OnceLock<Hints>,
 }
 
 /// An accessor that raised: Python's walk catches `Exception` and fails the
@@ -247,6 +329,7 @@ impl PyGuardPlan {
                 py.import("types")?.getattr("MethodType")?.as_ptr() as usize,
                 pyo3::intern!(py, "__func__").clone().unbind(),
             ),
+            hints: OnceLock::new(),
         })
     }
 
@@ -258,6 +341,13 @@ impl PyGuardPlan {
     /// `True`: every guard of the tree holds for `value`. `False`: not
     /// established; walk the tree.
     fn check<'py>(&self, py: Python<'py>, value: &Bound<'py, PyAny>) -> PyResult<bool> {
+        let mut noted = None;
+        if prefetch_enabled() {
+            match self.hints.get() {
+                Some(lines) => lines.iter().for_each(|&line| prefetch(line)),
+                None => noted = Some(Noted::default()),
+            }
+        }
         let mut stack: Vec<Bound<'py, PyAny>> = Vec::with_capacity(16);
         stack.push(value.clone());
         let mut seen: Vec<Vec<usize>> = vec![Vec::new(); self.distinct_sets];
@@ -268,6 +358,18 @@ impl PyGuardPlan {
                 let Some(v) = stack.last() else {
                     return Ok(false);
                 };
+                if let Some(noted) = &mut noted {
+                    noted.object(v);
+                    match op {
+                        Op::Contains { key, .. } | Op::DictItem(key) | Op::Item(key) => noted.object(key.bind(py)),
+                        Op::Tensor(want) => {
+                            noted.span(&**want as *const TensorWant as usize, std::mem::size_of::<TensorWant>());
+                            noted.object(want.sizes.bind(py));
+                            noted.object(want.strides.bind(py));
+                        }
+                        _ => {}
+                    }
+                }
                 match op {
                     Op::TypeIs(want) => {
                         if v.get_type().as_ptr() as usize != *want {
@@ -511,7 +613,17 @@ impl PyGuardPlan {
             }
             stack.truncate(stack.len() - usize::from(back).min(stack.len()));
         }
+        if let Some(noted) = noted {
+            // Of two threads the first one's list stays; either will do.
+            let _ = self.hints.set(noted.lines.into_boxed_slice());
+        }
         Ok(true)
+    }
+
+    /// How many cache lines `check` asks for before it walks.
+    #[getter]
+    fn hinted_lines(&self) -> usize {
+        self.hints.get().map_or(0, |lines| lines.len())
     }
 
     fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {

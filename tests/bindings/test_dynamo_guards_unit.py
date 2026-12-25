@@ -825,6 +825,13 @@ def run_plan_tests():
     held = plan_root.__dict__.get("_plan")
     assert held is not None and type(held[1]).__name__ == "_GuardPlan", "no plan was built"
     assert len(held[1]) > 20, len(held[1])
+    # A walk that passed left the cache lines the next one asks for; what they
+    # held is freed here, so the later walks ask for addresses no longer in use.
+    import gc
+
+    lines = held[1].hinted_lines
+    assert (lines == 0) if os.environ.get("TORCHNATIVE_GUARD_PREFETCH") == "0" else (len(held[1]) // 8 < lines <= 4096), lines
+    gc.collect()
     # The accessors above are the plan's own: none is handed back to Python.
     listed = []
     dg._plan_ops(plan_root, listed, {})
