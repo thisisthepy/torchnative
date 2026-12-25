@@ -84,6 +84,13 @@ FLATC = {
     "Windows": ("Windows.flatc.binary.zip",
                 "6455f5b6272b908dad073721e21b11720a9fddbae06e28b5c75f8ec458e7fe30", "flatc.exe"),
 }
+# flatbuffers released no arm64 Linux flatc for v24.3.25: its Linux archive is x86-64 only
+# (CI run 51269411854, "Exec format error"). ExecuTorch's own arm64 wheel carries the same
+# version (`flatc version 24.3.25`), so that one is taken: (url, sha256 of the wheel, member).
+FLATC_LINUX_ARM64 = (
+    "https://files.pythonhosted.org/packages/10/92/664ab8a51bb8e93533724f86798da6faaa53ef6cc4d143bfd5f1c4e8ba7f/"
+    "executorch-1.4.1-cp313-cp313-manylinux_2_28_aarch64.whl",
+    "1e75cd3efb0ee7e804e29e50a0139a1f985ea7ff55e173f2cd332f3e1fbfdeb2", "executorch/data/bin/flatc")
 
 
 class Failed(Exception):
@@ -161,21 +168,29 @@ def fetch_with_retries(cmd, waits=FETCH_WAITS, sleep=time.sleep, run=None):
             sleep(wait)
 
 
-def flatc(root):
-    system = platform.system()
+def flatc_source(system, machine):
+    """(url, sha256, member) of the archive that holds a flatc this host can run."""
+    if system == "Linux" and machine.lower() in ("aarch64", "arm64"):
+        return FLATC_LINUX_ARM64
     if system not in FLATC:
         raise Failed(f"no flatc {VE.FB_TAG} release archive is known for {system}; set TORCHNATIVE_FLATC")
     archive, want, member = FLATC[system]
+    return FLATC_RELEASE + archive, want, member
+
+
+def flatc(root):
+    url, want, member = flatc_source(platform.system(), platform.machine())
+    archive = url.rsplit("/", 1)[1]
     d = root / f"flatc-{VE.FB_TAG.lstrip('v')}"
     exe = d / member
     if exe.is_file():
         return exe
     d.mkdir(parents=True, exist_ok=True)
     z = d / archive
-    print(f"fetch_upstream: fetching {FLATC_RELEASE}{archive}", flush=True)
+    print(f"fetch_upstream: fetching {url}", flush=True)
     # curl, not urllib: a python.org interpreter on macOS has no CA bundle until its
     # "Install Certificates" step is run, and every runner has curl.
-    run(["curl", "-fsSL", "--retry", "3", "-o", z, FLATC_RELEASE + archive])
+    run(["curl", "-fsSL", "--retry", "3", "-o", z, url])
     got = hashlib.sha256(z.read_bytes()).hexdigest()
     if got != want:
         z.unlink()
