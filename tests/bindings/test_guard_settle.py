@@ -566,6 +566,62 @@ def run_count():
 _FIRST = ("fullDict", "fullType", "fullFunction", "count")
 
 
+def run_model(steps=40):
+    """A compiled model generating token by token: nearly every call after the
+    first few must leave the settled part out. Nothing else would show that it
+    does not (the answers stay right, only slower): the first version settled
+    in every test above and never in a model."""
+    import torch
+    import torchnative.compile as C
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from transformers.cache_utils import StaticCache
+
+    torch.manual_seed(0)
+    cfg = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                      num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=128)
+    model = LlamaForCausalLM(cfg).eval()
+    known = len(C._all_engines)
+    with torch.no_grad():
+        compiled = torch.compile(model, backend="replay")
+        cache = StaticCache(config=cfg, max_cache_len=128)
+        compiled(torch.tensor([[1, 2, 3]]), use_cache=True, past_key_values=cache)
+        token = torch.tensor([[5]])
+
+        def step():
+            return compiled(token, use_cache=True, past_key_values=cache).logits
+
+        def plans():
+            roots = [guards for engine in C._all_engines[known:] for entries in engine.entries.values() for guards, _ in entries]
+            roots = [getattr(guards, "root", guards) for guards in roots]
+            return [root.__dict__["_plan"][1] for root in roots if root.__dict__.get("_plan")]
+
+        for _ in range(20):
+            step()
+        held = plans()
+        assert held, "no guard plan was made for the model"
+        before = sum(plan._settled()[0] for plan in held)
+        for _ in range(steps):
+            step()
+        assert plans() == held, "the plans were made again while the model did not change"
+        skipped = sum(plan._settled()[0] for plan in held) - before
+        assert skipped >= steps * 0.9, f"only {skipped} of {steps} tokens left the settled guards out"
+        left, total = max((plan._settled()[2], len(plan)) for plan in held if plan._settled()[1])
+        # What stays is the place and class of each module, and what is new in each call.
+        assert left * 2 < total, f"{left} of {total} operations are still done for each token"
+
+        # The part left out is still guarded, in the model as in the tests above.
+        def translated():
+            return sum(engine.stats["translate"] for engine in C._all_engines[known:])
+
+        seen = translated()
+        step()
+        assert translated() == seen
+        model.model.layers[1].self_attn.scaling *= 2
+        step()
+        assert translated() == seen + 1, "a changed attribute of a layer was not seen"
+    return {"skipped": skipped, "of": steps, "left": left, "total": total}
+
+
 def run_off():
     world = World()
     plan = _plan(world.ops())
@@ -574,7 +630,7 @@ def run_off():
     assert plan.check(world.frame()) is False
 
 
-_TARGETS = {"changes": run_changes, "undone": run_undone, "alone": run_alone, "unread": run_unread, "frames": run_frames, "lifetime": run_lifetime,
+_TARGETS = {"changes": run_changes, "undone": run_undone, "alone": run_alone, "unread": run_unread, "model": run_model, "frames": run_frames, "lifetime": run_lifetime,
             "fullDict": lambda: run_full("Dict"), "fullType": lambda: run_full("Type"),
             "fullFunction": lambda: run_full("Function"), "count": run_count,
             "random": run_random, "threads": run_threads, "off": run_off}
@@ -607,6 +663,12 @@ def test_each_kind_of_guard_sees_its_change_with_no_other_to_help():
 
 def test_a_value_no_guard_reads_does_not_end_the_settled_part():
     _run("unread")
+
+
+def test_a_compiled_model_leaves_the_settled_guards_out_at_nearly_every_token():
+    got = _run("model")
+    if got is not None:
+        print("    ", got)
 
 
 def test_what_is_new_in_each_call_is_asked_each_time():
