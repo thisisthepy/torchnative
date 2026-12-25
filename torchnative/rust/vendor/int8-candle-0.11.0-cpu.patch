@@ -2492,7 +2492,7 @@ index 0000000..2310524
 +    }
 +}
 diff --git a/src/quantized/k_quants.rs b/src/quantized/k_quants.rs
-index b5dd582..7cadf61 100644
+index b5dd582..cc4d5ab 100644
 --- a/src/quantized/k_quants.rs
 +++ b/src/quantized/k_quants.rs
 @@ -1,6 +1,6 @@
@@ -2703,7 +2703,7 @@ index b5dd582..7cadf61 100644
  
      LHS_SCRATCH.with(|cell| -> Result<()> {
          let mut scratch = cell.borrow_mut();
-@@ -2413,76 +2514,122 @@ pub fn matmul<T: GgmlType>(
+@@ -2413,76 +2514,128 @@ pub fn matmul<T: GgmlType>(
          let lhs_b: &mut [T::VecDotType] = unsafe {
              std::slice::from_raw_parts_mut(
                  scratch.as_mut_ptr() as *mut T::VecDotType,
@@ -2727,7 +2727,19 @@ index b5dd582..7cadf61 100644
          let pool = crate::utils::barrier_pool();
          // Workers 0..n_workers + calling thread as worker n_workers.
          let n_total = pool.n_workers() + 1;
-+
+-        let quads_per_thread = quads_total.div_ceil(n_total);
+-        let lhs_b: &[T::VecDotType] = lhs_b;
+-
+-        for row_idx in 0..m {
+-            let lhs_row = &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
+-            let dst_row = &mut dst[row_idx * n..(row_idx + 1) * n];
+-            let (main, tail) = dst_row.split_at_mut(n_quad);
+-            let main_ptr = main.as_mut_ptr() as usize;
+ 
+-            pool.execute(|tid| {
+-                let start = tid * quads_per_thread;
+-                if start >= quads_total {
+-                    return;
 +        // f32, f16, and bf16 support direct copy
 +        if T::DIRECT_COPY {
 +            T::VecDotType::direct_copy(lhs, lhs_b);
@@ -2759,7 +2771,9 @@ index b5dd582..7cadf61 100644
 +                        None => T::VecDotType::from_float(lhs, lhs_b),
 +                    }
 +                    row += rows;
-+                }
+                 }
+-                let end = quads_total.min((tid + 1) * quads_per_thread);
+-                let main_ptr = main_ptr as *mut f32;
 +            };
 +            if m < 4 || n_total == 1 {
 +                quantize(0, m);
@@ -2771,38 +2785,31 @@ index b5dd582..7cadf61 100644
 +                });
 +            }
 +        }
-         let quads_per_thread = quads_total.div_ceil(n_total);
-         let lhs_b: &[T::VecDotType] = lhs_b;
- 
--        for row_idx in 0..m {
--            let lhs_row = &lhs_b[row_idx * k_in_blocks..(row_idx + 1) * k_in_blocks];
--            let dst_row = &mut dst[row_idx * n..(row_idx + 1) * n];
--            let (main, tail) = dst_row.split_at_mut(n_quad);
--            let main_ptr = main.as_mut_ptr() as usize;
--
--            pool.execute(|tid| {
--                let start = tid * quads_per_thread;
--                if start >= quads_total {
--                    return;
--                }
--                let end = quads_total.min((tid + 1) * quads_per_thread);
--                let main_ptr = main_ptr as *mut f32;
++        // One equal range per thread for a decode, whose few rows are over
++        // before a second range would pay; from four rows on, ranges of a
++        // quarter of that, taken as threads get free, because a phone's cores
++        // differ in speed and equal parts wait for the slowest (issue #572).
++        let shares = if m < 4 { 1 } else { 4 };
++        let quads_per_range = quads_total.div_ceil(n_total * shares).max(1);
++        let lhs_b: &[T::VecDotType] = lhs_b;
++
 +        // torchnative (issue #177): one parallel region for the whole matmul,
 +        // not one per row. Upstream ran `pool.execute` once per activation row,
 +        // so an m-row prefill paid m barriers and streamed the entire weight
-+        // matrix m times. Here each worker owns a contiguous range of 4-column
++        // matrix m times. Here each worker takes contiguous ranges of 4-column
 +        // groups and walks every row for it, ROW_TILE rows at a time, so a
 +        // group's weight blocks stay in L1 while they are reused. Every output
 +        // element is still the one `vec_dot_4` it was before, over the same
 +        // blocks, so the result is bit-identical (tests/numerics/test_qgemm.py).
 +        const ROW_TILE: usize = 16;
 +        let dst_ptr = dst.as_mut_ptr() as usize;
-+        pool.execute(|tid| {
-+            let start = tid * quads_per_thread;
++        let next = std::sync::atomic::AtomicUsize::new(0);
++        pool.execute(|_| loop {
++            let start = next.fetch_add(quads_per_range, std::sync::atomic::Ordering::Relaxed);
 +            if start >= quads_total {
 +                return;
 +            }
-+            let end = quads_total.min((tid + 1) * quads_per_thread);
++            let end = quads_total.min(start + quads_per_range);
 +            let dst_ptr = dst_ptr as *mut f32;
 +            let mut row0 = 0;
 +            while row0 < m {
@@ -2870,7 +2877,7 @@ index b5dd582..7cadf61 100644
                      lhs_row,
                  );
              }
-@@ -2491,6 +2638,113 @@ pub fn matmul<T: GgmlType>(
+@@ -2491,6 +2644,113 @@ pub fn matmul<T: GgmlType>(
      })
  }
  
