@@ -751,6 +751,11 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      # torch_c's serializer embeds three ExecuTorch schemas, which are not in
+      # the tree (issue #498).
+      - name: fetch the ExecuTorch schemas
+        run: python scripts/vendor/fetch_upstream.py --only exir
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
