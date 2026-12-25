@@ -23,6 +23,42 @@ const SHARES: usize = 4;
 /// `split_out` calls that went to the pool.
 static SPLIT_CALLS: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// Set while `decoder_layer` runs its steps back to back.
+    static HOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Floats from which a loop is split between the steps of a decoder layer,
+/// where the workers are still spinning from the step before: a hand-off then
+/// costs about a microsecond, not the tens of a sleeping worker's.
+const HOT_MIN: usize = 1024;
+
+/// Marks this thread as inside a decoder layer until dropped.
+pub(crate) struct Hot(bool);
+
+impl Hot {
+    pub(crate) fn begin() -> Self {
+        Hot(HOT.with(|h| h.replace(true)))
+    }
+}
+
+impl Drop for Hot {
+    fn drop(&mut self) {
+        HOT.with(|h| h.set(self.0));
+    }
+}
+
+/// Whether the pool's workers are expected to be awake (`Hot`).
+pub(crate) fn hot() -> bool {
+    HOT.with(|h| h.get())
+}
+
+/// The size a loop is split from: its own threshold, or `HOT_MIN` if lower
+/// while the workers are awake.
+pub(crate) fn split_from(min: usize) -> usize {
+    if hot() { min.min(HOT_MIN) } else { min }
+}
+
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("TORCHNATIVE_ROW_THREADS").as_deref(), Ok("0")))

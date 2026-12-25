@@ -59,6 +59,7 @@ mod sdpa_metal;
 mod sdpa_decode;
 mod host_alloc;
 mod host_rows;
+mod decoder_layer;
 mod skinny_gemm;
 mod extremum_index;
 mod storage;

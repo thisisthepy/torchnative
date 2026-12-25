@@ -119,6 +119,10 @@ const LANES: usize = 8;
 /// million multiply-adds (167 against 96 microseconds at 1.2 million).
 pub const DEFAULT_THREAD_MADDS: usize = 1 << 20;
 
+/// The same between the steps of a decoder layer, where the workers have not
+/// gone to sleep since the last one.
+const HOT_THREAD_MADDS: usize = 1 << 14;
+
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static THREAD_MADDS: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_MADDS);
 static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -202,18 +206,22 @@ struct Problem<'a> {
     lse: usize,
 }
 
-/// The scaled dot-product attention of `q` against `k` and `v` through this
-/// kernel, or `None` when the operands are not a shape or layout it claims,
-/// in which case the caller continues to the general path exactly as before.
-/// Every `None` is a fall-through, never an error.
-pub fn try_attend(
+/// Whether `try_attend` takes these operands: everything it asks of them, so a
+/// caller that must not be declined later can ask first.
+pub fn claims(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: f64, is_causal: bool) -> bool {
+    mask_strides(q, k, v, mask, scale, is_causal).is_some()
+}
+
+/// The checks of `try_attend`: `None` for operands it does not take, else the
+/// mask's strides with zero on every broadcast axis (`None` without a mask).
+fn mask_strides(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     mask: Option<&Tensor>,
     scale: f64,
     is_causal: bool,
-) -> Option<candle_core::Result<(Tensor, Tensor)>> {
+) -> Option<Option<[usize; 4]>> {
     // `is_causal` with a mask is upstream's error case; the general path says
     // so. `is_causal` alone is claimed: the rule becomes the mask entry.
     if !ENABLED.load(Ordering::Relaxed) || !routed() || (is_causal && mask.is_some()) || !scale.is_finite() {
@@ -237,8 +245,8 @@ pub fn try_attend(
     if qs[3] != 1 || ks[3] != 1 || vs_[3] != 1 {
         return None;
     }
-    let mask_strides = match mask {
-        None => None,
+    match mask {
+        None => Some(None),
         Some(m) => {
             let dims = m.dims();
             let st = m.layout().stride();
@@ -256,9 +264,27 @@ pub fn try_attend(
             if dims[3] != 1 && strides[3] != 1 {
                 return None;
             }
-            Some(strides)
+            Some(Some(strides))
         }
-    };
+    }
+}
+
+/// The scaled dot-product attention of `q` against `k` and `v` through this
+/// kernel, or `None` when the operands are not a shape or layout it claims,
+/// in which case the caller continues to the general path exactly as before.
+/// Every `None` is a fall-through, never an error.
+pub fn try_attend(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    is_causal: bool,
+) -> Option<candle_core::Result<(Tensor, Tensor)>> {
+    let mask_strides = mask_strides(q, k, v, mask, scale, is_causal)?;
+    let (b, h, l, d) = q.dims4().ok()?;
+    let (_, hk, s, _) = k.dims4().ok()?;
+    let (qs, ks, vs_) = (q.layout().stride(), k.layout().stride(), v.layout().stride());
 
     // The storage read guards live in this frame until the kernel has run;
     // the slices borrow them and are read only.
@@ -335,7 +361,10 @@ pub fn try_attend(
     let madds = rows.saturating_mul(s).saturating_mul(d).saturating_mul(2);
     let pool = candle_core::utils::barrier_pool();
     let participants = pool.n_workers() + 1;
-    if participants > 1 && units >= 2 && madds >= THREAD_MADDS.load(Ordering::Relaxed) {
+    let split_from = THREAD_MADDS.load(Ordering::Relaxed);
+    // Inside a decoder layer the workers are awake (`host_rows::Hot`).
+    let split_from = if crate::host_rows::hot() { split_from.min(HOT_THREAD_MADDS) } else { split_from };
+    if participants > 1 && units >= 2 && madds >= split_from {
         THREADED_CALLS.fetch_add(1, Ordering::Relaxed);
         // SAFETY of the writes inside: a range of units owns its rows of `out`
         // and `lse` and no other thread writes them; both buffers outlive
