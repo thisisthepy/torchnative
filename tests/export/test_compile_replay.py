@@ -430,6 +430,47 @@ def _gate(torch, g, u, silu_first=True):
     return s * u if silu_first else u * s
 
 
+def test_a_prompt_s_fused_rows_split_over_the_pool_keep_every_bit():
+    """Issue #572: for a prompt's rows the fused RMSNorm, `silu * up` and rotary embedding are split over the
+    thread pool. The answer equals the eager operators bit for bit, last short part and strided operand included,
+    and `_row_threads_counters` says the split happened (and that one decode row is not split)."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(11)
+
+    def rope(x, c, s):
+        h = x.shape[-1] // 2
+        return x * c + torch.cat((-x[..., h:], x[..., :h]), dim=-1) * s
+
+    def replayed(fn, first, second, kind):
+        torch._C._capture_begin(first)
+        trace = torch._C._capture_end([fn(*first)])
+        assert trace.fusion()[kind] == 1, trace.fusion()
+        torch._C._capture_replay_counters(True)
+        before = torch._C._row_threads_counters()["split_calls"]
+        (have,) = trace.replay(second)
+        assert torch._C._capture_replay_counters(True)[kind] == 1, "the fused kernel did not run"
+        assert torch.equal(have, fn(*second)), ("not bit-equal", kind, tuple(second[0].shape))
+        return torch._C._row_threads_counters()["split_calls"] - before
+
+    state = torch._C._row_threads_counters()
+    can = state["enabled"] and state["threads"] > 1
+    with torch.no_grad():
+        for rows, many in ((128, True), (131, True), (1, False)):
+            for fn, make, kind in (
+                (lambda x, w: _rms(torch, x, w), lambda: [torch.randn(1, rows, 577) * 5.0, torch.randn(577)], "fused_rms_norm"),
+                (lambda g, u: _gate(torch, g, u), lambda: [torch.randn(1, rows, 1535) * 9.0, torch.randn(1, rows, 1535)], "fused_silu_mul"),
+                (rope, lambda: [torch.randn(1, rows, 9, 64).transpose(1, 2), torch.randn(1, 1, rows, 64), torch.randn(1, 1, rows, 64)], "fused_rope"),
+            ):
+                split = replayed(fn, make(), make(), kind)
+                assert (split > 0) == (many and can), (kind, rows, split, state)
+    print("ok   compile_replay: a prompt's fused RMSNorm, silu*up and rotary embedding are split over the pool, "
+          f"bit-equal to the eager operators (threads={state['threads']}, enabled={state['enabled']})")
+
+
 def test_a_recorded_silu_times_up_replays_as_one_kernel_bit_equal_to_the_two_operators():
     """Issue #536 step 2: `silu(g)` read only by `mul(silu, u)` is one kernel, bit-equal (`torch.equal`) to the
     two eager operators for both operand orders; a silu the trace also returns, a float64 pair and grad mode

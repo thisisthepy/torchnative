@@ -57,6 +57,7 @@ mod fused_metal;
 #[cfg(target_vendor = "apple")]
 mod sdpa_metal;
 mod sdpa_decode;
+mod host_rows;
 mod skinny_gemm;
 mod extremum_index;
 mod storage;
@@ -763,6 +764,7 @@ fn _C(m: &Bound<'_, PyModule>) -> PyResult<()> {
     et_serialize::register(m)?;
     skinny_gemm::register(m)?;
     sdpa_decode::register(m)?;
+    host_rows::register(m)?;
     extremum_index::register(m)?;
     m.add_function(wrap_pyfunction!(_tensor_from_flat, m)?)?;
     m.add_function(wrap_pyfunction!(_tensor_new_from_data, m)?)?;
