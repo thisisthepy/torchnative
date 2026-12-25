@@ -337,17 +337,22 @@ pub fn try_attend(
     let participants = pool.n_workers() + 1;
     if participants > 1 && units >= 2 && madds >= THREAD_MADDS.load(Ordering::Relaxed) {
         THREADED_CALLS.fetch_add(1, Ordering::Relaxed);
-        let per = units.div_ceil(participants);
-        pool.execute(|tid| {
-            let start = tid * per;
-            if start < units {
-                // SAFETY of the writes inside: thread `tid` owns the rows of
-                // units `start..end` of `out` and `lse` and no other thread
-                // writes them; both buffers outlive `execute`, which joins
-                // every worker before it returns; nothing reads them until then.
-                dispatch(&problem, start, units.min(start + per));
-            }
-        });
+        // SAFETY of the writes inside: a range of units owns its rows of `out`
+        // and `lse` and no other thread writes them; both buffers outlive
+        // `execute`, which joins every worker before it returns; nothing reads
+        // them until then.
+        if problem.tiled {
+            // Tiles differ in cost (`tile_extent`), as cores do in speed.
+            crate::host_rows::for_units(units, |start, end| dispatch(&problem, start, end));
+        } else {
+            let per = units.div_ceil(participants);
+            pool.execute(|tid| {
+                let start = tid * per;
+                if start < units {
+                    dispatch(&problem, start, units.min(start + per));
+                }
+            });
+        }
     } else {
         dispatch(&problem, 0, units);
     }
@@ -493,6 +498,30 @@ fn units<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
     }
 }
 
+/// `mask_extent` for the rows of one tile: the keys past every row's last
+/// unmasked one are not read (issue #572). Under a causal mask that is about
+/// half of a prompt's keys. The same terms are left out as there, each `0` or
+/// `0 * v`, so with a finite cache the answer keeps its bits, and a NaN or
+/// infinity in a key this row must not see no longer reaches it. All `s` keys
+/// for a row that masks every one.
+#[inline(always)]
+fn tile_extent(p: &Problem<'_>, bi: usize, s: usize, rows: impl Iterator<Item = (usize, usize)>) -> usize {
+    let mut keep = 0;
+    for (hi, i) in rows {
+        let row = match &p.mask {
+            Some(m) if m.s[3] == 1 => {
+                let base = bi * m.s[0] + hi * m.s[1] + i * m.s[2];
+                let row = &m.data[base..base + s];
+                row.iter().rposition(|&e| e != f32::NEG_INFINITY).map_or(s, |j| j + 1)
+            }
+            None if p.causal => s.min(i + 1),
+            _ => s,
+        };
+        keep = keep.max(row);
+    }
+    keep
+}
+
 /// Row tiles `start..end`. The rows of one `(batch, key/value head)` are the
 /// `n_rep * q_len` rows of its query heads, numbered `g = r * q_len + i` for
 /// query head `kh * n_rep + r` and row `i` (contiguous in `out`); tile `u` is
@@ -527,6 +556,8 @@ fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
             let (hi, i) = at(t);
             &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i * p.q.s2..][..d]
         });
+
+        let s = tile_extent(p, bi, s, (0..n).map(at));
 
         // 1. the dot products, every row of the tile against two key rows at
         // a time, then per row in key order: `* scale + 0.0`, the mask entry

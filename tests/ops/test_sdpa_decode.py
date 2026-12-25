@@ -751,8 +751,10 @@ def test_keys_past_a_minus_inf_mask_tail_are_skipped_bit_for_bit():
     """Issue #505: a static cache's unfilled tail is masked with -inf and not
     read. A tail of -1e30 is finite, so nothing is skipped, and its weights are
     exactly 0 too: the two calls must agree bit for bit. Rows that end at
-    different keys keep the longest; a -inf in the middle skips nothing."""
-    for l, h, hk, ends in [(1, 9, 3, [70]), (1, 4, 4, [1]), (3, 6, 2, [10, 20, 15]), (40, 4, 2, [33, 7])]:
+    different keys keep the longest of their tile (issue #572: a causal prompt
+    reads about half its keys); a -inf in the middle skips nothing."""
+    for l, h, hk, ends in [(1, 9, 3, [70]), (1, 4, 4, [1]), (3, 6, 2, [10, 20, 15]), (40, 4, 2, [33, 7]),
+                             (128, 9, 3, list(range(1, 129))), (37, 4, 4, list(range(100, 137)))]:
         s, d = 144, 16
         a = _tail_case(l, h, hk, s, d, ends, 70 + l, float("-inf"))
         b = _tail_case(l, h, hk, s, d, ends, 70 + l, -1e30)

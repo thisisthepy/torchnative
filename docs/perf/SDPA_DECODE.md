@@ -93,6 +93,11 @@ Stated so a test can pin it (`tests/ops/test_sdpa_decode.py`):
   full pass (tested). A NaN or infinity stored in a skipped key or value row is not read and so
   does not reach the output, which is what `is_causal` already does for keys past the diagonal.
   When every mask entry is `-inf`, every key is read and the row answers NaN as above;
+* on the prefill path the same rule holds **per tile** (issue #572): a tile reads the keys up to
+  the last one unmasked in any of its rows, for an explicit mask and for `is_causal`. A causal
+  prompt then reads about half of its keys. The bits are the full pass's for finite cache
+  entries (tested against a `-1e30` mask, which skips nothing). The tiles then differ in cost,
+  so threads take them as they get free instead of one equal part each;
 * it is **not the general path's summation order** (that path sums the products in `gemm`'s
   blocked order and the weighted sum in a second GEMM, and on a build with Accelerate its `exp`
   is `vvexpf`), so against the general path and against upstream the agreement is a stated
