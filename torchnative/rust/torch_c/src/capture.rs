@@ -4109,6 +4109,24 @@ fn note_fallback(reason: &str) {
     }
 }
 
+/// The steps inside one kernel in the replay's profile
+/// (`_C._capture_replay_profile`): each `lap` adds the time since the one
+/// before under its own name. Reads no clock while the profile is off.
+pub(crate) struct Laps(Option<std::time::Instant>);
+
+impl Laps {
+    pub(crate) fn begin() -> Self {
+        Laps(REPLAY_PROFILE.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now))
+    }
+
+    pub(crate) fn lap(&mut self, step: &str) {
+        if let Some(started) = self.0 {
+            profile_add(step, started);
+            self.0 = Some(std::time::Instant::now());
+        }
+    }
+}
+
 fn profile_add(op: &str, started: std::time::Instant) {
     // `TORCHNATIVE_REPLAY_PROFILE_SYNC=1`: drain the Metal queue after every
     // node, so a row is the node's device time and not only its enqueue
