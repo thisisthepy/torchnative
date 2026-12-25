@@ -2415,6 +2415,9 @@ pub(crate) struct Layer {
     /// attention is a `GqaSdpa`.
     pub(crate) views: u64,
     pub(crate) grouped: bool,
+    /// The append's in-place nodes whose result something after the layer
+    /// reads, each with its receiver, which is that result.
+    pub(crate) receivers: Vec<(usize, Ref)>,
 }
 
 impl Layer {
@@ -3513,8 +3516,17 @@ fn match_layer(
         return Err("its last sum is not its last node".to_owned());
     }
     let inside = |node: usize| members.binary_search(&node).is_ok();
+    // The length and the caches as the append's in-place nodes hand them on: a
+    // prompt that starts a cache returns them. A reader between the layer's
+    // nodes is refused below, since a write reaches what it reads.
+    let mut receivers = Vec::new();
+    let in_place = [(append_node - 2, append.length), (append_node - 1, append.key.0), (append_node, append.value.0)];
     for &member in &members[..members.len() - 1] {
         if returned[member] || consumers[member].iter().any(|&c| !inside(c)) {
+            if let Some(&receiver) = in_place.iter().find(|(node, _)| *node == member) {
+                receivers.push(receiver);
+                continue;
+            }
             return Err(format!("node {member} ({}) is read outside the layer", nodes[member].op));
         }
     }
@@ -3555,6 +3567,7 @@ fn match_layer(
         head_dim,
         views,
         grouped,
+        receivers,
     };
     Ok(Some((members, layer)))
 }
@@ -4750,6 +4763,9 @@ impl PyCaptureTrace {
                             profile_add("fused.decoder_layer", started);
                         }
                         env.nodes[index] = vec![out];
+                        for &(node, receiver) in &layer.receivers {
+                            env.nodes[node] = vec![env.get(py, receiver)?.unbind()];
+                        }
                     }
                     // Its nodes one by one, each as it is issued without the layer.
                     None => {
