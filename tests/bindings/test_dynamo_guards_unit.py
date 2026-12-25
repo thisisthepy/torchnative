@@ -693,8 +693,26 @@ def run_plan_tests():
     assert hasattr(torch._C, "_GuardPlan"), "this shim has no _GuardPlan"
 
     class Box:
-        def go(self):
+        def go(self, n=5):
             return 1
+
+    class LongDict(dict):
+        def __len__(self):
+            return 9
+
+    def closed(value):
+        return lambda: value
+
+    class Sized:
+        size = 4
+
+    class OtherSize:
+        size = 5
+
+    def other_default(self, n=6):
+        return 1
+
+    other_default.__code__ = Box.go.__code__
 
     def build():
         root = gm.RootGuardManager()
@@ -719,13 +737,25 @@ def run_plan_tests():
         m_t2 = root.dict_getitem_manager("t2", "L['t2']", None, GM)
         gm.install_no_tensor_aliasing_guard([m_t1, m_t2], ["t1", "t2"], ["no alias"], None)
         m_len = root.dict_getitem_manager("seq", "L['seq']", None, GM)
-        m_len.add_length_check_guard(2, ["len(L['seq']) == 2"], None)  # a leaf the plan hands back to Python
+        m_len.add_length_check_guard(2, ["len(L['seq']) == 2"], None)
+        m_len.add_lambda_guard(lambda v: v[0] == 1, ["L['seq'][0] == 1"], None)  # a leaf the plan hands back to Python
         m_len.list_getitem_manager(1, "L['seq'][1]", None, GM).add_equals_match_guard(2, [], None)
         m_tup = root.dict_getitem_manager("tup", "L['tup']", None, GM)
         m_tup.tuple_getitem_manager(1, "L['tup'][1]", None, GM).add_equals_match_guard("b", [], None)
         for name in ("fn", "method"):   # a function's code, and the function's behind a bound method
             m_fn = root.dict_getitem_manager(name, f"L['{name}']", None, GM)
             m_fn.code_manager(f"L['{name}'].__code__", None, GM).add_id_match_guard(id(Box.go.__code__), [], None)
+        for name in ("fn", "method"):
+            m_fn = root.framelocals_manager((name, 0), f"L['{name}']", None, GM)
+            m_def = m_fn.func_defaults_manager(f"L['{name}'].__defaults__", None, GM)
+            m_def.add_length_check_guard(1, [], None)
+            m_def.getitem_manager(0, f"L['{name}'].__defaults__[0]", None, GM).add_equals_match_guard(5, [], None)
+        m_cl = root.dict_getitem_manager("closed", "L['closed']", None, GM).closure_manager("c", None, GM)
+        m_cl.add_length_check_guard(1, [], None)
+        m_sub = root.dict_getitem_manager("sub", "L['sub']", None, GM)
+        m_sub.add_dict_length_check_guard(1, [], None)
+        m_td = root.dict_getitem_manager("cls", "L['cls']", None, GM).type_dict_manager("cls.__dict__", None, GM)
+        m_td.dict_getitem_manager("size", "cls.__dict__['size']", None, GM).add_equals_match_guard(4, [], None)
         m_ty = m_b.type_manager("type(L['b'])", None, GM)
         m_ty.add_id_match_guard(id(Box), [], None)
         m_ty.type_mro_manager("type(L['b']).__mro__", None, GM).tuple_getitem_manager(
@@ -737,7 +767,8 @@ def run_plan_tests():
         box.flag = True
         f = {"x": torch.randn(2, 3), "n": 7, "b": box, "none": None,
              "d": {"alpha": 10, "beta": 20}, "t1": torch.randn(1), "t2": torch.randn(1), "seq": [1, 2],
-             "tup": ("a", "b"), "fn": Box.go, "method": box.go}
+             "tup": ("a", "b"), "fn": Box.go, "method": box.go,
+             "closed": closed(1), "sub": LongDict(a=1), "cls": Sized}
         f.update(changes)
         return f
 
@@ -760,7 +791,16 @@ def run_plan_tests():
             ("another value second in the guarded dictionary", frame(d={"alpha": 10, "beta": 21}), False),
             ("the guarded dictionary one longer", frame(d={"alpha": 10, "beta": 20, "c": 1}), False),
             ("two names for one tensor", frame(t1=shared, t2=shared), False),
-            ("the Python-held leaf fails", frame(seq=[1, 2, 3]), False),
+            ("the Python-held leaf fails", frame(seq=[0, 2]), False),
+            ("the sequence one longer", frame(seq=[1, 2, 3]), False),
+            ("no length at all", frame(seq=3), False),
+            ("another default argument", frame(fn=other_default), False),
+            ("no closure", frame(closed=Box.go), False),
+            ("the dictionary one longer than recorded", frame(sub=LongDict(a=1, b=2)), False),
+            ("a list where the sized dictionary was", frame(sub=[1]), False),
+            ("another class with another attribute", frame(cls=OtherSize), False),
+            ("the first class again", frame(cls=Sized), True),
+            ("not a class", frame(cls=3), False),
             ("another item second in the list", frame(seq=[1, 3]), False),
             ("a tuple where the list was", frame(seq=(1, 2)), False),
             ("another item second in the tuple", frame(tup=("a", "c")), False),
@@ -788,10 +828,15 @@ def run_plan_tests():
     # The accessors above are the plan's own: none is handed back to Python.
     listed = []
     dg._plan_ops(plan_root, listed, {})
-    assert {23, 24, 25, 26} <= {op[0] for op in listed} and 29 not in {op[0] for op in listed}, listed
+    assert {23, 24, 25, 26, 37, 38, 39, 40, 41} <= {op[0] for op in listed} and 29 not in {op[0] for op in listed}, listed
     for (name, _, want), w, p in zip(cases(), walk, planned):
         assert w[0] is want, (name, "the walk", w)
         assert p == w, (name, "plan", p, "walk", w)  # the verdict and the failure count
+    # A class keeps its dictionary: what the plan remembers of it still sees an edit.
+    assert plan_root.check(frame()) is True
+    Sized.size = 5
+    assert plan_root.check(frame()) is False, "an edit of the class was not seen"
+    Sized.size = 4
     # A relational guard the plan asked is met as new by the fallback walk, and by the next call.
     assert plan_root.check(frame()) is True and plan_root.check(frame()) is True
 

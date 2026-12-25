@@ -111,8 +111,12 @@ def install(C, put=None) -> None:
     _set(C, "_mtia_getDeviceCount", lambda: 0, "_mtia_getDeviceCount")
 
     # 6. Thread count query
+    # Read once: the count of cores that are online can change on a phone, which
+    # would fail every compiled frame's guards, and asking costs 57 us there.
+    count = os.cpu_count() or 1
+
     def get_num_threads():
-        return os.cpu_count() or 1
+        return count
 
     get_num_threads.__name__ = get_num_threads.__qualname__ = "get_num_threads"
     _set(C, "get_num_threads", get_num_threads, "get_num_threads")

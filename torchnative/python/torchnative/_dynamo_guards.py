@@ -54,7 +54,20 @@ class GlobalStateGuard:
         return d
 
     def check(self):
-        return self._st == self._snapshot()
+        """`self._st == self._snapshot()`, which every call of a compiled frame asks, without the dictionary."""
+        import torch
+        st = self._st
+        try:
+            return (st["grad_mode"] == torch.is_grad_enabled()
+                    and st["torch_function"] == torch._C._is_torch_function_enabled()
+                    and st["deterministic"] == torch.are_deterministic_algorithms_enabled()
+                    and st["warn_only"] == torch.is_deterministic_algorithms_warn_only_enabled()
+                    and st["num_threads"] == torch.get_num_threads()
+                    and st["default_dtype"] == torch.get_default_dtype()
+                    and st["autocast"] == (torch.is_autocast_enabled("cpu"), torch.get_autocast_dtype("cpu"),
+                                           torch.is_autocast_cache_enabled()))
+        except NotImplementedError:  # a getter this shim lacks reads as None in the snapshot
+            return st == self._snapshot()
 
     def reason(self):
         cur = self._snapshot()
@@ -807,7 +820,7 @@ _PLAN_AFTER = 3
 def _plan_ops(mgr, ops, sets):
     """`mgr`'s subtree as `torch._C._GuardPlan` operations, in the order `_check` walks it.
 
-    Seven kinds of leaf and eight kinds of accessor are spelled out (a pointer
+    Nine kinds of leaf and thirteen kinds of accessor are spelled out (a pointer
     comparison, a lookup or a field each), and so is a dictionary manager's
     walk over its keyed managers (`_plan_manager`); every other object is
     handed over as its own bound method, so the plan asks it the question the
@@ -837,6 +850,10 @@ def _plan_ops(mgr, ops, sets):
             ops.append((9,))
         elif t is NO_TENSOR_ALIASING:
             ops.append((10, sets.setdefault(id(g), len(sets))))
+        elif t is LENGTH_CHECK and type(g._n) is int:
+            ops.append((37, g._n))
+        elif t is DICT_LENGTH and type(g._n) is int:
+            ops.append((38, g._n))
         else:
             ops.append((11, g.check_nopybind))
     for a in mgr._acc:
@@ -857,6 +874,14 @@ def _plan_ops(mgr, ops, sets):
             ops.append((22, "__mro__"))
         elif t is CodeGuardAccessor:
             ops.append((26,))
+        elif t is GetItemGuardAccessor or t is FrameLocalsGuardAccessor:
+            ops.append((39, a._key))
+        elif t is FuncDefaultsGuardAccessor:
+            ops.append((40, "__defaults__"))
+        elif t is ClosureGuardAccessor:
+            ops.append((40, "__closure__"))
+        elif t is TypeDictGuardAccessor:
+            ops.append((41, a.get))
         else:
             ops.append((29, a.get))
         _plan_manager(a._mgr, ops, sets)
