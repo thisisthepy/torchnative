@@ -16,7 +16,7 @@ use std::sync::Arc;
 use candle_core::quantized::QTensor;
 use candle_core::{CpuStorage, DType, InplaceOp1, Layout, Tensor};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList, PyModule, PyTuple};
+use pyo3::types::{PyBytes, PyList, PyModule, PyTuple, PyType};
 use pyo3::IntoPyObjectExt;
 
 use crate::device::PyDevice;
@@ -2739,10 +2739,47 @@ pub fn promote_now(py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
         None => return Ok(value),
     };
     let bound = value.bind(py);
-    if bound.get_type().is(&py.get_type::<PyTensorBase>()) {
-        return Ok(cls.bind(py).call1((bound,))?.unbind());
+    let base = py.get_type::<PyTensorBase>();
+    if bound.get_type().is(&base) {
+        return rewrap(py, &base, cls.bind(py), bound);
     }
     Ok(value)
+}
+
+/// `cls(value)` for the registered class and a bare `TensorBase`, by calling
+/// `TensorBase`'s own `tp_new` with the subtype (issue #562).
+///
+/// `cls(value)` runs the Python `Tensor.__new__` that `bootstrap.py` installs,
+/// whose answer for this one form is `TensorBase.__new__(cls, value)`: the same
+/// allocation by the same constructor, reached through two Python-level calls
+/// for every operator result. `Tensor` defines no `__init__`.
+fn rewrap(
+    py: Python<'_>,
+    base: &Bound<'_, PyType>,
+    cls: &Bound<'_, PyAny>,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    // Registered once (`set_tensor_class`), so asked once.
+    static NATIVE_NEW: std::sync::OnceLock<Option<pyo3::ffi::newfunc>> = std::sync::OnceLock::new();
+    let native = *NATIVE_NEW.get_or_init(|| {
+        let derived = cls.cast::<PyType>().is_ok_and(|c| c.is_subclass(base).unwrap_or(false));
+        // SAFETY: `base` is a heap type, and its `Py_tp_new` slot is a `newfunc` or null.
+        derived.then(|| unsafe {
+            let slot = pyo3::ffi::PyType_GetSlot(base.as_type_ptr(), pyo3::ffi::Py_tp_new);
+            std::mem::transmute::<*mut std::ffi::c_void, Option<pyo3::ffi::newfunc>>(slot)
+        })
+        .flatten()
+    });
+    let (Some(new), Ok(subtype)) = (native, cls.cast::<PyType>()) else {
+        return Ok(cls.call1((value,))?.unbind());
+    };
+    let args = PyTuple::new(py, [value])?;
+    // SAFETY: `subtype` derives from `base`, whose `tp_new` allocates through
+    // the subtype it is given; it returns a new reference, or null with an error set.
+    unsafe {
+        Bound::from_owned_ptr_or_err(py, new(subtype.as_type_ptr(), args.as_ptr(), std::ptr::null_mut()))
+    }
+    .map(Bound::unbind)
 }
 
 /// The name `set_`'s dtype-mismatch message uses -- **a fourth spelling of the

@@ -147,6 +147,7 @@ SUITES = {
     "bindings/test_isnan.py": BOTH,
     "bindings/test_jit_types.py": BOTH,
     "bindings/test_known_divergences.py": BOTH,
+    "bindings/test_native_rewrap.py": BOTH,
     # Issues #306, #380: packets with no `default` overload resolve by kind.
     "bindings/test_packet_overload.py": BOTH,
     "bindings/test_setitem.py": BOTH,
