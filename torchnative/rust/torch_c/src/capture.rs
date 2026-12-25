@@ -3418,20 +3418,22 @@ fn match_layer(
     if node.kwargs.iter().any(|(name, _)| !matches!(name.as_str(), "dropout_p" | "is_causal" | "attn_mask" | "scale")) || node.args.len() > 5 {
         return Err("the attention has an argument the kernel does not know".to_owned());
     }
-    let literal = |a: Option<&Arg>| match a {
-        None => Ok(None),
-        Some(Arg::Literal(v)) if v.is_none(py) => Ok(None),
-        Some(Arg::Literal(v)) => Ok(Some(v)),
-        Some(_) => Err("the attention has a computed option".to_owned()),
-    };
-    let unread = |_| "the attention has an option that is not a number".to_owned();
-    let dropout = literal(arg_at(node, 3, "dropout_p"))?.map(|v| v.bind(py).extract::<f64>()).transpose().map_err(unread)?;
-    let is_causal = literal(arg_at(node, 4, "is_causal"))?.map(|v| v.bind(py).extract::<bool>()).transpose().map_err(unread)?;
+    fn literal<'a, 'py>(py: Python<'py>, a: Option<&'a Arg>) -> Result<Option<&'a Bound<'py, PyAny>>, String> {
+        match a {
+            None => Ok(None),
+            Some(Arg::Literal(v)) if v.is_none(py) => Ok(None),
+            Some(Arg::Literal(v)) => Ok(Some(v.bind(py))),
+            Some(_) => Err("the attention has a computed option".to_owned()),
+        }
+    }
+    let unread = |_: PyErr| "the attention has an option that is not a number".to_owned();
+    let dropout = literal(py, arg_at(node, 3, "dropout_p"))?.map(|v| v.extract::<f64>()).transpose().map_err(unread)?;
+    let is_causal = literal(py, arg_at(node, 4, "is_causal"))?.map(|v| v.extract::<bool>()).transpose().map_err(unread)?;
     let named = |name: &str| node.kwargs.iter().find(|(n, _)| n == name).map(|(_, a)| a);
-    let scale = literal(named("scale"))?.map(|v| v.bind(py).extract::<f64>()).transpose().map_err(unread)?;
+    let scale = literal(py, named("scale"))?.map(|v| v.extract::<f64>()).transpose().map_err(unread)?;
     let mask = match named("attn_mask") {
         Some(Arg::Value(r)) => Some(*r),
-        other => literal(other)?.map_or(Ok(None), |_| Err("the attention's mask is not a tensor".to_owned()))?,
+        other => literal(py, other)?.map_or(Ok(None), |_| Err("the attention's mask is not a tensor".to_owned()))?,
     };
     if dropout.is_some_and(|p| p != 0.0) {
         return Err("the attention has dropout".to_owned());

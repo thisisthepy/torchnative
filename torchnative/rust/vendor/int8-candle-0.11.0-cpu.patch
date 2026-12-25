@@ -2557,7 +2557,7 @@ index 0000000..586c5db
 +    }
 +}
 diff --git a/src/quantized/k_quants.rs b/src/quantized/k_quants.rs
-index b5dd582..e7d8f8a 100644
+index b5dd582..18e18cd 100644
 --- a/src/quantized/k_quants.rs
 +++ b/src/quantized/k_quants.rs
 @@ -1,6 +1,6 @@
@@ -2783,7 +2783,7 @@ index b5dd582..e7d8f8a 100644
  
      LHS_SCRATCH.with(|cell| -> Result<()> {
          let mut scratch = cell.borrow_mut();
-@@ -2413,76 +2529,141 @@ pub fn matmul<T: GgmlType>(
+@@ -2413,76 +2529,143 @@ pub fn matmul<T: GgmlType>(
          let lhs_b: &mut [T::VecDotType] = unsafe {
              std::slice::from_raw_parts_mut(
                  scratch.as_mut_ptr() as *mut T::VecDotType,
@@ -2867,8 +2867,10 @@ index b5dd582..e7d8f8a 100644
 +        }
 +        // Several ranges per thread, taken as threads get free, because a
 +        // phone's cores differ in speed and equal parts wait for the slowest
-+        // (issue #572). One each for a product that is over in microseconds.
-+        let shares = if m * n * k < 1 << 19 { 1 } else { 4 };
++        // (issue #572). One row's product too: a worker that woke on a phone's
++        // small core would hold up the others for its whole equal part. One
++        // each only where a range would be over in a fraction of a microsecond.
++        let shares = if m * n * k < 1 << 16 { 1 } else { 4 };
 +        let quads_per_range = quads_total.div_ceil(n_total * shares).max(1);
 +        let lhs_b: &[T::VecDotType] = lhs_b;
 +
@@ -2970,7 +2972,7 @@ index b5dd582..e7d8f8a 100644
                      lhs_row,
                  );
              }
-@@ -2491,6 +2672,159 @@ pub fn matmul<T: GgmlType>(
+@@ -2491,6 +2674,159 @@ pub fn matmul<T: GgmlType>(
      })
  }
  
