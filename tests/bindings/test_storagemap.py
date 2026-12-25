@@ -56,7 +56,7 @@ def _child_memory(path):
     before = _charged()
     storage = torch.UntypedStorage.from_file(path, False, _SIZE)
     part = storage[100 * _MB : 101 * _MB]
-    values = torch.tensor([], dtype=torch.uint8).set_(part)
+    values = torch.tensor([], dtype=torch.uint8).set_(part, 0, (_MB,), (1,))
     assert values.shape == (_MB,) and bytes(values[:256].tolist()) == bytes(range(256))
     assert sum(storage[at] for at in range(0, _SIZE, _MB)) == 0  # a page in each megabyte
     grown = _charged() - before
