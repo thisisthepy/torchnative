@@ -6,7 +6,13 @@
 //! SmolLM2-135M took 51,513 faults, 200 MB zeroed by the kernel and then
 //! overwritten. Here a freed buffer of `MIN` bytes or more goes to a short list,
 //! at most `CAP` bytes in all, and the next request of its size class takes it
-//! from there. Smaller requests go straight to the system allocator.
+//! from there.
+//!
+//! Requests of `SMALL` bytes or less are kept too, each size class on a list of
+//! its own of at most `SMALL_BYTES`: a token of the same model makes thousands
+//! of shapes, strides and tensor headers, and Android's allocator, which checks
+//! and quarantines every block, took 9% of the token. What lies between goes
+//! straight to the system allocator.
 //!
 //! It is the crate's allocator on Android only; elsewhere the C library already
 //! keeps such buffers.
@@ -19,6 +25,61 @@ const MIN: usize = 64 * 1024;
 /// The largest buffer kept, and the most bytes kept.
 const CAP: usize = 16 * 1024 * 1024;
 const SLOTS: usize = 32;
+
+const SMALL: usize = 1024;
+/// The bytes kept of one small size class: all of them, at most 1 MB.
+const SMALL_BYTES: usize = 16 * 1024;
+
+/// Free blocks of one small class, linked through their first word.
+struct Small {
+    held: AtomicBool,
+    /// The first block and how many there are.
+    list: UnsafeCell<(*mut u8, usize)>,
+}
+
+impl Small {
+    /// As `Reusing::with`.
+    fn with<R>(&self, f: impl FnOnce(&mut (*mut u8, usize)) -> R) -> Option<R> {
+        if self.held.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: `held` was clear, so this thread alone has the list.
+        let out = f(unsafe { &mut *self.list.get() });
+        self.held.store(false, Ordering::Release);
+        Some(out)
+    }
+
+    fn take(&self) -> Option<*mut u8> {
+        self.with(|(first, len)| {
+            if *len == 0 {
+                return None;
+            }
+            let at = *first;
+            // SAFETY: a listed block is free, 16-aligned and at least 16 bytes;
+            // `keep` wrote its first word.
+            *first = unsafe { at.cast::<*mut u8>().read() };
+            *len -= 1;
+            Some(at)
+        })
+        .flatten()
+    }
+
+    /// Whether the list took the block, which holds `size` bytes.
+    fn keep(&self, at: *mut u8, size: usize) -> bool {
+        self.with(|(first, len)| {
+            if (*len + 1) * size > SMALL_BYTES {
+                return false;
+            }
+            // SAFETY: the block is being freed, and is 16-aligned and at least
+            // 16 bytes (`rounded`).
+            unsafe { at.cast::<*mut u8>().write(*first) };
+            *first = at;
+            *len += 1;
+            true
+        })
+        .unwrap_or(false)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Kept {
@@ -35,9 +96,11 @@ struct List {
 pub struct Reusing {
     held: AtomicBool,
     list: UnsafeCell<List>,
+    /// Class `i` holds blocks of `16 * (i + 1)` bytes.
+    small: [Small; SMALL / 16],
 }
 
-// SAFETY: `list` is touched only by the thread that set `held` (`with`).
+// SAFETY: a list is touched only by the thread that set its `held` (`with`).
 unsafe impl Sync for Reusing {}
 
 /// The size a request is served with: a multiple of an eighth of its leading
@@ -50,6 +113,9 @@ fn class(size: usize) -> usize {
 
 /// The layout to ask the system for, or `None` for a request not handled here.
 fn rounded(layout: Layout) -> Option<Layout> {
+    if layout.size() <= SMALL && layout.align() <= 16 {
+        return Layout::from_size_align(layout.size().next_multiple_of(16), 16).ok();
+    }
     if layout.size() < MIN || layout.size() > CAP || layout.align() > 16 {
         return None;
     }
@@ -62,6 +128,8 @@ impl Reusing {
         Self {
             held: AtomicBool::new(false),
             list: UnsafeCell::new(List { kept: [none; SLOTS], len: 0, bytes: 0 }),
+            small: [const { Small { held: AtomicBool::new(false), list: UnsafeCell::new((std::ptr::null_mut(), 0)) } };
+                SMALL / 16],
         }
     }
 
@@ -78,6 +146,9 @@ impl Reusing {
     }
 
     fn take(&self, size: usize) -> Option<*mut u8> {
+        if size <= SMALL {
+            return self.small[size / 16 - 1].take();
+        }
         self.with(|list| {
             let i = (0..list.len).rev().find(|&i| list.kept[i].size == size)?;
             let found = list.kept[i];
@@ -113,6 +184,12 @@ unsafe impl GlobalAlloc for Reusing {
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         let Some(real) = rounded(layout) else { return unsafe { System.dealloc(at, layout) } };
         let size = real.size();
+        if size <= SMALL {
+            if !self.small[size / 16 - 1].keep(at, size) {
+                unsafe { System.dealloc(at, real) };
+            }
+            return;
+        }
         // Make room by letting the oldest go, so that the list follows the
         // sizes in use.
         let mut old = [Kept { at: std::ptr::null_mut(), size: 0 }; SLOTS];
@@ -196,23 +273,58 @@ mod tests {
         }
     }
 
+    fn empty_small(a: &Reusing) -> usize {
+        let mut bytes = 0;
+        for (i, class) in a.small.iter().enumerate() {
+            while let Some(p) = class.take() {
+                bytes += 16 * (i + 1);
+                unsafe { System.dealloc(p, Layout::from_size_align_unchecked(16 * (i + 1), 16)) };
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn small_blocks_come_back_apart_zeroed_when_asked_and_within_their_cap() {
+        let a = Reusing::new();
+        for size in 1..=SMALL {
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            unsafe {
+                let mut seen: Vec<_> = (0..40).map(|_| a.alloc(layout)).collect();
+                seen.iter().for_each(|p| p.write_bytes(7, size));
+                seen.iter().for_each(|&p| a.dealloc(p, layout));
+                let again: Vec<_> = (0..40).map(|_| a.alloc_zeroed(layout)).collect();
+                assert!(again.iter().any(|p| seen.contains(p)), "nothing of {size} bytes was reused");
+                assert!(again.iter().all(|&p| std::slice::from_raw_parts(p, size).iter().all(|&b| b == 0)));
+                seen.clone_from(&again);
+                seen.sort();
+                assert!(seen.windows(2).all(|w| w[1] as usize - w[0] as usize >= size), "{size}: two blocks overlap");
+                again.into_iter().for_each(|p| a.dealloc(p, layout));
+            }
+        }
+        let bytes = empty_small(&a);
+        assert!(bytes > 0 && bytes <= SMALL / 16 * SMALL_BYTES, "{bytes}");
+    }
+
     #[test]
     fn a_growing_vector_keeps_its_bytes_across_every_size() {
         let a = Reusing::new();
-        let mut size = 1000;
+        let mut size = 1;
         unsafe {
             let mut p = a.alloc(Layout::from_size_align(size, 8).unwrap());
             (0..size).for_each(|i| p.add(i).write(i as u8));
             while size < 2 * CAP {
-                let next = size * 3 / 2;
+                let next = size * 3 / 2 + 1;
                 p = a.realloc(p, Layout::from_size_align(size, 8).unwrap(), next);
-                assert!((0..1000).all(|i| p.add(i).read() == i as u8), "{size} -> {next}");
+                assert!((0..size.min(1000)).all(|i| p.add(i).read() == i as u8), "{size} -> {next}");
+                (size..next.min(1000)).for_each(|i| p.add(i).write(i as u8));
                 size = next;
             }
             p = a.realloc(p, Layout::from_size_align(size, 8).unwrap(), 1000);
             assert!((0..1000).all(|i| p.add(i).read() == i as u8));
             a.dealloc(p, Layout::from_size_align(1000, 8).unwrap());
         }
+        empty_small(&a);
         a.with(|l| (0..l.len).for_each(|i| unsafe { System.dealloc(l.kept[i].at, Layout::from_size_align_unchecked(l.kept[i].size, 16)) }));
     }
 
@@ -224,7 +336,7 @@ mod tests {
                 let a = &a;
                 s.spawn(move || {
                     for i in 0..2000usize {
-                        let layout = Layout::from_size_align(MIN + (i % 5) * 20_000, 8).unwrap();
+                        let layout = Layout::from_size_align([MIN, 90_000, 24, 200, 1000][i % 5], 8).unwrap();
                         unsafe {
                             let p = a.alloc(layout);
                             p.write(id);
@@ -237,6 +349,7 @@ mod tests {
                 });
             }
         });
+        empty_small(&a);
         a.with(|l| (0..l.len).for_each(|i| unsafe { System.dealloc(l.kept[i].at, Layout::from_size_align_unchecked(l.kept[i].size, 16)) }));
     }
 }
