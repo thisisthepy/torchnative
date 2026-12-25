@@ -14870,6 +14870,10 @@ fn compare_common(op: &str, tensor: &Tensor, floating: bool, tag: TorchDType) ->
             let cast = tensor.to_dtype(storage).map_err(|e| candle_err(op, e))?;
             return widen_f64(&cast).map_err(|e| candle_err(op, e));
         }
+        // `f32` is compared as it is, for the reason given above for devices.
+        if tensor.dtype() == candle_core::DType::F32 {
+            return Ok(tensor.clone());
+        }
         return widen_f64(tensor).map_err(|e| candle_err(op, e));
     }
     tensor
@@ -14972,7 +14976,8 @@ fn compare_scalar(
         // representable value, so comparing the two in `f64` afterwards gives
         // the comparison dtype's booleans.
         let ctag = if lhs.tag().is_floating_point() { lhs.tag() } else { default_float() };
-        host_const(float_narrower(ctag)(other.as_f64()), &[], left.device())
+        // `left` is in `f32` or `f64` here, and the narrowed scalar is exact in both.
+        host_const(float_narrower(ctag)(other.as_f64()), &[left.dtype()], left.device())
     } else {
         host_const(wrap_unsigned_scalar(other.as_i64(), lhs.tag()), &[], left.device())
     }
@@ -24222,27 +24227,6 @@ fn order_lane<K: Copy>(
     lt: impl Fn(K, K) -> bool,
     cmp: impl Fn(K, K) -> std::cmp::Ordering,
 ) {
-    use crate::{libcxx_sort, libstdcxx_sort, msvc_sort};
-    let (sort, partial_sort, nth_element): (
-        fn(&mut [(K, usize)], &mut dyn FnMut(&(K, usize), &(K, usize)) -> bool),
-        fn(&mut [(K, usize)], usize, &mut dyn FnMut(&(K, usize), &(K, usize)) -> bool),
-        fn(&mut [(K, usize)], usize, &mut dyn FnMut(&(K, usize), &(K, usize)) -> bool),
-    ) = match UPSTREAMS_STD {
-        Some(StdRuntime::Libstdcxx) => (
-            libstdcxx_sort::sort,
-            libstdcxx_sort::partial_sort,
-            libstdcxx_sort::nth_element,
-        ),
-        Some(StdRuntime::Msvc) => (
-            msvc_sort::sort,
-            msvc_sort::partial_sort,
-            msvc_sort::nth_element,
-        ),
-        // `None` never reaches here: `Stable` is chosen instead.
-        Some(StdRuntime::Libcxx) | None => {
-            (libcxx_sort::sort, libcxx_sort::partial_sort, libcxx_sort::nth_element)
-        }
-    };
     let n = order.len();
     if algo == OrderAlgo::Stable {
         order.sort_by(|&a, &b| if desc { cmp(at(b), at(a)) } else { cmp(at(a), at(b)) });
@@ -24251,35 +24235,95 @@ fn order_lane<K: Copy>(
     // upstream's `KeyValueCompAsc` / `KeyValueCompDesc` and topk's two lambdas:
     // NaN is greatest, and the comparator reads the value only.
     let mut pairs: Vec<(K, usize)> = (0..n).map(|j| (at(j), j)).collect();
-    let mut asc = |a: &(K, usize), b: &(K, usize)| (!isnan(a.0) && isnan(b.0)) || lt(a.0, b.0);
-    let mut dsc = |a: &(K, usize), b: &(K, usize)| (isnan(a.0) && !isnan(b.0)) || lt(b.0, a.0);
-    let comp: &mut dyn FnMut(&(K, usize), &(K, usize)) -> bool =
-        if desc { &mut dsc } else { &mut asc };
-    match algo {
-        OrderAlgo::UnstableSort => sort(&mut pairs, comp),
-        OrderAlgo::TopK { sorted } => {
-            if keep > 0 && n > 0 {
-                if keep * 64 <= n {
-                    partial_sort(&mut pairs, keep, comp);
-                } else {
-                    nth_element(&mut pairs, keep - 1, comp);
-                    if sorted {
-                        sort(&mut pairs[..keep - 1], comp);
-                    }
-                }
-            }
-        }
-        OrderAlgo::Stable => unreachable!("handled above"),
+    if desc {
+        by_upstreams_std(&mut pairs, keep, algo, &mut |a, b| (isnan(a.0) && !isnan(b.0)) || lt(b.0, a.0));
+    } else {
+        by_upstreams_std(&mut pairs, keep, algo, &mut |a, b| (!isnan(a.0) && isnan(b.0)) || lt(a.0, b.0));
     }
     for (slot, p) in pairs.iter().enumerate() {
         order[slot] = p.1;
     }
 }
 
+/// The unstable algorithms of `OrderAlgo`, by this target's runtime
+/// (`UPSTREAMS_STD`). A target without one never comes here: `Stable` is
+/// chosen instead.
+fn by_upstreams_std<T: Copy, C: FnMut(&T, &T) -> bool>(
+    pairs: &mut [T],
+    keep: usize,
+    algo: OrderAlgo,
+    less: &mut C,
+) {
+    use crate::{libcxx_sort, libstdcxx_sort, msvc_sort};
+    macro_rules! run {
+        ($std:ident) => {
+            match algo {
+                OrderAlgo::UnstableSort => $std::sort(pairs, less),
+                OrderAlgo::TopK { .. } if keep == 0 || pairs.is_empty() => {}
+                OrderAlgo::TopK { .. } if keep * 64 <= pairs.len() => {
+                    $std::partial_sort(pairs, keep, less)
+                }
+                OrderAlgo::TopK { sorted } => {
+                    $std::nth_element(pairs, keep - 1, less);
+                    if sorted {
+                        $std::sort(&mut pairs[..keep - 1], less);
+                    }
+                }
+                OrderAlgo::Stable => unreachable!("handled by the callers"),
+            }
+        };
+    }
+    match UPSTREAMS_STD {
+        Some(StdRuntime::Libstdcxx) => run!(libstdcxx_sort),
+        Some(StdRuntime::Msvc) => run!(msvc_sort),
+        Some(StdRuntime::Libcxx) | None => run!(libcxx_sort),
+    }
+}
+
+/// An integer that compares as torch orders the float: NaN is the greatest and
+/// equal to every NaN, and the two zeros are equal.
+fn order_key(v: f32) -> i32 {
+    if v.is_nan() {
+        return i32::MAX;
+    }
+    let bits = (v + 0.0).to_bits() as i32; // -0.0 + 0.0 is 0.0
+    bits ^ (((bits >> 31) as u32) >> 1) as i32
+}
+
+/// `order_lane` for a lane of `f32`: `pairs` is left holding (key, index),
+/// best first, at least `keep` of them valid.
+///
+/// The algorithms are the same and get the same answer to every comparison, so
+/// they leave the same order, ties included. What differs is the cost: a pair
+/// is 8 bytes and a comparison is one of integers. Sampling sorts the whole
+/// vocabulary for each token (#505).
+fn order_f32_lane(
+    pairs: &mut Vec<(i32, u32)>,
+    lane: impl Iterator<Item = f32>,
+    desc: bool,
+    keep: usize,
+    algo: OrderAlgo,
+) {
+    pairs.clear();
+    // `!` turns the order round and keeps equal keys equal.
+    let turn = if desc { -1 } else { 0 };
+    pairs.extend(lane.enumerate().map(|(j, v)| (order_key(v) ^ turn, j as u32)));
+    if algo == OrderAlgo::Stable {
+        pairs.sort_by_key(|p| p.0);
+    } else {
+        by_upstreams_std(pairs, keep, algo, &mut |a: &(i32, u32), b: &(i32, u32)| a.0 < b.0);
+    }
+}
+
+enum OrderedValues {
+    Wide(Flat),
+    Single(Vec<f32>),
+}
+
 /// The (values, indices) result `sort` and `topk` share, in the layout
 /// upstream produces.
 struct Ordered {
-    values: Flat,
+    values: OrderedValues,
     indices: Vec<i64>,
     dims: Vec<usize>,
 }
@@ -24324,6 +24368,9 @@ fn order_along(
     };
     let keep = keep.unwrap_or(n);
 
+    if input.tensor()?.dtype() == candle_core::DType::F32 && n <= u32::MAX as usize {
+        return order_f32_along(op, input.tensor()?, (outer, n, inner), dim, descending, keep, algo);
+    }
     let source = read_flat(op, input.tensor()?, input.tag())?;
     let mut values = source.empty_like(outer * keep * inner);
     let mut indices = vec![0i64; outer * keep * inner];
@@ -24390,6 +24437,22 @@ fn order_along(
             }
         }
     };
+    share_lanes(lanes, n, run_lanes);
+
+    let mut out_dims = dims;
+    if !out_dims.is_empty() {
+        out_dims[dim] = keep;
+    }
+    Ok(Ordered {
+        values: OrderedValues::Wide(values),
+        indices,
+        dims: out_dims,
+    })
+}
+
+/// Run `run_lanes(start, end)` over `lanes` lanes of `n` elements, on the pool
+/// when there is enough to share out.
+fn share_lanes(lanes: usize, n: usize, run_lanes: impl Fn(usize, usize) + Sync) {
     let pool = candle_core::utils::barrier_pool();
     let participants = pool.n_workers() + 1;
     if participants > 1 && lanes >= 2 && lanes.saturating_mul(n) >= SORT_PAR_MIN_ELEMS {
@@ -24403,16 +24466,48 @@ fn order_along(
     } else {
         run_lanes(0, lanes);
     }
+}
 
-    let mut out_dims = dims;
-    if !out_dims.is_empty() {
-        out_dims[dim] = keep;
+/// `order_along` for `f32`, without a copy of the tensor in `f64`.
+fn order_f32_along(
+    op: &str,
+    input: &Tensor,
+    (outer, n, inner): (usize, usize, usize),
+    dim: usize,
+    descending: bool,
+    keep: usize,
+    algo: OrderAlgo,
+) -> PyResult<Ordered> {
+    let source = input
+        .contiguous()
+        .and_then(|t| t.flatten_all())
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(|e| candle_err(op, e))?;
+    let mut values = vec![0f32; outer * keep * inner];
+    let mut indices = vec![0i64; outer * keep * inner];
+    let (values_ptr, indices_ptr) = (values.as_mut_ptr() as usize, indices.as_mut_ptr() as usize);
+    share_lanes(outer * inner, n, |lane_start, lane_end| {
+        let mut pairs = Vec::with_capacity(n);
+        for lane in lane_start..lane_end {
+            let (o, i) = (lane / inner, lane % inner);
+            let at = |j: usize| o * n * inner + j * inner + i;
+            order_f32_lane(&mut pairs, (0..n).map(|j| source[at(j)]), descending, keep, algo);
+            for (slot, &(_, j)) in pairs.iter().take(keep).enumerate() {
+                let dst = o * keep * inner + slot * inner + i;
+                // SAFETY: as in `order_along`: `dst` is inside both buffers and
+                // this lane is the only writer of it.
+                unsafe {
+                    *(indices_ptr as *mut i64).add(dst) = i64::from(j);
+                    *(values_ptr as *mut f32).add(dst) = source[at(j as usize)];
+                }
+            }
+        }
+    });
+    let mut dims = input.dims().to_vec();
+    if !dims.is_empty() {
+        dims[dim] = keep;
     }
-    Ok(Ordered {
-        values,
-        indices,
-        dims: out_dims,
-    })
+    Ok(Ordered { values: OrderedValues::Single(values), indices, dims })
 }
 
 static SORT_RESULT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -24438,7 +24533,12 @@ fn finish_ordered(
     tag: TorchDType,
     device: &Device,
 ) -> PyResult<Py<PyAny>> {
-    let values = write_flat(op, ordered.values, ordered.dims.clone(), device, tag)?;
+    let values = match ordered.values {
+        OrderedValues::Wide(values) => write_flat(op, values, ordered.dims.clone(), device, tag)?,
+        OrderedValues::Single(values) => {
+            Tensor::from_vec(values, ordered.dims.clone(), device).map_err(|e| candle_err(op, e))?
+        }
+    };
     let indices = Tensor::from_vec(ordered.indices, ordered.dims, device)
         .map_err(|e| candle_err(op, e))?;
     // Promoted here rather than at the dispatcher's exit, for the reason
@@ -30428,51 +30528,88 @@ fn scatter_src(
         }
     }
 
-    let mut out = read_flat(OP, input.tensor()?, tag)?;
-    let source = read_flat(OP, src.tensor()?, tag)?;
     let positions = match read_flat(OP, index.tensor()?, index.tag())? {
         Flat::Int(v) => v,
         Flat::Float(_) => unreachable!("the index dtype was checked above"),
     };
-
-    let self_strides = contiguous_strides(&self_dims);
-    let idx_strides = contiguous_strides(&idx_dims);
-    let src_strides = contiguous_strides(&src_dims);
-    let count: usize = idx_dims.iter().product();
-
-    let mut coord = vec![0usize; rank];
-    for _ in 0..count {
-        let idx_off: usize = coord.iter().zip(&idx_strides).map(|(c, s)| c * s).sum();
-        let target = positions[idx_off];
-        if target < 0 || target as usize >= self_dims[dim] {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "index {target} is out of bounds for dimension {dim} with size {}",
-                self_dims[dim]
-            )));
-        }
-        let src_off: usize = coord.iter().zip(&src_strides).map(|(c, s)| c * s).sum();
-        let self_off: usize = coord
-            .iter()
-            .enumerate()
-            .map(|(d, c)| if d == dim { target as usize } else { *c } * self_strides[d])
-            .sum();
-        match (&source, &mut out) {
-            (Flat::Float(s), Flat::Float(o)) => o[self_off] = s[src_off],
-            (Flat::Int(s), Flat::Int(o)) => o[self_off] = s[src_off],
-            _ => unreachable!("self and src share a dtype, checked above"),
-        }
-        for d in (0..rank).rev() {
-            coord[d] += 1;
-            if coord[d] < idx_dims[d] {
-                break;
-            }
-            coord[d] = 0;
-        }
-    }
-
+    let shape = ScatterShape { dim, of_self: &self_dims, of_index: &idx_dims, of_src: &src_dims };
     let device = input.tensor()?.device().clone();
-    let tensor = write_flat(OP, out, self_dims, &device, tag)?;
+    let (x, y) = (input.tensor()?, src.tensor()?);
+
+    // Sampling scatters a mask over the whole vocabulary for each token
+    // (`TopPLogitsWarper`), so the two common dtypes are not widened (#505).
+    macro_rules! as_stored {
+        ($t:ty) => {{
+            let flat = |t: &Tensor| {
+                t.contiguous().and_then(|t| t.flatten_all()).and_then(|t| t.to_vec1::<$t>()).map_err(|e| candle_err(OP, e))
+            };
+            let mut out = flat(x)?;
+            shape.write(&mut out, &flat(y)?, &positions)?;
+            Tensor::from_vec(out, self_dims.clone(), &device).map_err(|e| candle_err(OP, e))?
+        }};
+    }
+    let tensor = match (x.dtype(), y.dtype()) {
+        (candle_core::DType::U8, candle_core::DType::U8) => as_stored!(u8),
+        (candle_core::DType::F32, candle_core::DType::F32) => as_stored!(f32),
+        _ => {
+            let mut out = read_flat(OP, x, tag)?;
+            match (&read_flat(OP, y, tag)?, &mut out) {
+                (Flat::Float(s), Flat::Float(o)) => shape.write(o, s, &positions)?,
+                (Flat::Int(s), Flat::Int(o)) => shape.write(o, s, &positions)?,
+                _ => unreachable!("self and src share a dtype, checked above"),
+            }
+            write_flat(OP, out, self_dims.clone(), &device, tag)?
+        }
+    };
     finish(py, tensor, tag)
+}
+
+/// The shapes of one `scatter`, checked by its caller.
+struct ScatterShape<'a> {
+    dim: usize,
+    of_self: &'a [usize],
+    of_index: &'a [usize],
+    of_src: &'a [usize],
+}
+
+impl ScatterShape<'_> {
+    /// `out[..., positions[c], ...] = source[c]` for each coordinate `c` of the
+    /// index, the last of several at one place staying, a row of the last
+    /// dimension at a time.
+    fn write<T: Copy>(&self, out: &mut [T], source: &[T], positions: &[i64]) -> PyResult<()> {
+        let rank = self.of_index.len();
+        let [self_strides, src_strides] = [self.of_self, self.of_src].map(contiguous_strides);
+        let (size, stride) = (self.of_self[self.dim], self_strides[self.dim]);
+        let width = self.of_index[rank - 1];
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let along_rows = self.dim == rank - 1;
+        let mut coord = vec![0usize; rank - 1];
+        for row in positions.chunks_exact(width) {
+            let from: usize = coord.iter().zip(&src_strides).map(|(c, s)| c * s).sum();
+            let to: usize = (coord.iter().zip(&self_strides).enumerate())
+                .map(|(d, (c, s))| if d == self.dim { 0 } else { c * s })
+                .sum();
+            for (j, (&target, &value)) in row.iter().zip(&source[from..from + width]).enumerate() {
+                if target < 0 || target as usize >= size {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "index {target} is out of bounds for dimension {} with size {size}",
+                        self.dim
+                    )));
+                }
+                out[to + target as usize * stride + if along_rows { 0 } else { j }] = value;
+            }
+            for d in (0..rank - 1).rev() {
+                coord[d] += 1;
+                if coord[d] < self.of_index[d] {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `aten::scatter_reduce.two(Tensor self, int dim, Tensor index, Tensor src,
