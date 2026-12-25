@@ -79,6 +79,11 @@ gemm = "0.19.0"
 # statement rather than two.
 half = "2.7"
 
+# Private file mappings for `UntypedStorage.from_file` (`src/storage.rs`, issue
+# #579). Named for the same reason: the version is the one candle-core already
+# resolves, so it adds no crate to the graph.
+memmap2 = "0.9"
+
 # The `float8_e4m3fn` scalar type, named for the same reason `half` and `gemm`
 # are: this crate calls it, and the version is the one candle-core already
 # resolves, so it adds no code to the artefact.
