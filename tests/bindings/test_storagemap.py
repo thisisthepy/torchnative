@@ -68,8 +68,8 @@ def _child_private(path):
 
     n = 2 * _MB
     one, two = (torch.UntypedStorage.from_file(path, False, n) for _ in range(2))
-    one.copy_(torch.UntypedStorage._from_buffer(b"\x07" * n) if hasattr(torch.UntypedStorage, "_from_buffer")
-              else torch.UntypedStorage.from_buffer(bytearray(b"\x07" * n), dtype=torch.uint8))
+    # The one way bytes get into a storage here; upstream's would be `copy_`.
+    one._shim_fill(b"\x07" * n)
     assert one[0] == 7 and one[n - 1] == 7, "the write is not seen through its own storage"
     assert two[0] == 0 and two[n - 1] == 0, "the write is seen through another mapping"
     with open(path, "rb") as f:
