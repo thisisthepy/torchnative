@@ -3224,10 +3224,10 @@ index dc1cea8..686b34f 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..af464e3 100644
+index 0756103..6258038 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
-@@ -196,6 +196,608 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
+@@ -196,6 +196,619 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
      }
  }
  
@@ -3440,15 +3440,23 @@ index 0756103..af464e3 100644
 +    let i8mm = has_i8mm();
 +    let one = if i8mm { 2 * nb } else { nb };
 +    let (fours, ones) = ys.split_at(out.len() / 4 * 4 * nb);
++    // Eight rows at a time while there are as many, for `smmla`: they share the
++    // group's loads and its nibbles taken apart.
++    let eights = if i8mm { out.len() / 8 } else { 0 };
++    let (ys8, fours) = fours.split_at(eights * 8 * nb);
++    let (out8, out) = out.split_at_mut(eights * 8);
++    for (ys, out) in ys8.chunks_exact(8 * nb).zip(out8.chunks_exact_mut(8)) {
++        // SAFETY: `ys` is eight rows of `nb` blocks, and the CPU has i8mm.
++        unsafe { dot_rows_i8mm::<NIBBLES, 2>(packed, ys, nb, out) };
++    }
 +    let mut outs = out.chunks_exact_mut(4);
 +    for (ys, out) in fours.chunks_exact(4 * nb).zip(outs.by_ref()) {
-+        let out: &mut [[f32; 4]; 4] = out.try_into().unwrap();
 +        // SAFETY: `ys` is four rows of `nb` blocks; i8mm is asked for first.
 +        unsafe {
 +            if i8mm {
-+                dot_4rows_i8mm::<NIBBLES>(packed, ys, nb, out)
++                dot_rows_i8mm::<NIBBLES, 1>(packed, ys, nb, out)
 +            } else {
-+                dot_4rows_sdot::<NIBBLES>(packed, ys, nb, out)
++                dot_4rows_sdot::<NIBBLES>(packed, ys, nb, out.try_into().unwrap())
 +            }
 +        }
 +    }
@@ -3598,63 +3606,66 @@ index 0756103..af464e3 100644
 +}
 +
 +/// The same with `smmla`, which multiplies two rows of 8 bytes by two columns
-+/// of 8 bytes. Both sides are stored that way (`packed_width`,
-+/// `quantize_by8`), so every register is one load (issue #572).
++/// of 8 bytes, for `G` times four rows. Both sides are stored that way
++/// (`packed_width`, `quantize_by8`), so every register is one load (issue #572).
++/// With `G` = 2 everything stays in registers; four would spill.
 +#[cfg(target_arch = "aarch64")]
 +#[target_feature(enable = "i8mm")]
-+unsafe fn dot_4rows_i8mm<const NIBBLES: bool>(
++unsafe fn dot_rows_i8mm<const NIBBLES: bool, const G: usize>(
 +    packed: &[u8],
 +    ys: &[BlockQ8_0],
 +    nb: usize,
-+    out: &mut [[f32; 4]; 4],
++    out: &mut [[f32; 4]],
 +) {
-+    let mut sum = [vdupq_n_f32(0.0); 4];
++    let mut sum = [[vdupq_n_f32(0.0); 4]; G];
 +    let ys = ys.as_ptr() as *const u8;
 +    for (b, x) in packed.chunks_exact(group_bytes::<NIBBLES>()).enumerate() {
 +        let x = x.as_ptr();
-+        let y = ys.add(b * 4 * std::mem::size_of::<BlockQ8_0>());
 +        // w[2c], w[2c + 1]: bytes 8c..8c + 8 of columns 0, 1 and of columns 2, 3.
 +        let w = load_words::<NIBBLES>(x);
-+        // Rows 0, 1 by columns 0, 1 and by columns 2, 3; then rows 2, 3.
-+        let [mut a0, mut a1, mut a2, mut a3] = [vdupq_n_s32(0); 4];
-+        for c in 0..4 {
-+            let r01 = vld1q_s8(y.add(8 + 32 * c) as *const i8);
-+            let r23 = vld1q_s8(y.add(24 + 32 * c) as *const i8);
-+            core::arch::asm!(
-+                "smmla {a0:v}.4s, {r01:v}.16b, {c01:v}.16b",
-+                "smmla {a1:v}.4s, {r01:v}.16b, {c23:v}.16b",
-+                "smmla {a2:v}.4s, {r23:v}.16b, {c01:v}.16b",
-+                "smmla {a3:v}.4s, {r23:v}.16b, {c23:v}.16b",
-+                a0 = inout(vreg) a0, a1 = inout(vreg) a1,
-+                a2 = inout(vreg) a2, a3 = inout(vreg) a3,
-+                r01 = in(vreg) r01, r23 = in(vreg) r23,
-+                c01 = in(vreg) w[2 * c], c23 = in(vreg) w[2 * c + 1],
-+                options(pure, nomem, nostack),
-+            );
-+        }
 +        let xd = load_f16x4_as_f32(x);
-+        let yd = load_f16x4_as_f32(y);
-+        let row = |a, b, odd: bool| {
-+            let (a, b) = (vreinterpretq_s64_s32(a), vreinterpretq_s64_s32(b));
-+            let v = if odd {
-+                vzip2q_s64(a, b)
-+            } else {
-+                vzip1q_s64(a, b)
-+            };
-+            let v = vreinterpretq_s32_s64(v);
-+            if NIBBLES {
-+                vcvtq_n_f32_s32::<4>(v)
-+            } else {
-+                vcvtq_f32_s32(v)
++        for (g, sum) in sum.iter_mut().enumerate() {
++            let y = ys.add((g * nb + b) * 4 * std::mem::size_of::<BlockQ8_0>());
++            // Rows 0, 1 by columns 0, 1 and by columns 2, 3; then rows 2, 3.
++            let [mut a0, mut a1, mut a2, mut a3] = [vdupq_n_s32(0); 4];
++            for c in 0..4 {
++                let r01 = vld1q_s8(y.add(8 + 32 * c) as *const i8);
++                let r23 = vld1q_s8(y.add(24 + 32 * c) as *const i8);
++                core::arch::asm!(
++                    "smmla {a0:v}.4s, {r01:v}.16b, {c01:v}.16b",
++                    "smmla {a1:v}.4s, {r01:v}.16b, {c23:v}.16b",
++                    "smmla {a2:v}.4s, {r23:v}.16b, {c01:v}.16b",
++                    "smmla {a3:v}.4s, {r23:v}.16b, {c23:v}.16b",
++                    a0 = inout(vreg) a0, a1 = inout(vreg) a1,
++                    a2 = inout(vreg) a2, a3 = inout(vreg) a3,
++                    r01 = in(vreg) r01, r23 = in(vreg) r23,
++                    c01 = in(vreg) w[2 * c], c23 = in(vreg) w[2 * c + 1],
++                    options(pure, nomem, nostack),
++                );
 +            }
-+        };
-+        sum[0] = vfmaq_f32(sum[0], row(a0, a1, false), vmulq_laneq_f32::<0>(xd, yd));
-+        sum[1] = vfmaq_f32(sum[1], row(a0, a1, true), vmulq_laneq_f32::<1>(xd, yd));
-+        sum[2] = vfmaq_f32(sum[2], row(a2, a3, false), vmulq_laneq_f32::<2>(xd, yd));
-+        sum[3] = vfmaq_f32(sum[3], row(a2, a3, true), vmulq_laneq_f32::<3>(xd, yd));
++            let yd = load_f16x4_as_f32(y);
++            let row = |a, b, odd: bool| {
++                let (a, b) = (vreinterpretq_s64_s32(a), vreinterpretq_s64_s32(b));
++                let v = if odd {
++                    vzip2q_s64(a, b)
++                } else {
++                    vzip1q_s64(a, b)
++                };
++                let v = vreinterpretq_s32_s64(v);
++                if NIBBLES {
++                    vcvtq_n_f32_s32::<4>(v)
++                } else {
++                    vcvtq_f32_s32(v)
++                }
++            };
++            sum[0] = vfmaq_f32(sum[0], row(a0, a1, false), vmulq_laneq_f32::<0>(xd, yd));
++            sum[1] = vfmaq_f32(sum[1], row(a0, a1, true), vmulq_laneq_f32::<1>(xd, yd));
++            sum[2] = vfmaq_f32(sum[2], row(a2, a3, false), vmulq_laneq_f32::<2>(xd, yd));
++            sum[3] = vfmaq_f32(sum[3], row(a2, a3, true), vmulq_laneq_f32::<3>(xd, yd));
++        }
 +    }
-+    for (out, sum) in out.iter_mut().zip(sum) {
-+        vst1q_f32(out.as_mut_ptr(), sum);
++    for (out, sum) in out.iter_mut().zip(sum.as_flattened()) {
++        vst1q_f32(out.as_mut_ptr(), *sum);
 +    }
 +}
 +
