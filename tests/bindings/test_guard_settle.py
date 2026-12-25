@@ -17,6 +17,7 @@ import types
 import weakref
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "_support"))
 
 # The operation codes of `_dynamo_guards._plan_ops`.
 TYPE, IS, IS_NONE, IS_TRUE, SAME, HAS, DISTINCT, LEAF = 0, 1, 2, 4, 6, 7, 10, 11
@@ -346,6 +347,32 @@ def run_alone():
             assert plan.check(frame) is True, (name, turn, "not undone")
 
 
+def run_unread():
+    """torch sets globals of its own around every call of a compiled module, in
+    modules whose other globals the guards read: a new value under a key no
+    guard reads keeps the settled part, any other change does not."""
+    world = World()
+    world.ns["busy"] = world.model.__dict__["calls"] = 0
+    ops = world.ops()
+    plan = _plan(ops)
+    assert _settle(plan, world.frame())
+    passes = plan._settled()[0]
+    for n in range(1, 21):
+        world.ns["busy"], world.model.calls = n, n
+        assert plan.check(world.frame()) is True
+    assert plan._settled()[0] == passes + 20, "a key no guard reads ended the settled part"
+    # The guard that wants `absent` not to be there, and one that comes to read `busy`.
+    world.ns["absent"] = 1
+    assert plan.check(world.frame()) is False
+    del world.ns["absent"]
+    assert _settle(plan, world.frame(), 200)
+    other = _plan([(GET, lambda v: world.ns), (DICT_ITEM, "busy"), _equal(20), (UP,)] + [(HAS, str(i), False, None) for i in range(9)] + [(UP,)])
+    assert _settle(other, world.frame())
+    world.ns["busy"] = 21
+    assert other.check(world.frame()) is False, "the key is read by another plan"
+    assert plan.check(world.frame()) is True
+
+
 def run_frames():
     """What is new in each call is still asked each time."""
     world = World()
@@ -547,7 +574,7 @@ def run_off():
     assert plan.check(world.frame()) is False
 
 
-_TARGETS = {"changes": run_changes, "undone": run_undone, "alone": run_alone, "frames": run_frames, "lifetime": run_lifetime,
+_TARGETS = {"changes": run_changes, "undone": run_undone, "alone": run_alone, "unread": run_unread, "frames": run_frames, "lifetime": run_lifetime,
             "fullDict": lambda: run_full("Dict"), "fullType": lambda: run_full("Type"),
             "fullFunction": lambda: run_full("Function"), "count": run_count,
             "random": run_random, "threads": run_threads, "off": run_off}
@@ -559,8 +586,10 @@ def _run(target, **env):
     assert done.returncode == 0, f"{target}: exit {done.returncode}\n{done.stdout}\n{done.stderr}"
     said = json.loads(done.stdout.strip().splitlines()[-1])
     if said["available"] is False and target != "off":
-        # Not a pass by silence: only an interpreter known to lack them may say so.
+        # Only an interpreter known to lack them may say so, and it is no pass.
         assert sys.version_info[:3] < (3, 13, 1), "the watchers were found wanting on this interpreter"
+        import _skip
+        _skip.skip("CPython 3.13.0 does not report every change of a dictionary: nothing is settled there")
     return said["result"]
 
 
@@ -574,6 +603,10 @@ def test_a_change_undone_and_made_again_is_seen_each_time():
 
 def test_each_kind_of_guard_sees_its_change_with_no_other_to_help():
     _run("alone")
+
+
+def test_a_value_no_guard_reads_does_not_end_the_settled_part():
+    _run("unread")
 
 
 def test_what_is_new_in_each_call_is_asked_each_time():
@@ -606,9 +639,10 @@ def test_the_switch_turns_it_off():
 
 
 if __name__ == "__main__":
-    for path in os.environ.get("TN_TEST_PATH", "").split(os.pathsep):
-        if path:
-            sys.path.insert(0, path)
+    if len(sys.argv) == 1:
+        import _skip
+        sys.exit(_skip.run_tests([(n, f) for n, f in list(globals().items()) if n.startswith("test_") and callable(f)],
+                                 suite="test_guard_settle"))
     target = sys.argv[1]
     available = True if target in _FIRST else _available()
     result = _TARGETS[target]() if available or target == "off" else None

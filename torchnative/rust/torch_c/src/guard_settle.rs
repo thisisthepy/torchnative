@@ -305,6 +305,7 @@ impl Settled {
                 function,
                 known: HashMap::new(),
                 candidates: Vec::new(),
+                fresh: false,
                 out: Settled {
                     epoch: epoch(),
                     anchors: Vec::new(),
@@ -323,12 +324,13 @@ impl Settled {
             });
         }
         // Twice: a change between reading a dictionary and watching it would
-        // not be seen. In the second pass everything is watched already.
+        // not be seen. In the second pass everything must be watched already.
         if finder(&step)?.is_none() {
             return Ok(Found::Nothing);
         }
-        let Some(mut found) = finder(&step)?.map(|f| f.out) else {
-            return Ok(Found::Nothing);
+        let mut found = match finder(&step)? {
+            Some(f) if !f.fresh => f.out,
+            _ => return Ok(Found::Nothing),
         };
         for set in &mut found.distinct {
             set.sort_unstable();
@@ -364,6 +366,8 @@ struct Finder<'a, 'py> {
     /// An object's place in `out.objects`.
     known: HashMap<usize, usize>,
     candidates: Vec<Candidate>,
+    /// Something was watched here for the first time.
+    fresh: bool,
     out: Settled,
 }
 
@@ -407,7 +411,7 @@ impl<'py> Finder<'_, 'py> {
                     };
                     if same {
                         let base = if globals {
-                            self.watchers.dict(child.cast::<PyDict>()?)?;
+                            self.watch(child.cast::<PyDict>()?, None)?;
                             Base::Anchor(self.out.anchors.len())
                         } else {
                             match self.object(&child) {
@@ -539,15 +543,20 @@ impl<'py> Finder<'_, 'py> {
         }
     }
 
+    fn watch(&mut self, dict: &Bound<'py, PyDict>, key: Option<&Bound<'py, PyAny>>) -> PyResult<()> {
+        self.fresh |= self.watchers.dict(dict, key)?;
+        Ok(())
+    }
+
     /// Has the changes of `v.__dict__` reported and its place compared.
-    fn hold_dict(&mut self, v: &Bound<'py, PyAny>, dict: &Bound<'py, PyAny>) -> PyResult<bool> {
+    fn hold_dict(&mut self, v: &Bound<'py, PyAny>, dict: &Bound<'py, PyAny>, key: Option<&Bound<'py, PyAny>>) -> PyResult<bool> {
         let Ok(as_dict) = dict.cast::<PyDict>() else {
             return Ok(false);
         };
         let Some(k) = self.object(v) else {
             return Ok(false);
         };
-        self.watchers.dict(as_dict)?;
+        self.watch(as_dict, key)?;
         self.out.objects[k].dict = dict.as_ptr() as usize;
         Ok(true)
     }
@@ -564,13 +573,14 @@ impl<'py> Finder<'_, 'py> {
                     || v.is_exact_instance_of::<PyBool>()
                     || v.is_exact_instance_of::<PyBytes>()
             }
-            Op::Contains { key, .. } => plain_key(key.bind(self.py)) && self.watched(v)?,
-            Op::DictShape { .. } => self.watched(v)?,
-            Op::Len(_) => v.is_exact_instance_of::<PyTuple>() || listed || self.watched(v)?,
+            // A key added or removed is always reported.
+            Op::Contains { key, .. } => plain_key(key.bind(self.py)) && self.watched(v, None)?,
+            Op::DictShape { .. } => self.watched(v, None)?,
+            Op::Len(_) => v.is_exact_instance_of::<PyTuple>() || listed || self.watched(v, None)?,
             // The dictionary's own size, whatever its class says.
             Op::DictLen(_) => match v.cast::<PyDict>() {
                 Ok(dict) => {
-                    self.watchers.dict(dict)?;
+                    self.watch(dict, None)?;
                     true
                 }
                 Err(_) => false,
@@ -579,11 +589,12 @@ impl<'py> Finder<'_, 'py> {
         })
     }
 
-    /// Whether `v` is an exact `dict`, whose changes are then reported.
-    fn watched(&self, v: &Bound<'py, PyAny>) -> PyResult<bool> {
+    /// Whether `v` is an exact `dict`, whose changes are then reported: of its
+    /// keys, and of the value under `key`.
+    fn watched(&mut self, v: &Bound<'py, PyAny>, key: Option<&Bound<'py, PyAny>>) -> PyResult<bool> {
         match v.cast_exact::<PyDict>() {
             Ok(dict) => {
-                self.watchers.dict(dict)?;
+                self.watch(dict, key)?;
                 Ok(true)
             }
             Err(_) => Ok(false),
@@ -596,15 +607,15 @@ impl<'py> Finder<'_, 'py> {
             // `dict.__getitem__`, also of a subclass.
             Op::DictItem(key) => match v.cast::<PyDict>() {
                 Ok(dict) if plain_key(key.bind(self.py)) => {
-                    self.watchers.dict(dict)?;
+                    self.watch(dict, Some(key.bind(self.py)))?;
                     true
                 }
                 _ => false,
             },
             Op::Item(key) => {
-                plain_key(key.bind(self.py)) && (v.is_exact_instance_of::<PyTuple>() || self.watched(v)?)
+                plain_key(key.bind(self.py)) && (v.is_exact_instance_of::<PyTuple>() || self.watched(v, Some(key.bind(self.py)))?)
             }
-            Op::OwnDict => self.hold_class(v) && self.hold_dict(v, child)?,
+            Op::OwnDict => self.hold_class(v) && self.hold_dict(v, child, None)?,
             Op::TupleItem(_) => true,
             // Another item at the same address would pass for the recorded one
             // unless a weak reference says that one is alive.
@@ -659,7 +670,7 @@ impl<'py> Finder<'_, 'py> {
         let mut found = of_class;
         if let Some(own) = own_dict(v) {
             // Watched also when the name is not there: it could be added.
-            if !self.hold_dict(v, &own)? {
+            if !self.hold_dict(v, &own, Some(name.as_any()))? {
                 return Ok(false);
             }
             if let Some(value) = own.cast::<PyDict>()?.get_item(name)? {

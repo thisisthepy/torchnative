@@ -8,6 +8,11 @@
 //! optimiser that see them (`PyDict_Watch`, `PyType_Watch`,
 //! `PyFunction_AddWatcher`), and here each raises `EPOCH`.
 //!
+//! A dictionary is watched together with the keys whose values matter
+//! (`READ`): torch sets globals of its own around every call of a compiled
+//! module, in modules whose other globals the guards read. A new value under
+//! any other key raises nothing; a key added or removed always does.
+//!
 //! **What they do not see**, and `guard_plan.rs` therefore looks at itself:
 //! `o.__class__ = C`; `o.__dict__ = d` on a free-threaded build; the items of a
 //! list; the contents of a cell; anything inside a tensor.
@@ -19,11 +24,12 @@
 //! other libraries hold all of the interpreter's few watchers (8 of each kind,
 //! some its own). The plan then walks every guard, as it did before.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use pyo3::ffi::PyObject;
+use pyo3::ffi::{self, PyObject};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -38,9 +44,37 @@ fn raise() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
+/// For each watched dictionary the hashes of the keys whose values were read.
+/// Two keys of one hash only make a change of either raise the number.
+///
+/// Nothing is asked of the interpreter while this is locked: a callback locks
+/// it with the dictionary's own lock held.
+static READ: OnceLock<Mutex<HashMap<usize, HashSet<isize>>>> = OnceLock::new();
+
+fn read() -> MutexGuard<'static, HashMap<usize, HashSet<isize>>> {
+    READ.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `PyDict_EVENT_MODIFIED`: a key that was there has another value.
+const MODIFIED: c_int = 1;
+/// `PyDict_EVENT_DEALLOCATED`
+const DEALLOCATED: c_int = 5;
+
 // The callbacks run in the middle of the change, some with an error set or
-// while the object is being freed: they raise the number and nothing else.
-extern "C" fn dict_changed(_event: c_int, _dict: *mut PyObject, _key: *mut PyObject, _new: *mut PyObject) -> c_int {
+// while the object is being freed: they raise the number, or find that nothing
+// that was read has changed.
+extern "C" fn dict_changed(event: c_int, dict: *mut PyObject, key: *mut PyObject, _new: *mut PyObject) -> c_int {
+    if event == DEALLOCATED {
+        read().remove(&(dict as usize));
+    }
+    // SAFETY: with this event `key` is a live object. The hash of an exact
+    // `str` runs no code of anyone's, allocates nothing and cannot fail.
+    if event == MODIFIED && unsafe { ffi::PyUnicode_CheckExact(key) } != 0 {
+        let hash = unsafe { ffi::PyObject_Hash(key) } as isize;
+        if read().get(&(dict as usize)).is_some_and(|keys| !keys.contains(&hash)) {
+            return 0;
+        }
+    }
     raise();
     0
 }
@@ -85,13 +119,24 @@ impl Watchers {
         give_back(py, &self.held);
     }
 
-    /// Has every later change of the dictionary, and its end, raise the number.
-    pub(crate) fn dict(&self, dict: &Bound<'_, PyDict>) -> PyResult<()> {
+    /// Has raise the number: a key added to or removed from the dictionary,
+    /// its end, and with `key` another value under it. Whether that is new:
+    /// what was read before this call may have changed unseen.
+    pub(crate) fn dict(&self, dict: &Bound<'_, PyDict>, key: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+        let hash = key.map(|key| key.hash()).transpose()?;
+        let new = {
+            let mut read = read();
+            let (keys, new) = match read.entry(dict.as_ptr() as usize) {
+                std::collections::hash_map::Entry::Occupied(e) => (e.into_mut(), false),
+                std::collections::hash_map::Entry::Vacant(e) => (e.insert(HashSet::new()), true),
+            };
+            hash.is_some_and(|hash| keys.insert(hash)) || new
+        };
         // SAFETY: `dict` is a live `dict` and the id is ours.
         if unsafe { (self.dict.1)(self.dict.0, dict.as_ptr()) } < 0 {
             return Err(PyErr::fetch(dict.py()));
         }
-        Ok(())
+        Ok(new)
     }
 
     /// Has the next change of the class or of a base raise the number. False
@@ -227,8 +272,8 @@ own = o.__dict__
     let get = |name: &str| -> PyResult<Bound<'_, PyAny>> {
         ns.get_item(name)?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(name.to_owned()))
     };
-    watchers.dict(&get("own")?.cast_into::<PyDict>()?)?;
-    watchers.dict(&ns)?;
+    watchers.dict(&get("own")?.cast_into::<PyDict>()?, Some(&"a".into_pyobject(py)?.into_any()))?;
+    watchers.dict(&ns, Some(&"seen".into_pyobject(py)?.into_any()))?;
     for step in [
         c"write(o, 'new')",
         c"o.b = 2",
