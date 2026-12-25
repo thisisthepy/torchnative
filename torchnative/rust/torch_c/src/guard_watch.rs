@@ -49,9 +49,38 @@ fn raise() {
 ///
 /// Nothing is asked of the interpreter while this is locked: a callback locks
 /// it with the dictionary's own lock held.
-static READ: OnceLock<Mutex<HashMap<usize, HashSet<isize>>>> = OnceLock::new();
+static READ: OnceLock<Mutex<Read>> = OnceLock::new();
 
-fn read() -> MutexGuard<'static, HashMap<usize, HashSet<isize>>> {
+type Read = HashMap<usize, HashSet<isize, Spread>, Spread>;
+type Spread = std::hash::BuildHasherDefault<Spreader>;
+
+/// The keys here are addresses and hashes: one multiplication spreads them,
+/// and the lookup is paid by every store into a watched dictionary.
+#[derive(Default)]
+struct Spreader(u64);
+
+impl std::hash::Hasher for Spreader {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_usize(byte.into());
+        }
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        let mixed = (self.0 ^ value as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+
+    fn write_isize(&mut self, value: isize) {
+        self.write_usize(value as usize);
+    }
+}
+
+fn read() -> MutexGuard<'static, Read> {
     READ.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -128,7 +157,7 @@ impl Watchers {
             let mut read = read();
             let (keys, new) = match read.entry(dict.as_ptr() as usize) {
                 std::collections::hash_map::Entry::Occupied(e) => (e.into_mut(), false),
-                std::collections::hash_map::Entry::Vacant(e) => (e.insert(HashSet::new()), true),
+                std::collections::hash_map::Entry::Vacant(e) => (e.insert(HashSet::default()), true),
             };
             hash.is_some_and(|hash| keys.insert(hash)) || new
         };
