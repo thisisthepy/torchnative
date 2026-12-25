@@ -133,6 +133,75 @@ def test_llama_compiles_once_across_sequence_lengths_7_to_64():
     assert eng.stats.get("dynamic_refused", 0) == 0, eng.dynamic_refusals
 
 
+def _quantized_llama(fmt):
+    from torchnative.quant import quantize_
+
+    # Automatic dynamic shapes remember the sizes seen for each code, process-wide.
+    torch._dynamo.pgo.reset_code_state()
+    model = _tiny_llama()
+    quantize_(model, fmt)
+    return model
+
+
+def test_a_quantized_llama_compiles_once_across_sequence_lengths():
+    """A quantised layer is one custom op, and without a rule of its own the whole
+    model was compiled again for every prompt length (#505)."""
+    import torch._dynamo.config as dc
+
+    for fmt in ("q8_0", "q4_0"):
+        model = _quantized_llama(fmt)
+        c = _Counter()
+        eng = Engine(c)
+        torch.manual_seed(1)
+        prompts = [torch.randint(0, 128, (1, n)) for n in (7, 8, 9, 30, 64)]
+        with torch.no_grad():
+            answers = [_logits(eng, model, ids) for ids in prompts]
+            assert c.graphs == 2, f"{fmt}: {c.graphs} graphs, refused {eng.dynamic_refusals}"
+            assert eng.stats.get("dynamic_refused", 0) == 0, eng.dynamic_refusals
+            for ids, answer in zip(prompts, answers):
+                with dc.patch(automatic_dynamic_shapes=False):
+                    fixed = _logits(Engine(_Counter()), model, ids)
+                assert torch.equal(answer, fixed), f"{fmt}, length {ids.shape[1]}: not what a graph of that length gives, {_maxdiff(answer, fixed)}"
+
+
+def test_a_quantized_conversation_stops_compiling():
+    """`generate` on a compiled module, as a chat calls it: prompts of new lengths,
+    longer answers, and turns that go on from the cache of the last one. After a few
+    requests nothing may be compiled any more, whatever the lengths."""
+    from transformers.cache_utils import StaticCache
+
+    for fmt in ("q8_0", "q4_0"):
+        model, plain = _quantized_llama(fmt), _quantized_llama(fmt)
+        _tc.attach_to_module(model, backend="replay")
+        eng = model.torchnative_compile.engine if hasattr(model.torchnative_compile, "engine") else _tc._all_engines[-1]
+        torch.manual_seed(2)
+
+        def ask(ids, new, **kw):
+            args = dict(attention_mask=torch.ones_like(ids), max_new_tokens=new, do_sample=False, eos_token_id=None, pad_token_id=0)
+            before = eng.stats["translate"]
+            got = model.generate(ids, **args, **kw)
+            return got, eng.stats["translate"] - before, args
+
+        counts = []
+        for n, new in ((5, 6), (9, 8), (7, 5), (13, 20), (30, 9), (11, 40), (50, 30), (3, 4)):
+            ids = torch.randint(0, 128, (1, n))
+            got, compiled, args = ask(ids, new)
+            counts.append(compiled)
+            assert torch.equal(got, plain.generate(ids, **args)), f"{fmt}: {n} ids and {new} new are not the tokens of the plain model"
+        assert sum(counts[4:]) == 0, f"{fmt}: compiled {counts} for eight requests, refused {eng.dynamic_refusals}"
+
+        cache, talk, turns = StaticCache(config=model.config, max_cache_len=128), torch.randint(0, 128, (1, 6)), []
+        for more in (0, 4, 9, 2, 7):
+            talk = torch.cat([talk, torch.randint(0, 128, (1, more))], dim=-1) if more else talk
+            args = dict(past_key_values=cache)
+            got, compiled, plainly = ask(talk, 5, **args)
+            turns.append(compiled)
+            assert torch.equal(got, plain.generate(talk, **plainly)), f"{fmt}: a turn of {more} more ids"
+            talk = got
+        assert sum(turns[3:]) == 0, f"{fmt}: compiled {turns} for five turns, refused {eng.dynamic_refusals}"
+        print(f"     {fmt}: compiled {counts} for new prompts, {turns} for turns on one cache")
+
+
 def test_mark_dynamic_compiles_a_single_graph():
     model = _tiny_llama()
     c = _Counter()
@@ -453,6 +522,8 @@ def test_torch_export_with_a_dim_stays_symbolic_through_decompositions():
 def _main():
     tests = [
         test_llama_compiles_once_across_sequence_lengths_7_to_64,
+        test_a_quantized_llama_compiles_once_across_sequence_lengths,
+        test_a_quantized_conversation_stops_compiling,
         test_mark_dynamic_compiles_a_single_graph,
         test_a_shape_outside_the_guards_recompiles,
         test_recompile_limit_still_refuses_with_dynamic_shapes,

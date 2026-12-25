@@ -533,6 +533,12 @@ def _r_linear(func, args, kwargs, out):
     return [tuple(a[:-1]) + ((w[0],) if len(w) == 2 else ())]
 
 
+@rule("torchnative.quantized_linear")
+def _r_quantized_linear(func, args, kwargs, out):
+    # The weight is not an argument (`quant/__init__.py`): the width is the kernel's.
+    return [tuple(sizes_of(args[0])[:-1]) + (out.shape[-1],)]
+
+
 @rule("embedding")
 def _r_embedding(func, args, kwargs, out):
     w, idx = sizes_of(args[0]), sizes_of(args[1])
