@@ -11559,11 +11559,12 @@ const SILU_MIN: usize = 8 * 1024;
 /// own `silu` of that part and then the product, one rounding an element. Parts
 /// start at multiples of `UNIT`, so a vector library's lanes fall on the same
 /// elements as in one call.
-fn silu_mul_split(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Option<Tensor>> {
+pub(crate) fn silu_mul_split(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Option<Tensor>> {
     use candle_core::{CpuStorage, Storage};
     const UNIT: usize = 512;
     let len = gt.elem_count();
-    if len < SILU_MIN || !gt.is_contiguous() {
+    let min = crate::host_rows::split_from(SILU_MIN);
+    if len < min || !gt.is_contiguous() {
         return Ok(None);
     }
     let (guard, layout) = ut.storage_and_layout();
@@ -11574,7 +11575,7 @@ fn silu_mul_split(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Option<Tensor
     let gate = gt.flatten_all()?;
     let failed = std::sync::Mutex::new(None);
     let mut out = vec![0f32; len];
-    crate::host_rows::split_out(&mut out, UNIT, SILU_MIN, |first, part| {
+    crate::host_rows::split_out(&mut out, UNIT, min, |first, part| {
         let at = first * UNIT;
         let run = |part: &mut [f32]| -> candle_core::Result<()> {
             let activated = gate.narrow(0, at, part.len())?.silu()?;
@@ -11597,6 +11598,16 @@ fn silu_mul_split(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Option<Tensor
     Tensor::from_vec(out, gt.shape(), gt.device()).map(Some)
 }
 
+/// `silu(gate) * up` for two `f32` host tensors of one shape: in parts where
+/// `silu_mul_split` takes them, else the two steps whole. The same bits either
+/// way.
+pub(crate) fn silu_mul(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Tensor> {
+    match silu_mul_split(gt, ut)? {
+        Some(out) => Ok(out),
+        None => gt.silu()?.mul(ut),
+    }
+}
+
 /// The fused RMSNorm in one pass over each row (issue #505), for a contiguous
 /// `f32` input whose weight is one row of the same length; `None` otherwise,
 /// and the caller runs the candle chain below. The steps are that chain's, in
@@ -11607,7 +11618,7 @@ fn silu_mul_split(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Option<Tensor
 /// then times the weight. What is saved is seven intermediate tensors, not any
 /// arithmetic; tests/export/test_compile_replay.py holds it to the chain bit
 /// for bit.
-fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64) -> candle_core::Result<Option<Tensor>> {
+pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64) -> candle_core::Result<Option<Tensor>> {
     use candle_core::cpu::kernels::VecOps;
     let n = *xt.dims().last().unwrap_or(&0);
     if n == 0 || wt.dims() != [n] {
@@ -11871,13 +11882,21 @@ pub(crate) fn view_chain(
 /// grad mode off: one rounding an element, as the add kernel does. `None` is
 /// any other pair, which the add kernel takes (issue #536).
 pub(crate) fn residual_add_f32(py: Python<'_>, a: &PyTensorBase, b: &PyTensorBase) -> PyResult<Option<Py<PyAny>>> {
-    use candle_core::{CpuStorage, Storage};
     if crate::tensor::grad_enabled_flag() || a.tag() != TorchDType::Float32 || b.tag() != TorchDType::Float32 {
         return Ok(None);
     }
     let (Ok(at), Ok(bt)) = (a.tensor(), b.tensor()) else {
         return Ok(None);
     };
+    match residual_sum(at, bt).map_err(|e| candle_err("aten.add.Tensor (residual)", e))? {
+        Some(out) => Ok(Some(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?)),
+        None => Ok(None),
+    }
+}
+
+/// The sum behind `residual_add_f32`, `None` for operands it does not take.
+pub(crate) fn residual_sum(at: &Tensor, bt: &Tensor) -> candle_core::Result<Option<Tensor>> {
+    use candle_core::{CpuStorage, Storage};
     if at.dims() != bt.dims() {
         return Ok(None);
     }
@@ -11892,8 +11911,7 @@ pub(crate) fn residual_add_f32(py: Python<'_>, a: &PyTensorBase, b: &PyTensorBas
         };
         ad[a0..a1].iter().zip(&bd[b0..b1]).map(|(x, y)| x + y).collect()
     };
-    let out = Tensor::from_vec(sum, at.dims(), &Device::Cpu).map_err(|e| candle_err("aten.add.Tensor (residual)", e))?;
-    Ok(Some(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+    Tensor::from_vec(sum, at.dims(), &Device::Cpu).map(Some)
 }
 
 /// `x * cos + cat([-x2, x1], -1) * sin` (rotary position embedding, `x1`/`x2`
@@ -11909,7 +11927,6 @@ pub(crate) fn rope_f32_fused(
     cos: &PyTensorBase,
     sin: &PyTensorBase,
 ) -> PyResult<Result<Py<PyAny>, String>> {
-    use candle_core::{CpuStorage, Storage};
     if crate::tensor::grad_enabled_flag() {
         return Ok(Err("grad mode is on".to_owned()));
     }
@@ -11932,18 +11949,31 @@ pub(crate) fn rope_f32_fused(
             }
         };
     }
+    match rope_rows(xt, ct, st) {
+        Err(why) => Ok(Err(why)),
+        Ok(out) => {
+            let out = out.map_err(|e| candle_err("aten.add.Tensor (fused rotary embedding)", e))?;
+            Ok(Ok(crate::tensor::promote(py, finish(py, out, TorchDType::Float32)?)?))
+        }
+    }
+}
+
+/// The host pass behind `rope_f32_fused`; `Err(reason)` for operands it does
+/// not take.
+pub(crate) fn rope_rows(xt: &Tensor, ct: &Tensor, st: &Tensor) -> Result<candle_core::Result<Tensor>, String> {
+    use candle_core::{CpuStorage, Storage};
     let dims = xt.dims().to_vec();
     if dims.len() != 4 || ct.dims().len() != 4 || st.dims().len() != 4 {
-        return Ok(Err("an operand is not 4-D".to_owned()));
+        return Err("an operand is not 4-D".to_owned());
     }
     let d = dims[3];
     if d % 2 != 0 || d == 0 {
-        return Ok(Err(format!("the last dim {d} is not even")));
+        return Err(format!("the last dim {d} is not even"));
     }
-    for (name, t) in [("cos", &ct), ("sin", &st)] {
+    for (name, t) in [("cos", ct), ("sin", st)] {
         for (k, (&have, &want)) in t.dims().iter().zip(dims.iter()).enumerate() {
             if have != want && (have != 1 || k == 3) {
-                return Ok(Err(format!("the {name} {:?} does not broadcast to {:?}", t.dims(), dims)));
+                return Err(format!("the {name} {:?} does not broadcast to {:?}", t.dims(), dims));
             }
         }
     }
@@ -11957,7 +11987,7 @@ pub(crate) fn rope_f32_fused(
         }
     }
     let (Some(xd), Some(cd), Some(sd)) = (get(&xg), get(&cg), get(&sg)) else {
-        return Ok(Err("an operand is not float32 host storage".to_owned()));
+        return Err("an operand is not float32 host storage".to_owned());
     };
     let strides = |l: &candle_core::Layout, t_dims: &[usize]| -> [usize; 4] {
         let s = l.stride();
@@ -11969,7 +11999,7 @@ pub(crate) fn rope_f32_fused(
     };
     let (xs, cs, ss) = (strides(xl, &dims), strides(cl, ct.dims()), strides(sl, st.dims()));
     if xs[3] != 1 || cs[3] != 1 || ss[3] != 1 {
-        return Ok(Err("an operand's last dim is not unit-stride".to_owned()));
+        return Err("an operand's last dim is not unit-stride".to_owned());
     }
     let (xo, co, so) = (xl.start_offset(), cl.start_offset(), sl.start_offset());
     let half = d / 2;
@@ -11979,7 +12009,7 @@ pub(crate) fn rope_f32_fused(
     // can fall outside its storage below.
     let last = |s: &[usize; 4]| (0..3).map(|k| (dims[k] - 1) * s[k]).sum::<usize>() + d;
     if n > 0 && (xd.len() < xo + last(&xs) || cd.len() < co + last(&cs) || sd.len() < so + last(&ss)) {
-        return Ok(Err("an operand's layout runs past its storage".to_owned()));
+        return Err("an operand's layout runs past its storage".to_owned());
     }
     crate::host_rows::split_out(&mut out, d, ROWS_MIN, |first, part| {
         for (r, dst) in (first..).zip(part.chunks_exact_mut(d)) {
@@ -11996,9 +12026,7 @@ pub(crate) fn rope_f32_fused(
         }
     });
     drop((xg, cg, sg));
-    let out = Tensor::from_vec(out, dims.as_slice(), &Device::Cpu).map_err(|e| candle_err("aten.add.Tensor (fused rotary embedding)", e))?;
-    let out = finish(py, out, TorchDType::Float32)?;
-    Ok(Ok(crate::tensor::promote(py, out)?))
+    Ok(Tensor::from_vec(out, dims.as_slice(), &Device::Cpu))
 }
 
 /// Whether `aten._to_copy` with these arguments hands back exactly its input:

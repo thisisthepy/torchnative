@@ -390,6 +390,62 @@ pub(crate) fn quantized_linear_call(py: Python<'_>, args: &Bound<'_, pyo3::types
     quantized_linear(py, args.get_item(0)?.extract()?, args.get_item(1)?.extract()?, bias)
 }
 
+/// `x` (contiguous `f32`, last dim the weight's columns) times the transposed
+/// weight: the product of `quantized_linear`, which has checked its operands.
+pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core::Result<candle_core::Tensor> {
+    // Rebuilt per call, and that is cheap on purpose: `from_arc` is an `Arc`
+    // clone and a match for every quantised format. It is *not* cheap for
+    // F32/F16/BF16, where it dequantises -- but those are the control path,
+    // not the shipping one.
+    let (out_features, in_features) = q.shape().dims2()?;
+    let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
+    if prefill_dense(rows, q) {
+        // Issue #541: a prefill multiplies many activation rows by the same
+        // weight, and there a fast dense GEMM (Accelerate's on Apple) beats
+        // the integer kernels even with the weight dequantised first, so from
+        // `prefill_rows()` rows the weight is dequantised once and the
+        // activation is not quantised at all. The result is not the decode
+        // path's bits (no activation rounding), which is the trade the issue
+        // asked for; tokens are checked by the bench.
+        let w = dequantize_parallel(q, out_features, in_features)?;
+        let x2 = x.reshape((rows, in_features))?;
+        let mut dims = x.dims().to_vec();
+        *dims.last_mut().unwrap() = out_features;
+        x2.matmul(&w.t()?)?.reshape(dims)
+    } else {
+        let mm = QMatMul::from_arc(Arc::clone(q))?;
+        mm.forward(x)
+    }
+}
+
+/// `multiply` of the same `x` by each of `weights`: in one parallel region with
+/// the rows quantised once where candle has that (`QTensor::matmul_group`), else
+/// one after another. The same bits either way.
+pub(crate) fn multiply_group(weights: &[&Arc<QTensor>], x: &candle_core::Tensor) -> candle_core::Result<Vec<candle_core::Tensor>> {
+    let k = x.dims().last().copied().unwrap_or(0).max(1);
+    let rows = x.elem_count() / k;
+    if !weights.iter().any(|q| prefill_dense(rows, q)) {
+        let refs: Vec<&QTensor> = weights.iter().map(|q| q.as_ref()).collect();
+        let (guard, layout) = x.storage_and_layout();
+        if let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) =
+            (&*guard, layout.contiguous_offsets())
+        {
+            if let Some(out) = QTensor::matmul_group(&refs, &data[from..to])? {
+                let tensors = out.into_iter().map(|out| {
+                    let mut dims = x.dims().to_vec();
+                    let n = out.len() / rows;
+                    if let Some(last) = dims.last_mut() {
+                        *last = n;
+                    }
+                    candle_core::Tensor::from_vec(out, dims, &Device::Cpu)
+                });
+                return tensors.collect();
+            }
+        }
+    }
+    weights.iter().map(|q| multiply(q, x)).collect()
+}
+
 fn quantized_linear(
     py: Python<'_>,
     input: PyTensorBase,
@@ -444,30 +500,7 @@ fn quantized_linear(
         x.contiguous().map_err(|e| candle_err(OP, e))?
     };
 
-    // Rebuilt per call, and that is cheap on purpose: `from_arc` is an `Arc`
-    // clone and a match for every quantised format. It is *not* cheap for
-    // F32/F16/BF16, where it dequantises -- but those are the control path,
-    // not the shipping one.
-    let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
-    let mut out = if prefill_dense(rows, q) {
-        // Issue #541: a prefill multiplies many activation rows by the same
-        // weight, and there a fast dense GEMM (Accelerate's on Apple) beats
-        // the integer kernels even with the weight dequantised first, so from
-        // `prefill_rows()` rows the weight is dequantised once and the
-        // activation is not quantised at all. The result is not the decode
-        // path's bits (no activation rounding), which is the trade the issue
-        // asked for; tokens are checked by the bench.
-        let w = dequantize_parallel(q, out_features, in_features).map_err(|e| candle_err(OP, e))?;
-        let x2 = x.reshape((rows, in_features)).map_err(|e| candle_err(OP, e))?;
-        let mut dims = x.dims().to_vec();
-        *dims.last_mut().unwrap() = out_features;
-        x2.matmul(&w.t().map_err(|e| candle_err(OP, e))?)
-            .and_then(|o| o.reshape(dims))
-            .map_err(|e| candle_err(OP, e))?
-    } else {
-        let mm = QMatMul::from_arc(Arc::clone(q)).map_err(|e| candle_err(OP, e))?;
-        mm.forward(&x).map_err(|e| candle_err(OP, e))?
-    };
+    let mut out = multiply(q, &x).map_err(|e| candle_err(OP, e))?;
 
     if let Some(bias) = bias.as_ref() {
         let b = bias.tensor()?;
