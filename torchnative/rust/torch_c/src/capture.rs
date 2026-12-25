@@ -3532,6 +3532,11 @@ fn match_layer(
     }
     let mut operands = Vec::new();
     for between in (members[0]..last).filter(|&i| !inside(i)) {
+        // A cache made on the spot: it reads nothing, and whatever reads or
+        // writes it is the layer, comes after it, or is refused here in turn.
+        if nodes[between].op == "aten.zeros.default" && nodes[between].args.iter().chain(nodes[between].kwargs.iter().map(|(_, a)| a)).all(|a| value_of(Some(a)).is_none()) {
+            continue;
+        }
         if !CSE_OPS.contains(&nodes[between].op.as_str()) {
             return Err(format!("node {between} ({}) lies between its nodes", nodes[between].op));
         }
