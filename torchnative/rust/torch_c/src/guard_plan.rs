@@ -15,6 +15,8 @@
 //! handed back to the Python object it came from (`PyLeaf`, `PyAccessor`,
 //! `PyManager`), inside the same walk and in the same order.
 
+use std::sync::OnceLock;
+
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
@@ -36,14 +38,7 @@ enum Op {
     /// `DICT_CONTAINS` on an exact `dict`; anything else is the leaf's.
     Contains { key: Py<PyAny>, expect: bool, leaf: Py<PyAny> },
     /// `TENSOR_MATCH` through `TensorBase._guard_same`.
-    Tensor {
-        ptype: usize,
-        dtype: Py<PyAny>,
-        device: Py<PyAny>,
-        requires_grad: bool,
-        sizes: Py<PyTuple>,
-        strides: Py<PyTuple>,
-    },
+    Tensor(Box<TensorWant>),
     /// `DIMENSION_DYNAMIC_MARKING_GUARD` with nothing expected: the marker
     /// attribute is absent.
     Unmarked,
@@ -67,8 +62,6 @@ enum Op {
     Code,
     /// `accessor.get`, called.
     PyAccessor(Py<PyAny>),
-    /// Back to the value the last accessor was applied to.
-    Pop,
     /// `manager._check`, called: a manager of a kind this file does not list.
     PyManager(Py<PyAny>),
     /// `DictGuardManager`: `type(v)` is the recorded one and `dict.__len__(v)`
@@ -81,6 +74,29 @@ enum Op {
     /// The value of item `a` of the kept list.
     ValueAt(usize),
     EndItems,
+    /// `len(v) == a`
+    Len(usize),
+    /// `v` is a `dict` and `dict.__len__(v) == a`
+    DictLen(usize),
+    /// `v[key]`
+    Item(Py<PyAny>),
+    /// `v.__defaults__` or `v.__closure__`, of the function where `v` is a bound method.
+    OfFunction(Py<PyString>),
+    /// `accessor.get`, which finds the dictionary behind a class's `__dict__`
+    /// proxy, called once: a class keeps that dictionary for life, so the pair
+    /// found first answers for as long as the class is the same object.
+    TypeDict { get: Py<PyAny>, held: Box<OnceLock<(Py<PyAny>, Py<PyAny>)>> },
+}
+
+/// What `TENSOR_MATCH` recorded. Boxed so that an operation stays small: the
+/// walk reads thousands of them in a row before every call.
+struct TensorWant {
+    ptype: usize,
+    dtype: Py<PyAny>,
+    device: Py<PyAny>,
+    requires_grad: bool,
+    sizes: Py<PyTuple>,
+    strides: Py<PyTuple>,
 }
 
 impl Op {
@@ -94,14 +110,21 @@ impl Op {
                 visit.call(key)?;
                 visit.call(leaf)
             }
-            Op::Tensor { dtype, device, sizes, strides, .. } => {
-                visit.call(dtype)?;
-                visit.call(device)?;
-                visit.call(sizes)?;
-                visit.call(strides)
+            Op::Tensor(want) => {
+                visit.call(&want.dtype)?;
+                visit.call(&want.device)?;
+                visit.call(&want.sizes)?;
+                visit.call(&want.strides)
             }
-            Op::PyLeaf(o) | Op::DictItem(o) | Op::PyAccessor(o) | Op::PyManager(o) => visit.call(o),
-            Op::Attr(name) => visit.call(name),
+            Op::PyLeaf(o) | Op::DictItem(o) | Op::Item(o) | Op::PyAccessor(o) | Op::PyManager(o) => visit.call(o),
+            Op::Attr(name) | Op::OfFunction(name) => visit.call(name),
+            Op::TypeDict { get, held } => {
+                if let Some((class, dict)) = held.get() {
+                    visit.call(class)?;
+                    visit.call(dict)?;
+                }
+                visit.call(get)
+            }
             _ => Ok(()),
         }
     }
@@ -111,6 +134,9 @@ impl Op {
 #[pyclass(name = "_GuardPlan", module = "torch._C")]
 pub struct PyGuardPlan {
     ops: Vec<Op>,
+    /// After operation `i`: back over this many accessors, each to the value
+    /// it was applied to.
+    pops: Vec<u8>,
     distinct_sets: usize,
     marker: Py<PyString>,
     own_dict: Py<PyString>,
@@ -137,6 +163,7 @@ impl PyGuardPlan {
     #[new]
     fn new(py: Python<'_>, ops: &Bound<'_, PyAny>, distinct_sets: usize) -> PyResult<Self> {
         let mut parsed = Vec::new();
+        let mut pops: Vec<u8> = Vec::new();
         for item in ops.try_iter()? {
             let item = item?;
             let item = item.cast::<PyTuple>().map_err(|_| {
@@ -144,6 +171,13 @@ impl PyGuardPlan {
             })?;
             let code: u32 = item.get_item(0)?.extract()?;
             let arg = |index: usize| item.get_item(index).map(|a| a.unbind());
+            if code == 30 {
+                match pops.last_mut() {
+                    Some(n) if *n < u8::MAX => *n += 1,
+                    _ => return Err(PyValueError::new_err("torch._C._GuardPlan: a step back with nothing before it")),
+                }
+                continue;
+            }
             parsed.push(match code {
                 0 => Op::TypeIs(item.get_item(1)?.extract()?),
                 1 => Op::Is(item.get_item(1)?.extract()?),
@@ -153,14 +187,14 @@ impl PyGuardPlan {
                 5 => Op::IsFalse,
                 6 => Op::Same { value: arg(1)?, leaf: arg(2)? },
                 7 => Op::Contains { key: arg(1)?, expect: item.get_item(2)?.extract()?, leaf: arg(3)? },
-                8 => Op::Tensor {
+                8 => Op::Tensor(Box::new(TensorWant {
                     ptype: item.get_item(1)?.extract()?,
                     dtype: arg(2)?,
                     device: arg(3)?,
                     requires_grad: item.get_item(4)?.extract()?,
                     sizes: item.get_item(5)?.cast_into::<PyTuple>().map_err(PyErr::from)?.unbind(),
                     strides: item.get_item(6)?.cast_into::<PyTuple>().map_err(PyErr::from)?.unbind(),
-                },
+                })),
                 9 => Op::Unmarked,
                 10 => {
                     let set: usize = item.get_item(1)?.extract()?;
@@ -180,7 +214,6 @@ impl PyGuardPlan {
                 25 => Op::TypeOf,
                 26 => Op::Code,
                 29 => Op::PyAccessor(arg(1)?),
-                30 => Op::Pop,
                 31 => Op::PyManager(arg(1)?),
                 32 => Op::DictShape {
                     type_id: item.get_item(1)?.extract()?,
@@ -190,15 +223,22 @@ impl PyGuardPlan {
                 34 => Op::KeyAt(item.get_item(1)?.extract()?),
                 35 => Op::ValueAt(item.get_item(1)?.extract()?),
                 36 => Op::EndItems,
+                37 => Op::Len(item.get_item(1)?.extract()?),
+                38 => Op::DictLen(item.get_item(1)?.extract()?),
+                39 => Op::Item(arg(1)?),
+                40 => Op::OfFunction(item.get_item(1)?.cast_into::<PyString>().map_err(PyErr::from)?.unbind()),
+                41 => Op::TypeDict { get: arg(1)?, held: Box::default() },
                 other => {
                     return Err(PyValueError::new_err(format!(
                         "torch._C._GuardPlan: operation code {other} is not one this build knows"
                     )))
                 }
             });
+            pops.push(0);
         }
         Ok(PyGuardPlan {
             ops: parsed,
+            pops,
             distinct_sets,
             marker: pyo3::intern!(py, "_dynamo_has_dynamic_marking").clone().unbind(),
             own_dict: pyo3::intern!(py, "__dict__").clone().unbind(),
@@ -210,8 +250,9 @@ impl PyGuardPlan {
         })
     }
 
+    /// The operations it was built from, the steps back included.
     fn __len__(&self) -> usize {
-        self.ops.len()
+        self.ops.len() + self.pops.iter().map(|&n| usize::from(n)).sum::<usize>()
     }
 
     /// `True`: every guard of the tree holds for `value`. `False`: not
@@ -222,7 +263,7 @@ impl PyGuardPlan {
         let mut seen: Vec<Vec<usize>> = vec![Vec::new(); self.distinct_sets];
         let mut lists: Vec<Bound<'py, PyList>> = Vec::new();
         let none = py.None();
-        for op in &self.ops {
+        for (op, &back) in self.ops.iter().zip(&self.pops) {
             let pushed = {
                 let Some(v) = stack.last() else {
                     return Ok(false);
@@ -281,8 +322,8 @@ impl PyGuardPlan {
                         }
                         None
                     }
-                    Op::Tensor { ptype, dtype, device, requires_grad, sizes, strides } => {
-                        if v.get_type().as_ptr() as usize != *ptype {
+                    Op::Tensor(want) => {
+                        if v.get_type().as_ptr() as usize != want.ptype {
                             return Ok(false);
                         }
                         let Ok(tensor) = v.cast::<PyTensorBase>() else {
@@ -290,11 +331,11 @@ impl PyGuardPlan {
                         };
                         let same = tensor.borrow()._guard_same(
                             py,
-                            dtype.bind(py),
-                            device.bind(py),
-                            *requires_grad,
-                            sizes.bind(py),
-                            strides.bind(py),
+                            want.dtype.bind(py),
+                            want.device.bind(py),
+                            want.requires_grad,
+                            want.sizes.bind(py),
+                            want.strides.bind(py),
                         )?;
                         if !same {
                             return Ok(false);
@@ -372,20 +413,55 @@ impl PyGuardPlan {
                         None => return Ok(false),
                     },
                     Op::TypeOf => Some(v.get_type().into_any()),
-                    Op::Code => {
+                    Op::Code | Op::OfFunction(_) => {
+                        let name = if let Op::OfFunction(name) = op { name } else { &self.code };
                         let got = if v.get_type().as_ptr() as usize == self.method.0 {
-                            v.getattr(self.method.1.bind(py)).and_then(|f| f.getattr(self.code.bind(py)))
+                            v.getattr(self.method.1.bind(py)).and_then(|f| f.getattr(name.bind(py)))
                         } else {
-                            v.getattr(self.code.bind(py))
+                            v.getattr(name.bind(py))
                         };
                         match got {
-                            Ok(code) => Some(code),
+                            Ok(found) => Some(found),
                             Err(error) => {
                                 swallowed(py, error)?;
                                 return Ok(false);
                             }
                         }
                     }
+                    Op::Len(want) => match v.len() {
+                        Ok(have) if have == *want => None,
+                        Ok(_) => return Ok(false),
+                        Err(error) => {
+                            swallowed(py, error)?;
+                            return Ok(false);
+                        }
+                    },
+                    Op::DictLen(want) => match v.cast::<PyDict>() {
+                        // `PyDict_Size`, as `dict.__len__`: a subclass's own `__len__` is not asked.
+                        Ok(dict) if dict.len() == *want => None,
+                        _ => return Ok(false),
+                    },
+                    Op::Item(key) => match v.get_item(key.bind(py)) {
+                        Ok(got) => Some(got),
+                        Err(error) => {
+                            swallowed(py, error)?;
+                            return Ok(false);
+                        }
+                    },
+                    Op::TypeDict { get, held } => match held.get() {
+                        Some((class, dict)) if v.is(class) => Some(dict.bind(py).clone()),
+                        _ => match get.bind(py).call1((v,)) {
+                            Ok(dict) => {
+                                // Of two threads the first one's pair stays; both are right.
+                                let _ = held.set((v.clone().unbind(), dict.clone().unbind()));
+                                Some(dict)
+                            }
+                            Err(error) => {
+                                swallowed(py, error)?;
+                                return Ok(false);
+                            }
+                        },
+                    },
                     Op::PyAccessor(get) => match get.bind(py).call1((v,)) {
                         Ok(got) => Some(got),
                         Err(error) => {
@@ -393,10 +469,6 @@ impl PyGuardPlan {
                             return Ok(false);
                         }
                     },
-                    Op::Pop => {
-                        stack.pop();
-                        continue;
-                    }
                     Op::DictShape { type_id, size } => {
                         if v.get_type().as_ptr() as usize != *type_id {
                             return Ok(false);
@@ -414,7 +486,7 @@ impl PyGuardPlan {
                             return Ok(false);
                         };
                         lists.push(dict.items());
-                        continue;
+                        None
                     }
                     Op::KeyAt(index) | Op::ValueAt(index) => {
                         let Some(items) = lists.last() else {
@@ -430,13 +502,14 @@ impl PyGuardPlan {
                     }
                     Op::EndItems => {
                         lists.pop();
-                        continue;
+                        None
                     }
                 }
             };
             if let Some(child) = pushed {
                 stack.push(child);
             }
+            stack.truncate(stack.len() - usize::from(back).min(stack.len()));
         }
         Ok(true)
     }
@@ -452,5 +525,6 @@ impl PyGuardPlan {
     /// the plan: a cycle only the collector can break.
     fn __clear__(&mut self) {
         self.ops.clear();
+        self.pops.clear();
     }
 }
