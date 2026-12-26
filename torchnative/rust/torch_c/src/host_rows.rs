@@ -99,6 +99,13 @@ pub(crate) fn split_out<F: Fn(usize, &mut [f32]) + Sync>(out: &mut [f32], unit: 
     });
 }
 
+/// `_C._ask_ahead(way)`: what the kernels for rows of GGML blocks prefetch. For measuring.
+#[pyfunction]
+#[pyo3(name = "_ask_ahead")]
+fn ask_ahead(way: usize) -> usize {
+    candle_core::quantized::ask_ahead(way)
+}
+
 /// `_C._row_threads_counters()`: how many of the calls above were split, for a
 /// test to bracket. Process-wide, never reset.
 #[pyfunction]
@@ -112,5 +119,6 @@ fn row_threads_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(ask_ahead, m)?)?;
     m.add_function(wrap_pyfunction!(row_threads_counters, m)?)
 }
