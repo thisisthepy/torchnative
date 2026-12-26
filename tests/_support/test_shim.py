@@ -11539,7 +11539,9 @@ def test_schema_text_survives_the_round_trip_through_the_transcribed_tables():
     # 407 with `argmin` (#427/#428), +2: `argmin|default` (both tables, one
     # identity) and `argmin|out` (`overloads.json`, transcribed as argmax's
     # is); both declared in the yaml. 407 measured on the shim with them.
-    assert len(keys) == 407, len(keys)
+    # 409 with `__rshift__.Scalar` and `.Tensor` (#596), +2, in `methods.json`
+    # only; both declared in the yaml. 409 measured on the shim with them.
+    assert len(keys) == 409, len(keys)
     from_tables = sorted(
         k for k in keys
         if report["table"][f"{k[0]}|{k[1]}"]["from"] == "tables"
