@@ -375,6 +375,8 @@ jobs:
           TORCHNATIVE_EXPECT_ROWS_KERNEL=smmla python tests/numerics/test_qgemm.py
           TORCHNATIVE_EXPECT_ROWS_KERNEL=sdot TORCHNATIVE_I8MM=0 python tests/numerics/test_qgemm.py
           TORCHNATIVE_EXPECT_ROWS_KERNEL=ggml TORCHNATIVE_INTERLEAVE=0 python tests/numerics/test_qgemm.py
+          TORCHNATIVE_I8MM=0 python tests/numerics/test_fixed_range.py
+          TORCHNATIVE_INTERLEAVE=0 python tests/numerics/test_fixed_range.py
 
       # Issue #437: the Linux example (examples/linux/run.py), on the shim this
       # job installed, after the gate and the golden step so it never changes

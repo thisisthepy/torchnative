@@ -319,6 +319,7 @@ SUITES = {
     "numerics/test_q4ref.py": BOTH,
     "numerics/test_q4kwriter.py": BOTH,
     "numerics/test_qgemm.py": BOTH,
+    "numerics/test_fixed_range.py": BOTH,
     "numerics/test_qprefill.py": BOTH,
     "numerics/test_promote0d.py": BOTH,
     "numerics/test_remeasure2.py": BOTH,

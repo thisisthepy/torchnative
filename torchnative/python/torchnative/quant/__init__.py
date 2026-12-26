@@ -122,6 +122,20 @@ def _(x, handle):
     return x.new_empty((*x.shape[:-1], _LAYERS[handle].out_features))
 
 
+@torch.library.custom_op("torchnative::quantized_linear_srq", mutates_args=())
+def _quantized_linear_srq_op(x: torch.Tensor, handle: int) -> torch.Tensor:
+    """A layer with fixed ranges for its input and its output, as transformers' Gemma has."""
+    layer = _LAYERS[handle]
+    return torch._C._quantized_linear_srq(
+        x, layer.qweight, layer.input_activation_scale, layer.weight_scale, layer.output_activation_scale, layer.bias
+    )
+
+
+@_quantized_linear_srq_op.register_fake
+def _(x, handle):
+    return x.new_empty((*x.shape[:-1], _LAYERS[handle].out_features))
+
+
 class QuantizedLinear(torch.nn.Module):
     """`nn.Linear` with a block-quantised weight.
 
