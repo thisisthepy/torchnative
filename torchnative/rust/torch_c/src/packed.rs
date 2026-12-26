@@ -5,6 +5,8 @@
 //! second, ... value of a byte. Then 16 bytes of a row are, shifted and masked,
 //! a register for each, and the row is read from front to back as it is stored.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use pyo3::prelude::*;
 
 /// `_C._PackedIntegers(path, offset, (rows, columns), bits)`: a private, read-only
@@ -64,6 +66,17 @@ impl PackedIntegers {
         }
     }
 
+    /// What multiplied two or more rows last, in any thread: as `kernel`, or `None`.
+    #[staticmethod]
+    fn ran() -> Option<&'static str> {
+        match RAN.load(Ordering::Relaxed) {
+            0 => None,
+            1 => Some("plain"),
+            2 => Some("sdot"),
+            _ => Some("smmla"),
+        }
+    }
+
     /// Itself: nothing in it changes.
     fn __deepcopy__(slf: Py<Self>, _memo: Bound<'_, PyAny>) -> Py<Self> {
         slf
@@ -101,20 +114,27 @@ impl PackedIntegers {
         let less: Vec<i32> = x.chunks_exact(self.cols).map(|x| added * x.iter().map(|&x| x as i32).sum::<i32>()).collect();
 
         // For SMMLA, whose operands are two rows of eight values: each part of two
-        // rows of `x`, eight values of one and eight of the other in turn.
+        // rows of `x`, eight values of one and eight of the other in turn. A third
+        // row is woven with zeros; one that is left alone is not worth it.
         let woven = if matrix_product() && width.is_multiple_of(16) {
-            let mut woven = vec![0i8; count / AT_ONCE * AT_ONCE * self.cols];
-            for (woven, x) in woven.chunks_exact_mut(2 * self.cols).zip(split.chunks_exact(2 * self.cols)) {
-                let (one, two) = x.split_at(self.cols);
-                for ((to, one), two) in woven.chunks_exact_mut(16).zip(one.chunks_exact(8)).zip(two.chunks_exact(8)) {
-                    to[..8].copy_from_slice(one);
-                    to[8..].copy_from_slice(two);
+            let rows = if count % AT_ONCE == 1 { count - 1 } else { count };
+            let mut woven = vec![0i8; rows.next_multiple_of(2) * self.cols];
+            for (woven, x) in woven.chunks_exact_mut(2 * self.cols).zip(split[..rows * self.cols].chunks(2 * self.cols)) {
+                for (second, x) in x.chunks_exact(self.cols).enumerate() {
+                    for (to, x) in woven.chunks_exact_mut(16).zip(x.chunks_exact(8)) {
+                        to[8 * second..][..8].copy_from_slice(x);
+                    }
                 }
             }
             woven
         } else {
             Vec::new()
         };
+
+        if count > 1 {
+            let ran = if !woven.is_empty() { 3 } else if dot_product() { 2 } else { 1 };
+            RAN.store(ran, Ordering::Relaxed);
+        }
 
         let mut out = vec![0f32; count * self.rows];
         let base = out.as_mut_ptr() as usize;
@@ -127,10 +147,10 @@ impl PackedIntegers {
                 let many = AT_ONCE.min(count - first);
                 let x = &split[first * self.cols..(first + many) * self.cols];
                 let (mut row, end) = (start * UNIT, self.rows.min(end * UNIT));
-                if let Some(woven) = woven.get(first * self.cols..(first + AT_ONCE) * self.cols) {
+                if let Some(woven) = woven.get(first * self.cols..(first + many.next_multiple_of(2)) * self.cols) {
                     while row + 2 <= end {
                         let sums = self.pairs(&self.map[row * width..(row + 2) * width], woven);
-                        for (i, sums) in sums.iter().enumerate() {
+                        for (i, sums) in sums[..many].iter().enumerate() {
                             put(first + i, row, sums[0]);
                             put(first + i, row + 1, sums[1]);
                         }
@@ -182,16 +202,19 @@ impl PackedIntegers {
         out
     }
 
-    /// Two rows of the table by each of [`AT_ONCE`] rows of `x`, woven as `multiply` does it.
+    /// Two rows of the table by each of the two or four ([`AT_ONCE`]) rows of `x`, woven as `multiply` does it.
     #[cfg(target_arch = "aarch64")]
     fn pairs(&self, rows: &[u8], x: &[i8]) -> [[i32; 2]; AT_ONCE] {
         assert!(matrix_product());
         // SAFETY: the CPU has the instruction.
         unsafe {
-            match self.bits {
-                2 => neon::pairs::<2, 4>(rows, x),
-                4 => neon::pairs::<4, 2>(rows, x),
-                _ => neon::pairs::<8, 1>(rows, x),
+            match (self.bits, x.len() / self.cols) {
+                (2, AT_ONCE) => neon::pairs::<2, 4, 2>(rows, x),
+                (4, AT_ONCE) => neon::pairs::<4, 2, 2>(rows, x),
+                (_, AT_ONCE) => neon::pairs::<8, 1, 2>(rows, x),
+                (2, _) => neon::pairs::<2, 4, 1>(rows, x),
+                (4, _) => neon::pairs::<4, 2, 1>(rows, x),
+                _ => neon::pairs::<8, 1, 1>(rows, x),
             }
         }
     }
@@ -252,6 +275,9 @@ impl PackedIntegers {
 
 /// Rows of `x` that are multiplied side by side.
 const AT_ONCE: usize = 4;
+
+/// For `_PackedIntegers.ran`.
+static RAN: AtomicU8 = AtomicU8::new(0);
 
 /// Rows of the table that a thread takes together: the outputs of a cache line.
 const UNIT: usize = 16;
@@ -376,25 +402,24 @@ mod neon {
         acc
     }
 
-    /// Two rows by `AT_ONCE` rows of `x`, woven: `out[i]` is row `i` of `x` by each of the two.
+    /// Two rows by `PAIRS` times two rows of `x`, woven: `out[i]` is row `i` of `x` by each of the two.
     #[target_feature(enable = "dotprod,i8mm")]
-    pub(super) fn pairs<const BITS: usize, const PARTS: usize>(rows: &[u8], x: &[i8]) -> [[i32; 2]; AT_ONCE] {
-        const PAIRS: usize = AT_ONCE / 2;
+    pub(super) fn pairs<const BITS: usize, const PARTS: usize, const PAIRS: usize>(rows: &[u8], x: &[i8]) -> [[i32; 2]; AT_ONCE] {
         let width = rows.len() / 2;
-        assert!(width.is_multiple_of(16) && x.len() == AT_ONCE * PARTS * width);
+        assert!(width.is_multiple_of(16) && x.len() == 2 * PAIRS * PARTS * width && 2 * PAIRS <= AT_ONCE);
         let mut sets = [[[vdupq_n_s32(0); 2]; PAIRS]; PARTS];
         for at in (0..width).step_by(16) {
             // SAFETY: 16 bytes from `at + 16 <= width` on of both rows, and twice as many of each woven part.
             unsafe {
-                let one = values::<BITS, PARTS>(vld1q_u8(rows.as_ptr().add(at)));
-                let two = values::<BITS, PARTS>(vld1q_u8(rows.as_ptr().add(width + at)));
-                for (part, acc) in sets.iter_mut().enumerate() {
-                    let (a, b) = (vreinterpretq_s64_s8(one[part]), vreinterpretq_s64_s8(two[part]));
-                    let halves = [vreinterpretq_s8_s64(vzip1q_s64(a, b)), vreinterpretq_s8_s64(vzip2q_s64(a, b))];
-                    for (pair, acc) in acc.iter_mut().enumerate() {
-                        let x = x.as_ptr().add(2 * ((pair * PARTS + part) * width + at));
-                        for (half, acc) in acc.iter_mut().enumerate() {
-                            *acc = smmla(*acc, vld1q_s8(x.add(16 * half)), halves[half]);
+                let one = vreinterpretq_u64_u8(vld1q_u8(rows.as_ptr().add(at)));
+                let two = vreinterpretq_u64_u8(vld1q_u8(rows.as_ptr().add(width + at)));
+                // Woven before they are taken apart: once for all the parts.
+                for (half, both) in [vzip1q_u64(one, two), vzip2q_u64(one, two)].into_iter().enumerate() {
+                    let values = values::<BITS, PARTS>(vreinterpretq_u8_u64(both));
+                    for (part, acc) in sets.iter_mut().enumerate() {
+                        for (pair, acc) in acc.iter_mut().enumerate() {
+                            let x = x.as_ptr().add(2 * ((pair * PARTS + part) * width + at) + 16 * half);
+                            acc[half] = smmla(acc[half], vld1q_s8(x), values[part]);
                         }
                     }
                 }
