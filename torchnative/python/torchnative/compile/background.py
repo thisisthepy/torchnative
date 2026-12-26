@@ -19,6 +19,8 @@ import sys
 import threading
 import time
 
+from .drafting import let_crop, unread
+
 logger = logging.getLogger(__name__)
 
 # Prompt lengths and rooms of the cache. A size seen to change becomes symbolic, and
@@ -27,6 +29,10 @@ logger = logging.getLogger(__name__)
 # and one more record off their diagonals to check them, the replay makes all others (issue #586). So a
 # caller's own sizes are never recorded, which in a room of 40,960 took gigabytes.
 _PROMPTS = ((5, 64), (9, 96), (13, 96), (9, 128), (13, 128), (20, 160))
+# New tokens of a turn with a drafter. Near the end it drafts fewer: with 4 the first check
+# has at most three tokens, with 3 two. So for each room the number of tokens in a check is
+# seen to change, whatever is accepted (issue #623). With 2 the last check has one token.
+_DRAFTED = (9, 4, 3)
 
 
 # How long after a call the thread still waits: the next token's call follows at once.
@@ -164,8 +170,8 @@ def static_cache(config, max_cache_len):
     transformers makes either way, keeps to the window. transformers' own gives such a
     layer a buffer as long as the window and counts its tokens with a Python integer. A
     graph is good for one value of it, so each token needed a graph of its own. The
-    answers are the same. The cache can also be cut back to an earlier length after the
-    window is full: set `cumulative_length` of every layer.
+    answers are the same. The cache can also be cut back, after the window is full too:
+    `cache.crop(-n)` takes back the last `n` tokens, as in transformers' other caches.
 
     A model whose last layers share keys and values (Gemma 4) computes those layers for
     the last token of a prompt only, but not in a prompt that starts an empty static
@@ -177,6 +183,7 @@ def static_cache(config, max_cache_len):
     cache = StaticCache(config=config, max_cache_len=room)
     cache.layers = [StaticLayer(room) if type(layer) is StaticSlidingWindowLayer else layer for layer in cache.layers]
     cache.torchnative_most = limit
+    let_crop(cache)
     return cache
 
 
@@ -219,6 +226,8 @@ def _with_room(prepare):
             mask = kwargs.get("attention_mask")
             length = mask.shape[-1] if getattr(mask, "ndim", 0) == 2 else 0
             _make_room(cache, max(input_ids.shape[-1], length))
+            if (new := unread(input_ids, kwargs)) is not None:
+                kwargs["next_sequence_length"] = new
         return prepare(input_ids, *args, **kwargs)
 
     return prepare_inputs_for_generation
@@ -251,8 +260,8 @@ def _twin(model):
 class BackgroundCompile:
     """The state of one `in_background` call: `ready`, `error`, `wait()`, `busy()`, `stop()`."""
 
-    def __init__(self, model, engine):
-        self.model, self.engine = model, engine
+    def __init__(self, model, engine, assistant_model=None):
+        self.model, self.engine, self.assistant_model = model, engine, assistant_model
         self.error = None
         self._gate = engine.gate = _GiveWay()
         self._done, self._stop = threading.Event(), threading.Event()
@@ -299,6 +308,12 @@ class BackgroundCompile:
             with torch.no_grad():
                 for at, (length, room) in enumerate(_PROMPTS):
                     self._converse(torch, length, room, 3 if at < 2 else 2)
+                if self.assistant_model is not None:
+                    # The plain calls leave no room for these graphs. The setting is this thread's own.
+                    torch._dynamo.config.recompile_limit += 8
+                    for at, (length, room) in enumerate(_PROMPTS):
+                        for steps in (*_DRAFTED, 2) if at in (0, 1, 3) else _DRAFTED:
+                            self._converse(torch, length, room, steps, assistant_model=self.assistant_model)
         except Exception as error:  # the model goes on uncompiled
             self.error = error
             logger.warning("compiling in the background failed; the model runs uncompiled: %s", error)
@@ -310,7 +325,7 @@ class BackgroundCompile:
             if self._stop.is_set():
                 self._drop()
 
-    def _converse(self, torch, length, room, steps):
+    def _converse(self, torch, length, room, steps, **drafter):
         """A prompt, steps, and a second turn on the same cache."""
         config = self.model.config.get_text_config(decoder=True)
         cache = static_cache(config, _longest_window(config) + room)
@@ -321,17 +336,20 @@ class BackgroundCompile:
             ids = torch.cat([ids, ids[:, :1].expand(1, more)], dim=-1)
             ids = self.model.generate(
                 ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=steps,
-                min_new_tokens=steps, do_sample=False, pad_token_id=0,
+                min_new_tokens=steps, do_sample=False, pad_token_id=0, **drafter,
             )
 
 
-def in_background(model, *, backend="replay"):
+def in_background(model, *, assistant_model=None, backend="replay"):
     """A model on `model`'s weights that is compiled in a thread and usable at once.
 
     `model` is left as it is. The result's `torchnative_compile["background"]` is
     the `BackgroundCompile`. The graphs are for `generate` on one unpadded
     sequence with a `static_cache`, which is a `StaticCache` for a model without sliding
     windows; any other call runs uncompiled.
+
+    With `assistant_model`, transformers' name for a drafter, the check of its tokens is
+    compiled as well, for `generate(assistant_model=...)`. The drafter itself is not.
     """
     from . import attach_to_module
 
@@ -340,7 +358,7 @@ def in_background(model, *, backend="replay"):
     engine = twin.torchnative_compile["engine"]
     twin.prepare_inputs_for_generation = _with_room(twin.prepare_inputs_for_generation)
     engine.translator = -1
-    background = BackgroundCompile(twin, engine)
+    background = BackgroundCompile(twin, engine, assistant_model)
     twin.torchnative_compile["background"] = background
     background._thread.start()
     return twin

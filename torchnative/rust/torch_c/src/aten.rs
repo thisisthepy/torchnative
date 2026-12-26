@@ -13249,6 +13249,23 @@ fn isin_tensor_tensor(
     let (m, n) = (haystack.elem_count(), needles.elem_count());
     let device = haystack.device().clone();
 
+    // A few integers looked for on the CPU: one plain loop for each. `min_new_tokens`
+    // looks for the end tokens in the whole vocabulary at every token (#609).
+    if n <= 16 && device.is_cpu() && storage == candle_core::DType::I64 {
+        let (hay, needles) = (read_stored::<i64>(OP, &haystack)?, read_stored::<i64>(OP, &needles)?);
+        let mut found = vec![0u8; m];
+        for needle in needles.iter() {
+            for (f, v) in found.iter_mut().zip(hay.iter()) {
+                *f |= u8::from(v == needle);
+            }
+        }
+        if invert {
+            found.iter_mut().for_each(|f| *f ^= 1);
+        }
+        let tensor = Tensor::from_vec(found, dims, &device).map_err(|e| candle_err(OP, e))?;
+        return finish(py, tensor, TorchDType::Bool);
+    }
+
     // `[m, n]` bytes per chunk at most `ISIN_CHUNK_BYTES`, so a long
     // `test_elements` costs a few more launches rather than `m * n` bytes of
     // device memory at once. `generate`'s calls are `[1..batch] x [#eos]`, one
@@ -15003,7 +15020,48 @@ fn device_compare_operand(op: &str, tensor: &Tensor) -> PyResult<Tensor> {
     tensor.to_dtype(storage).map_err(|e| candle_err(op, e))
 }
 
+/// A contiguous `f32` tensor on the CPU against one `f32` value, in one plain loop.
+///
+/// candle's broadcast steps through the strides of the single value, which for a row of
+/// logits took ten times as long; top-k and top-p each compare one per token (#609).
+fn compare_with_one(kind: Cmp, lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>> {
+    use candle_core::{CpuStorage, Storage};
+    if rhs.elem_count() != 1 || rhs.rank() > lhs.rank() || !lhs.layout().is_contiguous() {
+        return None;
+    }
+    let one = {
+        let (guard, layout) = rhs.storage_and_layout();
+        match &*guard {
+            Storage::Cpu(CpuStorage::F32(data)) => *data.get(layout.start_offset())?,
+            _ => return None,
+        }
+    };
+    fn each(data: &[f32], holds: impl Fn(f32) -> bool) -> Vec<u8> {
+        data.iter().map(|&v| u8::from(holds(v))).collect()
+    }
+    let out = {
+        let (guard, layout) = lhs.storage_and_layout();
+        let start = layout.start_offset();
+        let data = match &*guard {
+            Storage::Cpu(CpuStorage::F32(data)) => data.get(start..start + lhs.elem_count())?,
+            _ => return None,
+        };
+        match kind {
+            Cmp::Eq => each(data, |v| v == one),
+            Cmp::Ne => each(data, |v| v != one),
+            Cmp::Lt => each(data, |v| v < one),
+            Cmp::Le => each(data, |v| v <= one),
+            Cmp::Ge => each(data, |v| v >= one),
+            Cmp::Gt => each(data, |v| v > one),
+        }
+    };
+    Some(Tensor::from_vec(out, lhs.shape(), lhs.device()))
+}
+
 fn apply_cmp(op: &str, kind: Cmp, lhs: &Tensor, rhs: &Tensor) -> PyResult<Tensor> {
+    if let Some(out) = compare_with_one(kind, lhs, rhs) {
+        return out.map_err(|e| candle_err(op, e));
+    }
     match kind {
         Cmp::Eq => lhs.broadcast_eq(rhs),
         Cmp::Ne => lhs.broadcast_ne(rhs),
@@ -31421,14 +31479,35 @@ fn multinomial_default(
 
     let storage = PyDtype::new(tag).storage(OP)?;
     let device = input.tensor()?.device().clone();
-    let probs = match read_flat(OP, input.tensor()?, tag)? {
-        Flat::Float(v) => v,
-        Flat::Int(_) => unreachable!("the integral dtypes were refused above"),
-    };
     let out_dims: Vec<usize> = if rank == 2 {
         vec![n_dist, n_sample]
     } else {
         vec![n_sample]
+    };
+    // What `generate` asks for each token: one sample of an `f32` row. The same draws and
+    // the same divisions as below, without the row in `f64` four times (#609).
+    if n_sample == 1 && n_categories > 0 && storage == candle_core::DType::F32 && device.is_cpu() {
+        let probs = read_stored::<f32>(OP, input.tensor()?)?;
+        if probs.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "probability tensor contains either `inf`, `nan` or element < 0",
+            ));
+        }
+        if probs.chunks(n_categories).any(|row| row.iter().all(|v| *v == 0.0)) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "invalid multinomial distribution (sum of probabilities <= 0)",
+            ));
+        }
+        let picks: Vec<i64> = {
+            let mut gen = crate::rng::stream(gen_id);
+            probs.chunks(n_categories).map(|row| crate::rng::pick_one(&mut gen, row) as i64).collect()
+        };
+        let tensor = Tensor::from_vec(picks, out_dims, &device).map_err(|e| candle_err(OP, e))?;
+        return finish(py, tensor, TorchDType::Int64);
+    }
+    let probs = match read_flat(OP, input.tensor()?, tag)? {
+        Flat::Float(v) => v,
+        Flat::Int(_) => unreachable!("the integral dtypes were refused above"),
     };
 
     let picks: Vec<i64> = if !replacement || n_sample == 1 {

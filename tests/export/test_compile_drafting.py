@@ -1,0 +1,208 @@
+"""`generate(assistant_model=...)` on a compiled model (issue #623).
+
+transformers refuses to draft with a `StaticCache`, which a compiled model runs on.
+Claims, all against `generate` of the plain model without a drafter:
+
+* the tokens are the same, whatever number is drafted, with a drafter that is always
+  right, one that is mostly wrong, and with prompt lookup;
+* from `in_background(model, assistant_model=...)` every check runs from the graphs, and
+  replays them, in caches of any size;
+* a cache that already holds a part of the prompt is read on from there, where
+  transformers alone reads that part twice and gives other tokens;
+* `crop` takes tokens back, and the caller's cache is a `StaticCache` again afterwards;
+* Gemma 4's drafter, which reads the model's own keys and values, never sees one that
+  was not accepted.
+
+What this cannot find: whether drafting is faster. That is measured with real models.
+"""
+
+import os
+import pathlib
+import sys
+
+os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+_REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "tests" / "_support")]
+
+import torch
+
+import _skip
+from torchnative.compile import attach_to_module, in_background, replay_stats, static_cache
+from transformers import LlamaConfig, LlamaForCausalLM
+from transformers.cache_utils import DynamicCache, StaticCache
+
+_VOCAB = 48
+
+
+def _llama(seed, layers=2):
+    torch.manual_seed(seed)
+    return LlamaForCausalLM(LlamaConfig(
+        vocab_size=_VOCAB, hidden_size=32, intermediate_size=64, num_hidden_layers=layers, num_attention_heads=4,
+        num_key_value_heads=2, max_position_embeddings=2048, eos_token_id=None)).eval()
+
+
+def _gemma():
+    """A small Gemma 4 and its kind of drafter, or None where transformers cannot build one."""
+    try:
+        from transformers import (
+            Gemma4AssistantConfig, Gemma4AssistantForCausalLM, Gemma4ForCausalLM, Gemma4TextConfig)
+
+        both = dict(
+            vocab_size=_VOCAB, head_dim=16, global_head_dim=32, num_attention_heads=2, num_key_value_heads=1,
+            sliding_window=16, pad_token_id=0, bos_token_id=2, eos_token_id=None)
+        kinds = ["sliding_attention", "full_attention"]
+        torch.manual_seed(0)
+        model = Gemma4ForCausalLM(Gemma4TextConfig(
+            hidden_size=32, intermediate_size=64, num_hidden_layers=6, num_kv_shared_layers=2, layer_types=kinds * 3,
+            vocab_size_per_layer_input=_VOCAB, hidden_size_per_layer_input=8, **both)).eval()
+        drafter = Gemma4AssistantForCausalLM(Gemma4AssistantConfig(
+            text_config=dict(
+                hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_kv_shared_layers=2, layer_types=kinds,
+                vocab_size_per_layer_input=0, hidden_size_per_layer_input=0, **both),
+            backbone_hidden_size=32, use_ordered_embeddings=False)).eval()
+    except (ImportError, ValueError) as error:  # 5.23.0: "The set of layer types producing a cache is different"
+        _skip.skip(f"this transformers builds no Gemma 4 drafter: {error}")
+        return None
+    return model, drafter
+
+
+def _ids(n=9):
+    torch.manual_seed(3)
+    return torch.randint(3, _VOCAB, (1, n))
+
+
+def _ask(model, ids, new=24, **kw):
+    return model.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=new, do_sample=False,
+                          pad_token_id=0, **kw)
+
+
+def _drafting(drafter, n):
+    drafter.generation_config.num_assistant_tokens = n
+    drafter.generation_config.num_assistant_tokens_schedule = "constant"
+    drafter.generation_config.assistant_confidence_threshold = 0
+    return drafter
+
+
+def _compiled(model, drafter):
+    fast = in_background(model, assistant_model=drafter)
+    background = fast.torchnative_compile["background"]
+    assert background.wait(300), background.error
+    return fast, background.engine
+
+
+def _check_from_the_graphs(model, drafter, drafted):
+    ids = _ids()
+    want = _ask(model, ids)
+    fast, engine = _compiled(model, _drafting(drafter, 3))
+    made, calls = engine.stats["translate"], 0
+    for n in drafted:
+        for cache in (None, static_cache(model.config, 512)):
+            got = _ask(fast, ids, assistant_model=_drafting(drafter, n), past_key_values=cache)
+            assert torch.equal(got, want), f"{n} drafted: other tokens"
+            calls += 1
+    # Every combination of drafted tokens and room replays: a record for each would fill the
+    # few there are, and from then on every check would run operator by operator.
+    # A prompt read together with its first drafted tokens has three sizes, one too many for
+    # that: one call of each `generate`, with drafters that draft before the prompt is read.
+    replay_stats(reset=True)
+    asked = [(room, n) for room in (512, 640, 768, 1024, 1536, 2048) for n in drafted]
+    for room, n in asked:
+        _ask(fast, ids, assistant_model=_drafting(drafter, n), past_key_values=static_cache(model.config, room))
+    calls += len(asked)
+    stats = replay_stats()
+    assert stats["eager"] + stats["integer_records"] <= len(asked) < stats["replayed"] / 4, stats
+    # The prompt, one call of each `generate`, may miss the graphs; the checks do not.
+    assert engine.stats["translate"] == made and engine.stats.get("missed", 0) <= calls, engine.stats
+    got = _ask(fast, ids, past_key_values=static_cache(model.config, 512))
+    assert torch.equal(got, want), "other tokens without a drafter"
+    fast.torchnative_compile["background"].stop()
+
+
+def test_every_check_runs_from_the_graphs_and_the_tokens_are_the_same():
+    model = _llama(0)
+    # A drafter that is mostly wrong. Not more than 3 tokens: when 4 are wrong, transformers
+    # 5.15.1 fails in the drafter's own `generate`, with upstream torch and without a compile
+    # too ("cannot reshape tensor of 0 elements"); 5.23.0 does not.
+    _check_from_the_graphs(model, _llama(1, layers=1), (1, 2, 3))
+
+
+def test_a_drafter_that_is_always_right_needs_fewer_calls():
+    model = _llama(0)
+    ids, calls = _ids(), []
+    want = _ask(model, ids)
+    fast, _ = _compiled(model, _drafting(_llama(0), 3))
+    fast.register_forward_hook(lambda *a: calls.append(1))
+    assert torch.equal(_ask(fast, ids, assistant_model=_drafting(_llama(0), 3)), want)
+    assert len(calls) <= 24 / 4 + 2, f"{len(calls)} calls for 24 tokens"
+
+
+def test_a_drafter_that_reads_the_models_keys():
+    pair = _gemma()
+    if pair is None:
+        return
+    model, drafter = pair
+    seen = []
+
+    def read(_, args, kwargs):
+        held = int(kwargs["position_ids"].flatten()[-1])
+        seen.append(all(state.shape[2] == held for pair in kwargs["shared_kv_states"].values() for state in pair))
+
+    _check_from_the_graphs(model, drafter, (1, 3, 4, 6))
+    fast, _ = _compiled(model, _drafting(drafter, 3))
+    forward = drafter.forward
+    drafter.forward = lambda *a, **k: (read(drafter, a, k), forward(*a, **k))[1]
+    _ask(fast, _ids(), assistant_model=drafter)
+    assert seen and all(seen), "the drafter saw a key of a token that was not accepted"
+
+
+def test_a_cache_that_holds_a_part_of_the_prompt_is_read_on():
+    model, drafter = _llama(0), _drafting(_llama(1, layers=1), 3)
+    ids = _ids()
+    want = _ask(model, ids)
+    fast, _ = _compiled(model, drafter)
+    for held in (1, 5, 8):
+        cache = static_cache(model.config, 512)
+        with torch.no_grad():
+            model(input_ids=ids[:, :held], past_key_values=cache, use_cache=True)
+        assert torch.equal(_ask(fast, ids, assistant_model=drafter, past_key_values=cache), want), held
+    # A second turn on the same cache.
+    cache = static_cache(model.config, 512)
+    first = _ask(fast, ids, assistant_model=drafter, past_key_values=cache)
+    more = torch.cat([first, _ids(4)], dim=1)
+    assert torch.equal(_ask(fast, more, assistant_model=drafter, past_key_values=cache), _ask(model, more))
+
+
+def test_the_cache_stays_the_callers():
+    model, drafter = _llama(0), _drafting(_llama(1, layers=1), 3)
+    model = attach_to_module(model, backend="eager")
+    ids = _ids()
+    cache = StaticCache(config=model.config, max_cache_len=64)
+    got = _ask(model, ids, assistant_model=drafter, past_key_values=cache)
+    assert type(cache) is StaticCache
+    assert int(cache.get_seq_length()) == got.shape[1] - 1
+    cache.crop(-5)
+    assert int(cache.get_seq_length()) == got.shape[1] - 6
+    cache.crop(0)
+    assert int(cache.get_seq_length()) == got.shape[1] - 6
+    assert torch.equal(_ask(model, got[:, :-3], new=3, past_key_values=cache), got)
+
+
+def test_a_cache_of_another_kind_is_left_to_transformers():
+    model, drafter = _llama(0), _drafting(_llama(1, layers=1), 3)
+    ids = _ids()
+    fast, _ = _compiled(model, None)
+    cache = DynamicCache(config=model.config)
+    assert torch.equal(_ask(fast, ids, assistant_model=drafter, past_key_values=cache), _ask(model, ids))
+
+
+def test_prompt_lookup():
+    model = _llama(0)
+    ids = _ids().repeat(1, 3)
+    want = _ask(model, ids)
+    fast, _ = _compiled(model, None)
+    assert torch.equal(_ask(fast, ids, prompt_lookup_num_tokens=3), want)
+
+
+if __name__ == "__main__":
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
+    raise SystemExit(1 if _skip.run_tests(tests, suite="test_compile_drafting") else 0)

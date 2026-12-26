@@ -1304,6 +1304,42 @@ def test_a_new_length_replays_a_blend_of_two_records_and_records_nothing():
     print(f"ok   compile_replay: new lengths replay blends of two records, equal to eager ({stats})")
 
 
+def test_records_that_hold_nan_are_blended_and_a_zero_keeps_its_sign():
+    """nan does not equal itself, so two records of one program looked different, and the
+    graph kept a record per length until they were full and ran eagerly from then on. Google's
+    Gemma 4 checkpoints have such a program (#623)."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, C = got
+    import torch.nn as nn
+
+    class Filled(nn.Module):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(0)
+            self.lin = nn.Linear(4, 4)
+
+        def forward(self, x):
+            nan, zero = torch.full((1,), float("nan")), torch.full((1,), -0.0)
+            y = self.lin(x)
+            return torch.where(y > 0, y, nan), torch.where(y > 0, y, zero), x.shape[1]
+
+    eager, compiled = Filled(), Filled()
+    C.replay_stats(reset=True)
+    C.attach_to_module(compiled, backend="replay")
+    with torch.no_grad():
+        for length in (6, 3, 5, 7, *range(8, 30)):
+            x = torch.randn(1, length, 4)
+            want, have = eager(x), compiled(x)
+            assert torch.equal(have[0].isnan(), want[0].isnan()) and want[0].isnan().any(), length
+            assert torch.equal(1 / have[1], 1 / want[1]) and (1 / want[1]).min() == float("-inf"), length
+    stats = C.replay_stats()
+    assert stats["eager"] == 0 and stats["integer_records"] == 3 and not stats["reasons"], stats
+    print(f"ok   compile_replay: records that hold nan are blended ({stats})")
+
+
 def test_a_cat_of_one_tensor_and_empties_hands_the_tensor_on_without_the_copy():
     """`DynamicCache` starts a layer's cache as `cat([empty, k])`: a copy of `k` (#536).
     When nothing writes to either, the replay hands `k` on; the value is the same, and a

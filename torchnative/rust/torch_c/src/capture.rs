@@ -2800,7 +2800,14 @@ impl<'py> Blend<'py> {
                     let v = self.int(p, q, what)?;
                     return Ok(Arg::Literal(v.into_pyobject(self.py).map_err(|e| e.to_string())?.into_any().unbind()));
                 }
-                let same = x.get_type().is(&y.get_type()) && x.eq(y).unwrap_or(false);
+                // A float by what it is: nan, which some checkpoints of Gemma 4 fill a tensor
+                // with, does not equal itself, and 0.0 equals -0.0 (issue #623).
+                let float = |o: &Bound<'_, PyAny>| o.cast::<pyo3::types::PyFloat>().ok().map(|v| v.value());
+                let same = x.get_type().is(&y.get_type())
+                    && match (float(x), float(y)) {
+                        (Some(p), Some(q)) => p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan()),
+                        _ => x.eq(y).unwrap_or(false),
+                    };
                 if same {
                     Ok(Arg::Literal(x.clone().unbind()))
                 } else {

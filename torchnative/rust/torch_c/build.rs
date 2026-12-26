@@ -38,10 +38,10 @@ fn main() {
     // auto-declares the keys it knows (features, targets) and cannot know a
     // custom one used inside a `[target.'cfg(...)']` table.
     //
-    // Only this key is declared. `torch_c_no_accelerate` is spelled in
-    // `Cargo.toml` and nowhere in the source, so it needs no declaration and
-    // adding one here would be a change to something this round did not touch.
+    // `torch_c_no_accelerate` leaves Accelerate out (`Cargo.toml`), and
+    // `quant.rs` calls it only where it is linked.
     println!("cargo::rustc-check-cfg=cfg(torch_c_cuda)");
+    println!("cargo::rustc-check-cfg=cfg(torch_c_no_accelerate)");
 
     // The compute capability the CUDA kernels were compiled for, read at *this*
     // crate's compile time and baked in so `device.rs` can compare a running

@@ -253,6 +253,7 @@ SUITES = {
     "export/test_compile_qwen3_decode.py": BOTH,
     "export/test_compile_skip.py": BOTH,
     "export/test_compile_static_cache.py": BOTH,
+    "export/test_compile_drafting.py": BOTH,
     "export/test_compile_torch.py": BOTH,
     # Issue #315. macOS: the host shim is built with the `executorch` feature
     # there (install_shim.sh / run.sh), and a missing runtime is a FAIL. Linux:

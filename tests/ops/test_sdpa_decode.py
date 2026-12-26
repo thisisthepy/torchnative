@@ -483,7 +483,10 @@ def test_grouped_query_heads_equal_the_repeated_cache_bit_for_bit():
 
 # --- subprocess measurements: thread count and the off switch -----------------
 
-_WORKER_SHAPES = ((4, 9, 3, 1, 74, 64), (1, 9, 3, 4, 300, 64), (2, 4, 2, 8, 33, 80), (1, 2, 2, 3, 7, 13))
+# The one-row shapes are a decode step of Qwen3-0.6B (2 query heads to a key/value
+# head), Gemma 4 E4B (4), SmolLM2-135M (3) and a model that shares no heads.
+_WORKER_SHAPES = ((4, 9, 3, 1, 74, 64), (1, 9, 3, 4, 300, 64), (2, 4, 2, 8, 33, 80), (1, 2, 2, 3, 7, 13),
+                  (1, 16, 8, 1, 61, 128), (1, 8, 2, 1, 61, 256), (1, 9, 3, 1, 61, 64), (1, 8, 8, 1, 61, 64))
 
 
 def _worker():
@@ -534,6 +537,11 @@ def test_thread_count_cannot_move_a_bit_and_the_switch_falls_back():
     default = _run_worker({})
     one_thread = _run_worker({"CANDLE_NUM_THREADS": "1"})
     split_all = _run_worker({"TORCHNATIVE_SDPA_DECODE_THREAD_MADDS": "0"})
+    # How many threads there are decides whether heads that share keys are computed
+    # four, two or one at a time.
+    splits = {n: _run_worker({"TORCHNATIVE_SDPA_DECODE_THREAD_MADDS": "0", "CANDLE_NUM_THREADS": str(n)})
+              for n in (2, 3, 5, 9)}
+    by_row = _run_worker({"TORCHNATIVE_SDPA_DECODE_GROUP_TILES": "0"})
     switched_off = _run_worker({"TORCHNATIVE_SDPA_DECODE": "0"})
 
     n_shapes = len(_WORKER_SHAPES)
@@ -551,6 +559,10 @@ def test_thread_count_cannot_move_a_bit_and_the_switch_falls_back():
     for key in default["digests"]:
         assert default["digests"][key] == one_thread["digests"][key], f"{key}: one thread moved a bit"
         assert default["digests"][key] == split_all["digests"][key], f"{key}: a forced split moved a bit"
+        assert default["digests"][key] == by_row["digests"][key], f"{key}: heads computed together moved a bit"
+        for n, split in splits.items():
+            assert split["counters"]["threads"] == n and split["threaded_calls"] == n_shapes, split["counters"]
+            assert default["digests"][key] == split["digests"][key], f"{key}: {n} threads moved a bit"
         assert default["layouts"][key] == switched_off["layouts"][key], (
             f"{key}: the kernel's pair is laid out differently from the general path's: "
             f"kernel {default['layouts'][key]}, general path {switched_off['layouts'][key]}")
