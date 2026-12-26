@@ -24139,6 +24139,16 @@ impl Flat {
     }
 }
 
+/// `read_flat` in the tensor's own dtype: the same download to the host, for the
+/// dtypes a kernel need not widen (#505).
+fn read_stored<T: candle_core::WithDType>(op: &str, tensor: &Tensor) -> PyResult<Vec<T>> {
+    tensor
+        .contiguous()
+        .and_then(|t| t.flatten_all())
+        .and_then(|t| t.to_vec1::<T>())
+        .map_err(|e| candle_err(op, e))
+}
+
 fn read_flat(op: &str, tensor: &Tensor, tag: TorchDType) -> PyResult<Flat> {
     let flat = tensor
         .contiguous()
@@ -24478,11 +24488,7 @@ fn order_f32_along(
     keep: usize,
     algo: OrderAlgo,
 ) -> PyResult<Ordered> {
-    let source = input
-        .contiguous()
-        .and_then(|t| t.flatten_all())
-        .and_then(|t| t.to_vec1::<f32>())
-        .map_err(|e| candle_err(op, e))?;
+    let source = read_stored::<f32>(op, input)?;
     let mut values = vec![0f32; outer * keep * inner];
     let mut indices = vec![0i64; outer * keep * inner];
     let (values_ptr, indices_ptr) = (values.as_mut_ptr() as usize, indices.as_mut_ptr() as usize);
@@ -30540,11 +30546,8 @@ fn scatter_src(
     // (`TopPLogitsWarper`), so the two common dtypes are not widened (#505).
     macro_rules! as_stored {
         ($t:ty) => {{
-            let flat = |t: &Tensor| {
-                t.contiguous().and_then(|t| t.flatten_all()).and_then(|t| t.to_vec1::<$t>()).map_err(|e| candle_err(OP, e))
-            };
-            let mut out = flat(x)?;
-            shape.write(&mut out, &flat(y)?, &positions)?;
+            let mut out = read_stored::<$t>(OP, x)?;
+            shape.write(&mut out, &read_stored::<$t>(OP, y)?, &positions)?;
             Tensor::from_vec(out, self_dims.clone(), &device).map_err(|e| candle_err(OP, e))?
         }};
     }
