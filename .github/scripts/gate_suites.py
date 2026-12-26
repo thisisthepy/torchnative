@@ -245,6 +245,7 @@ SUITES = {
     "export/test_compile_backend.py": BOTH,
     "export/test_compile_replay.py": BOTH,
     "export/test_decoder_layer.py": BOTH,
+    "export/test_float_run.py": BOTH,
     "export/test_background_compile.py": BOTH,
     "export/test_sliding_window.py": BOTH,
     "export/test_compile_dynamic.py": BOTH,

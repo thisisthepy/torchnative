@@ -11705,6 +11705,59 @@ fn in_lanes(x: &Tensor, each: fn(&[f32], &mut [f32])) -> candle_core::Result<Opt
     Tensor::from_vec(out, x.shape(), x.device()).map(Some)
 }
 
+/// `gelu(x, approximate="tanh")` of a float tensor.
+pub(crate) fn gelu_tanh(x: &Tensor) -> candle_core::Result<Tensor> {
+    // `0.5 · v · (1 + tanh(β·(v + κ·v³)))`, ATen's association exactly.
+    // `affine(mul, add)` narrows both constants to the tensor's dtype
+    // before it multiplies, so β arrives as the `float32` nearest for a
+    // `float32` tensor -- which is what upstream's `opmath_t` constant is.
+    const BETA: f64 = std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::SQRT_2 * 0.5;
+    const KAPPA: f64 = 0.044715;
+    let gelu = |x: &Tensor| {
+        let cube = x.mul(x)?.mul(x)?;
+        let inner = x.add(&cube.affine(KAPPA, 0.0)?)?.affine(BETA, 0.0)?;
+        x.affine(0.5, 0.0)?.mul(&inner.tanh()?.affine(1.0, 1.0)?)
+    };
+    #[cfg(target_arch = "aarch64")]
+    let whole = in_lanes(x, crate::tanh_lanes::gelu)?;
+    #[cfg(not(target_arch = "aarch64"))]
+    let whole = in_parts(x, gelu)?;
+    match whole {
+        Some(out) => Ok(out),
+        None => gelu(x),
+    }
+}
+
+/// `a * b` for two contiguous `f32` host tensors of one shape, or where one of them is
+/// a single value: one rounding an element, as the kernel of `aten.mul.Tensor` does.
+/// `None` for any other pair.
+pub(crate) fn product(a: &Tensor, b: &Tensor) -> candle_core::Result<Option<Tensor>> {
+    use candle_core::{CpuStorage, Storage};
+    const UNIT: usize = 512;
+    let (a, b) = if a.elem_count() == 1 { (b, a) } else { (a, b) };
+    if a.dims() != b.dims() && (b.elem_count() != 1 || b.rank() > a.rank()) {
+        return Ok(None);
+    }
+    let ((ag, al), (bg, bl)) = (a.storage_and_layout(), b.storage_and_layout());
+    let (Storage::Cpu(CpuStorage::F32(ad)), Storage::Cpu(CpuStorage::F32(bd))) = (&*ag, &*bg) else {
+        return Ok(None);
+    };
+    let (Some((a0, a1)), Some((b0, b1))) = (al.contiguous_offsets(), bl.contiguous_offsets()) else {
+        return Ok(None);
+    };
+    let (x, y) = (&ad[a0..a1], &bd[b0..b1]);
+    let mut out = vec![0f32; x.len()];
+    crate::host_rows::split_out(&mut out, UNIT, crate::host_rows::split_from(SILU_MIN), |first, part| {
+        let x = &x[first * UNIT..];
+        if let [y] = y {
+            part.iter_mut().zip(x).for_each(|(out, x)| *out = x * y);
+        } else {
+            part.iter_mut().zip(x).zip(&y[first * UNIT..]).for_each(|((out, x), y)| *out = x * y);
+        }
+    });
+    Tensor::from_vec(out, a.dims(), &Device::Cpu).map(Some)
+}
+
 /// `silu(gate) * up` for two `f32` host tensors of one shape: in parts where
 /// `silu_mul_split` takes them, else the two steps whole. The same bits either
 /// way.
@@ -16986,25 +17039,7 @@ fn gelu_default(
     let x = input.tensor()?.fast_to(acc).map_err(|e| candle_err(OP, e))?;
 
     let out = if use_tanh {
-        // `0.5 · v · (1 + tanh(β·(v + κ·v³)))`, ATen's association exactly.
-        // `affine(mul, add)` narrows both constants to the tensor's dtype
-        // before it multiplies, so β arrives as the `float32` nearest for a
-        // `float32` tensor -- which is what upstream's `opmath_t` constant is.
-        const BETA: f64 = std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::SQRT_2 * 0.5;
-        const KAPPA: f64 = 0.044715;
-        let gelu = |x: &Tensor| {
-            let cube = x.mul(x)?.mul(x)?;
-            let inner = x.add(&cube.affine(KAPPA, 0.0)?)?.affine(BETA, 0.0)?;
-            x.affine(0.5, 0.0)?.mul(&inner.tanh()?.affine(1.0, 1.0)?)
-        };
-        #[cfg(target_arch = "aarch64")]
-        let whole = in_lanes(&x, crate::tanh_lanes::gelu);
-        #[cfg(not(target_arch = "aarch64"))]
-        let whole = in_parts(&x, gelu);
-        match whole.map_err(|e| candle_err(OP, e))? {
-            Some(out) => out,
-            None => gelu(&x).map_err(|e| candle_err(OP, e))?,
-        }
+        gelu_tanh(&x).map_err(|e| candle_err(OP, e))?
     } else {
         // `(erf(v/√2) + 1) · 0.5 · v` -- candle's `gelu_erf`, `libm::erf(f)`.
         x.gelu_erf().map_err(|e| candle_err(OP, e))?
