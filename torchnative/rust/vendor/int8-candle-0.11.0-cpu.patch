@@ -3642,7 +3642,7 @@ index dc1cea8..43dc6b4 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..6c36e31 100644
+index 0756103..ac4efe7 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
 @@ -1,3 +1,5 @@
@@ -3651,7 +3651,7 @@ index 0756103..6c36e31 100644
  #[cfg(target_feature = "dotprod")]
  use super::k_quants::BlockQ4Kx8;
  use super::k_quants::{
-@@ -196,6 +198,1040 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
+@@ -196,6 +198,1051 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
      }
  }
  
@@ -4347,6 +4347,25 @@ index 0756103..6c36e31 100644
 +    }
 +}
 +
++/// Asks for the weights `dot_1row_raw` and `dot_few_rows_raw` read soon: `x` is in one
++/// row of a group, the same place in the next group is `next` bytes on. Four rows
++/// that lie apart end together, and a core's own prefetching starts anew at the
++/// next four (torchnative, issue #636). Once per line of 64 bytes, about three
++/// blocks of 18 or two of 34: more requests than that cost an Apple M1 time.
++#[cfg(target_arch = "aarch64")]
++#[inline(always)]
++unsafe fn ask_ahead<const NIBBLES: bool>(b: usize, x: *const u8, next: usize) {
++    if b % (if NIBBLES { 3 } else { 2 }) == 0 {
++        core::arch::asm!(
++            "prfm pldl1keep, [{x}]",
++            "prfm pldl2keep, [{next}]",
++            x = in(reg) x.wrapping_add(256),
++            next = in(reg) x.wrapping_add(next),
++            options(nostack, readonly, preserves_flags),
++        );
++    }
++}
++
 +/// `dot_1row_raw` for `R` rows, two or three, at once (issue #623): they share the
 +/// loads of the weights, their nibbles taken apart and their scales.
 +#[cfg(target_arch = "aarch64")]
@@ -4385,11 +4404,7 @@ index 0756103..6c36e31 100644
 +            });
 +            let mut acc = [[vdupq_n_s32(0); 4]; R];
 +            for (c, &x) in x.iter().enumerate() {
-+                core::arch::asm!(
-+                    "prfm pldl1keep, [{x}]",
-+                    x = in(reg) x.wrapping_add(256),
-+                    options(nostack, readonly, preserves_flags),
-+                );
++                ask_ahead::<NIBBLES>(b, x, group.len());
 +                let (low, high) = if NIBBLES {
 +                    let v = veorq_s8(vld1q_s8(x.add(2) as *const i8), vdupq_n_s8(0x88u8 as i8));
 +                    (vshlq_n_s8::<4>(v), vandq_s8(v, vdupq_n_s8(-16)))
@@ -4505,11 +4520,7 @@ index 0756103..6c36e31 100644
 +                )
 +            };
 +            let dot = |x: *const u8| {
-+                core::arch::asm!(
-+                    "prfm pldl1keep, [{x}]",
-+                    x = in(reg) x.wrapping_add(256),
-+                    options(nostack, readonly, preserves_flags),
-+                );
++                ask_ahead::<NIBBLES>(b, x, group.len());
 +                let (low, high) = if NIBBLES {
 +                    // The stored `v + 8` becomes `16 v`, as `load_words` leaves it.
 +                    let v = veorq_s8(vld1q_s8(x.add(2) as *const i8), vdupq_n_s8(0x88u8 as i8));
@@ -4692,7 +4703,7 @@ index 0756103..6c36e31 100644
  #[inline(always)]
  pub(crate) fn vec_dot_4_q8_0_q8_0(
      n: usize,
-@@ -418,6 +1454,14 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+@@ -418,6 +1465,14 @@ pub(crate) fn vec_dot_4_q6k_q8k(
      let mut sum2 = 0f32;
      let mut sum3 = 0f32;
  
@@ -4707,7 +4718,7 @@ index 0756103..6c36e31 100644
      unsafe {
          let m4b = vdupq_n_u8(0xF);
          let mone = vdupq_n_u8(3);
-@@ -475,10 +1519,10 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+@@ -475,10 +1530,10 @@ pub(crate) fn vec_dot_4_q6k_q8k(
              let mut sc_3 = x3.scales.as_ptr();
              let mut q8 = y.qs.as_ptr();
  
@@ -4722,7 +4733,7 @@ index 0756103..6c36e31 100644
  
              for _j in 0..QK_K / 128 {
                  // Load Q8K bytes once - shared across all four columns.
-@@ -496,6 +1540,9 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+@@ -496,6 +1551,9 @@ pub(crate) fn vec_dot_4_q6k_q8k(
                          let q6b = vld1q_u8_x4($q6);
                          $q6 = $q6.add(64);
  
@@ -4732,7 +4743,7 @@ index 0756103..6c36e31 100644
                          // First half: low nibbles of ql + bits[1:0] and bits[3:2] of qh.
                          let qh00 = vshlq_n_u8(vandq_u8(mone, qhb.0), 4);
                          let qh01 = vshlq_n_u8(vandq_u8(mone, qhb.1), 4);
-@@ -507,17 +1554,16 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+@@ -507,17 +1565,16 @@ pub(crate) fn vec_dot_4_q6k_q8k(
                          let q6b2 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q6b.2, m4b), qh10));
                          let q6b3 = vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q6b.3, m4b), qh11));
  
@@ -4760,7 +4771,7 @@ index 0756103..6c36e31 100644
  
                          // Second half: high nibbles of ql + bits[5:4] and bits[7:6] of qh.
                          let qh20 = vshlq_n_u8(vandq_u8(mone, vshrq_n_u8(qhb.0, 4)), 4);
-@@ -530,17 +1576,16 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+@@ -530,17 +1587,16 @@ pub(crate) fn vec_dot_4_q6k_q8k(
                          let q6b2 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q6b.2, 4), qh30));
                          let q6b3 = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(q6b.3, 4), qh31));
  
@@ -4788,7 +4799,7 @@ index 0756103..6c36e31 100644
                      };
                  }
  
-@@ -550,10 +1595,10 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+@@ -550,10 +1606,10 @@ pub(crate) fn vec_dot_4_q6k_q8k(
                  process_col!(q6_3, qh_3, sc_3, isum3);
              }
  
