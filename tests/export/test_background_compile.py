@@ -213,6 +213,27 @@ def test_models_of_one_class_compiled_after_and_beside_each_other_do_not_disturb
         _state(fast)[0].stop()
 
 
+def test_two_compiles_trace_one_after_the_other():
+    """Dynamo reads guard values through names in one dict of the process. Two traces at once
+    took each other's: a compile failed, `'StaticCache' object has no attribute '_parameters'`."""
+    from torch._dynamo.convert_frame import compile_lock
+
+    traced = threading.Event()
+
+    def backend(gm, example_inputs):
+        traced.set()
+        return gm.forward
+
+    with compile_lock:  # another model is being traced
+        fast = in_background(_model(), backend=backend)
+        early = traced.wait(5)
+    background, _ = _state(fast)
+    assert background.wait(240), background.error
+    assert not early, "a trace went on beside another"
+    assert traced.is_set()
+    background.stop()
+
+
 def test_stopping_frees_the_weights():
     plain = _model()
     weight = weakref.ref(plain.model.layers[0].mlp.up_proj)

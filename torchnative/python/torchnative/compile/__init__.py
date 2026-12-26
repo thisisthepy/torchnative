@@ -1065,6 +1065,8 @@ class Engine:
         return newfn(*args, **kwargs)
 
     def _translate(self, frame, fs, static=False):
+        from torch._dynamo import convert_frame
+
         from .. import _dynamo_fills
 
         rec = self._causes
@@ -1073,6 +1075,10 @@ class Engine:
             rec.last = None
         try:
             with contextlib.ExitStack() as stack:
+                # One trace at a time in the process, as upstream: its `CatchErrorsWrapper`,
+                # which the engine does not go through, holds this lock. Two at once read
+                # guard values through the same names in one shared dict.
+                stack.enter_context(convert_frame.compile_lock)
                 stack.enter_context(_as_plain_tensors(_baseless_views(frame.f_locals)))
                 if static:
                     import torch._dynamo.config as dc
