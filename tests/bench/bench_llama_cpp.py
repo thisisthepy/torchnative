@@ -392,6 +392,13 @@ def worker_main(task_json: str) -> None:
     warmup = int(task.get("warmup", 1))
     do_profile = bool(task.get("profile", False))
     gguf_dir = task.get("gguf_dir", _DEFAULT_GGUF_DIR)
+    # Optional overrides, used by bench_competitors.py (smoke runs and the precision axis).
+    global PREFILL_LENGTHS, DECODE_STEPS, STATIC_CACHE_LEN
+    if task.get("prefill_lengths"):
+        PREFILL_LENGTHS = [int(x) for x in task["prefill_lengths"]]
+    if task.get("decode_steps"):
+        DECODE_STEPS = int(task["decode_steps"])
+        STATIC_CACHE_LEN = DECODE_STEPS + 16
 
     site = task.get("gguf_site")
     if site and site not in sys.path:
@@ -402,6 +409,8 @@ def worker_main(task_json: str) -> None:
     from torchnative.transformers import AutoModelForCausalLM
     from transformers import AutoTokenizer
 
+    # The dense and re-quantised smollm2 loads use this dtype (default float32, as before).
+    WDT = getattr(torch, task.get("dtype", "float32"))
     cfg = MODEL_CONFIGS[model_key]
     snap_path = cfg["hf_snapshot"]
     gguf_filename = cfg["gguf_files"].get(format_key)
@@ -410,6 +419,7 @@ def worker_main(task_json: str) -> None:
     out: Dict[str, Any] = {
         "model": model_key,
         "format": format_key,
+        "dtype": task.get("dtype", "float32"),
         "device": device_name,
         "mode": mode,
         "torch_version": torch.__version__,
@@ -436,12 +446,12 @@ def worker_main(task_json: str) -> None:
     elif model_key == "smollm2-135m":
         if mode == "dense":
             model = AutoModelForCausalLM.from_pretrained(
-                snap_path, dtype=torch.float32, attn_implementation="sdpa"
+                snap_path, dtype=WDT, attn_implementation="sdpa"
             ).to(device_name)
         elif mode == "quant":
             # Load dense float32, move to device FIRST, then quantize_
             model = AutoModelForCausalLM.from_pretrained(
-                snap_path, dtype=torch.float32, attn_implementation="sdpa"
+                snap_path, dtype=WDT, attn_implementation="sdpa"
             ).to(device_name)
             q_report = tn_quant.quantize_(model, format=format_key)
             out["quant_report"] = str(q_report)
