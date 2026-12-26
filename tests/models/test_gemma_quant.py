@@ -41,6 +41,7 @@ else:
     UNPACK = {2: gemma_quant._unpack_int2, 4: gemma_quant._unpack_int4, 8: lambda packed, _: packed}
 
 VOCABULARY = 300
+MULTIPLIES_FAST = torch._C._PackedIntegers.kernel() != "plain"
 
 
 def test_right_shift():
@@ -152,10 +153,10 @@ def checkpoint(folder, bits_of_head=2, hidden=256):
     return state
 
 
-def load(folder, quantizer, dtype=torch.float32):
+def load(folder, quantizer, dtype=torch.float32, **how):
     AUTO_QUANTIZER_MAPPING["gemma"] = quantizer
     try:
-        return transformers.Gemma4ForCausalLM.from_pretrained(folder, dtype=dtype, local_files_only=True).eval()
+        return transformers.Gemma4ForCausalLM.from_pretrained(folder, dtype=dtype, local_files_only=True, **how).eval()
     finally:
         AUTO_QUANTIZER_MAPPING["gemma"] = OURS
 
@@ -175,7 +176,7 @@ def gemma_test_a_loaded_model_answers_as_with_transformers_layers():
         for name, module in ours.named_modules():
             if isinstance(module, hf.GemmaQuantizedLinear):
                 packed = state[f"{name}.weight"]
-                assert torch.equal(torch._C._dequantize(module.qweight),
+                assert torch.equal(torch._C._quantized_embedding(torch.arange(module.out_features), module.qweight),
                                    UNPACK[module.num_bits](packed, module.in_features).to(torch.float32)), name
         assert ours.hf_quantizer.pre_quantized and not ours.hf_quantizer.is_serializable
         prompt = torch.tensor([[1, 17, 40, 3, 250, 9, 77]])
@@ -215,6 +216,107 @@ def gemma_test_the_table_is_unpacked_only_where_it_is_read():
         ids = torch.tensor([[5, 0, 299]])
         for name in ("embed_tokens", "embed_tokens_per_layer"):
             assert torch.equal(getattr(ours.model, name)(ids), getattr(upstream.model, name)(ids))
+
+
+def gemma_test_tables_and_a_bfloat16_layer_stay_in_the_file():
+    from safetensors.torch import load_file, save_file
+
+    with tempfile.TemporaryDirectory() as folder:
+        checkpoint(folder)
+        path = os.path.join(folder, "model.safetensors")
+        name = "model.per_layer_model_projection.weight"
+        state = load_file(path)
+        state[name] = state[name].to(torch.bfloat16)
+        # Names of the inner model, to which the loader adds the prefix.
+        state = {key.removeprefix("model."): value for key, value in state.items()}
+        wide = state[name.removeprefix("model.")].to(torch.float32)
+        save_file(state, path, metadata={"format": "pt"})
+        ours = load(folder, OURS)
+        mapped = ours.hf_quantizer.mapped
+        tables = ["model.embed_tokens.embedding_quantized", "model.embed_tokens_per_layer.embedding_quantized"]
+        layers = [f"{layer}.weight" for layer in ours.hf_quantizer.converted] if MULTIPLIES_FAST else []
+        assert sorted(mapped) == sorted([*tables, name, *layers]), mapped
+        ours.to("cpu")
+        assert not set(mapped) & {key for key, _ in ours.named_parameters()}
+        projection = ours.model.per_layer_model_projection
+        assert torch._C._quantized_format(projection.qweight) == "bf16"
+        assert (projection.weight.dtype, projection.weight.shape) == (torch.float32, wide.shape)
+        for rows in (1, 4, 5, 9):
+            x = torch.randn(rows, projection.in_features)
+            assert relative(projection(x), torch.nn.functional.linear(x, wide)) < 1e-5, rows
+        prompt = torch.tensor([[1, 17, 40, 3, 250, 9, 77]])
+        answer = generate(ours, prompt)
+        # The text part of a larger model, whose names the caller changes.
+        whole = {f"model.language_model.{key}" if not key.startswith("lm_head") else key: value
+                 for key, value in state.items()}
+        save_file({**whole, "model.vision_tower.other.weight": torch.zeros(3)}, path, metadata={"format": "pt"})
+        text = load(folder, OURS, key_mapping={r"^model\.language_model\.": "model."})
+        assert sorted(text.hf_quantizer.mapped) == sorted(mapped), text.hf_quantizer.mapped
+        assert torch.equal(torch.stack(generate(text, prompt).logits), torch.stack(answer.logits))
+        save_file(state, path, metadata={"format": "pt"})
+        half = load(folder, OURS, torch.bfloat16)
+        assert type(half.model.per_layer_model_projection) is torch.nn.Linear
+        ids = torch.tensor([[5, 0, 299]])
+        assert half.model.embed_tokens(ids).dtype == torch.bfloat16
+        assert torch.equal(half.model.embed_tokens(ids), load(folder, Upstream, torch.bfloat16).model.embed_tokens(ids))
+        state[name.removeprefix("model.")] = wide
+        save_file(state, path, metadata={"format": "pt"})
+        dense = load(folder, OURS)
+        assert type(dense.model.per_layer_model_projection) is torch.nn.Linear
+        wanted = generate(dense, prompt)
+        assert torch.equal(answer.sequences, wanted.sequences)
+        assert relative(torch.stack(answer.logits), torch.stack(wanted.logits)) < 1e-3
+
+
+def test_a_bfloat16_row_answers_alike_alone_and_among_others():
+    """Several drafted tokens are checked in one call and must give the answer of one at a time."""
+    torch.manual_seed(3)
+    for shape in ((64, 512), (67, 520), (1030, 256)):
+        weight = (torch.randn(*shape) * 0.05).to(torch.bfloat16)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "weight")
+            with open(path, "wb") as file:
+                file.write(bytes(64) + weight.view(torch.uint8).numpy().tobytes())
+            mapped = torch._C._quantized_mapped(path, 64, shape, "bf16", False)
+            x = torch.randn(40, shape[1])
+            alone = torch.cat([torch._C._quantized_linear(row[None], mapped, None) for row in x])
+            assert relative(alone, torch.nn.functional.linear(x, weight.to(torch.float32))) < 1e-5
+            prompt = torch._C._quantized_linear(x, mapped, None)  # 40 rows go through a faster product
+            assert relative(prompt, alone) < 1e-5
+            for rows in range(1, 32):
+                got = torch._C._quantized_linear(x[:rows], mapped, None)
+                assert torch.equal(got, alone[:rows]), (shape, rows)
+            del mapped
+
+
+def gemma_test_a_loader_that_passes_the_model_with_the_names_is_served_too():
+    """transformers 5.15 gives `update_weight_conversions` the names alone, 5.23 the model as well."""
+    seen = []
+
+    class Newer(UPSTREAM):
+        def update_weight_conversions(self, weight_conversions, model):
+            seen.append(model)
+            return weight_conversions
+
+    class Caller(hf._gemma_quantizer(Newer)):
+        def update_weight_conversions(self, weight_conversions, *_):
+            return super().update_weight_conversions(weight_conversions, "the model")
+
+    with tempfile.TemporaryDirectory() as folder:
+        checkpoint(folder)
+        ours, wanted = load(folder, Caller), load(folder, OURS)
+        assert seen == ["the model"]
+        assert ours.hf_quantizer.mapped and ours.hf_quantizer.mapped == wanted.hf_quantizer.mapped
+
+
+def gemma_test_a_weight_in_the_file_has_a_size():
+    """Gemstone adds up `_quantized_nbytes` of all `qweight`s for a model's size."""
+    with tempfile.TemporaryDirectory() as folder:
+        table = checkpoint(folder)["model.embed_tokens.embedding_quantized"]
+        ours = load(folder, OURS)
+        held = [module.qweight for module in ours.modules() if getattr(module, "qweight", None) is not None]
+        assert held and all(torch._C._quantized_nbytes(weight) > 0 for weight in held)
+        assert torch._C._quantized_nbytes(ours.model.embed_tokens.qweight) == table.numel()
 
 
 def gemma_test_what_does_not_fit_runs_in_transformers_layers_and_is_said():

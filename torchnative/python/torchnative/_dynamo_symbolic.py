@@ -441,6 +441,7 @@ for _n in (
     "isinf", "isposinf", "isneginf", "logical_not_", "float_power", "atan2", "addcmul", "addcdiv", "lerp",
     "nan_to_num", "dropout", "_conj", "resolve_conj", "resolve_neg", "positive",
     "masked_scatter", "sigmoid_", "tanh_", "relu_", "silu_", "erf_",
+    "__rshift__",
 ):
     _RULES[_n] = _elementwise
 

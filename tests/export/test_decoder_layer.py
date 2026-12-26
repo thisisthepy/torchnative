@@ -8,7 +8,7 @@ caches with their lengths.
 Nullifications this file is meant to catch: a residual taken from the wrong
 operand, the caches not written or written twice, the length not advanced, the
 key and value projections swapped, one norm's epsilon used for the other, or a
-layer the kernel does not know (biased projections) taken anyway.
+layer the kernel does not know (a bias on the output projection) taken anyway.
 """
 
 import os
@@ -41,27 +41,40 @@ def _torch():
     return torch
 
 
-def _run(torch, layers, fmt, prompt, kv_heads=2, **config):
+# The architectures whose decoder layer is to run whole, with what their configuration needs here.
+# SmolLM2 is a Llama. Add an architecture here when the kernel learns it.
+FAMILIES = {
+    "Llama": {},
+    "Mistral": {"sliding_window": None},
+    "Qwen2": {},  # biases on the q, k and v projections
+    "Qwen3": {"head_dim": 48},  # norms on the heads of q and k; heads that are not hidden size / heads wide
+}
+
+
+def _run(torch, layers, fmt, prompt, kv_heads=2, family="Llama", **config):
     """Logits of `prompt` tokens and six decode steps, the caches, and the replay's counters after the
     first two calls (which record)."""
     import torchnative.compile as C
     from torchnative.quant import quantize_
-    from transformers import LlamaConfig, LlamaForCausalLM
+    import transformers
     from transformers.cache_utils import StaticCache
 
     os.environ["TORCHNATIVE_REPLAY_LAYERS"] = "1" if layers else "0"
     try:
         torch.manual_seed(3)
-        cfg = LlamaConfig(vocab_size=96, hidden_size=128, intermediate_size=1536, num_hidden_layers=LAYERS,
-                          num_attention_heads=4, num_key_value_heads=kv_heads, max_position_embeddings=128,
-                          **config)
+        cfg = getattr(transformers, family + "Config")(
+            vocab_size=96, hidden_size=128, intermediate_size=1536, num_hidden_layers=LAYERS,
+            num_attention_heads=4, num_key_value_heads=kv_heads,
+            max_position_embeddings=128, **FAMILIES[family], **config)
         cfg._attn_implementation = "sdpa"
-        model = LlamaForCausalLM(cfg).eval()
+        model = getattr(transformers, family + "ForCausalLM")(cfg).eval()
         with torch.no_grad():
-            # Weights that tell the two norms, and the norms from no norm, apart.
+            # Weights that tell the norms, and the norms from no norm, apart; biases that count.
             for name, p in model.named_parameters():
-                if "layernorm" in name:
+                if "norm" in name:
                     p.mul_(torch.rand(p.shape) + 0.5)
+                elif name.endswith("bias"):
+                    p.copy_(torch.randn(p.shape))
         quantize_(model, fmt)
         C.attach_to_module(model, backend="replay")
         ids = torch.randint(0, 96, (1, prompt + 6))
@@ -105,8 +118,25 @@ def test_a_layer_run_whole_equals_its_parts_bit_for_bit():
         assert len({float(t.sum()) for t in want[:7]}) == 7, "the steps' logits do not differ, so equality says little"
 
 
+def test_the_layer_of_every_supported_architecture_runs_whole():
+    """Fails when transformers' layer of one of `FAMILIES` stops being matched, for a prompt or for one token,
+    or when it does not equal its parts. Qwen3's was not matched for as long as this kernel existed (#619)."""
+    torch = _torch()
+    if torch is None:
+        return
+    for family in FAMILIES:
+        for fmt, prompt in (("q4_0", 5), ("q8_0", 40)):
+            want, apart = _run(torch, False, fmt, prompt, family=family)
+            have, whole = _run(torch, True, fmt, prompt, family=family)
+            assert apart["decoder_layers"] == 0, (family, apart)
+            assert whole["decoder_layers"] == 7 * LAYERS and whole["fused_fallbacks"] == 0, (family, whole)
+            for part in ("fused_rms_norm", "fused_rope", "fused_silu_mul", "fused_kv_append", "quantized_linear", "gqa_sdpa"):
+                assert whole[part] == apart[part], (family, part, whole, apart)
+            _same(torch, have, want, f"{family}, {fmt}, prompt {prompt}")
+
+
 def test_a_layer_the_kernel_does_not_know_runs_as_its_parts():
-    """Biased projections are not matched: no layer runs whole and the values are the parts'."""
+    """A bias on the output projection is not matched: no layer runs whole and the values are the parts'."""
     torch = _torch()
     if torch is None:
         return
@@ -223,6 +253,7 @@ def test_a_declined_layer_writes_its_cache_once_and_a_leaking_one_is_not_taken()
 def _main():
     tests = [
         test_a_layer_run_whole_equals_its_parts_bit_for_bit,
+        test_the_layer_of_every_supported_architecture_runs_whole,
         test_a_layer_the_kernel_does_not_know_runs_as_its_parts,
         test_a_declined_layer_writes_its_cache_once_and_a_leaking_one_is_not_taken,
     ]
