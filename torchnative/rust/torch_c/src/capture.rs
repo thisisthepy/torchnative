@@ -516,10 +516,12 @@ struct Recorder {
     /// Object address -> where that value came from. Every address in here
     /// belongs to an object `input_objects`, `node_objects` or `const_objects`
     /// holds a strong reference to, so an address can never be reused under us
-    /// while the recording is open. That is the price of identity: a trace of a
-    /// long model holds its activations until `_capture_end`.
-    /// docs/graph/CAPTURE.md §6.
+    /// while the recording is open (docs/graph/CAPTURE.md §6). A region's results
+    /// are in `region_objects` instead, and leave `known` when they are let go.
     known: HashMap<usize, Ref>,
+    /// A region's results by address, each held once, for as long as somebody
+    /// else holds it too (`let_go`).
+    region_objects: HashMap<usize, Py<PyAny>>,
     /// The declared inputs, held for the identity reason above. A region has
     /// them; an eager tape has none, because everything it reads from outside
     /// itself is a constant.
@@ -583,6 +585,27 @@ impl Recorder {
         if self.poisoned.is_none() {
             self.poisoned = Some(reason);
         }
+    }
+
+    /// Takes out a region's results that only this recording still holds: the
+    /// program cannot name them again, so their identity is not needed, and a
+    /// prompt recorded with all of them took gigabytes. The caller drops
+    /// them once `RECORDER` is no longer borrowed: that can run Python.
+    fn let_go(&mut self, py: Python<'_>) -> Vec<Py<PyAny>> {
+        // SAFETY: `py` proves the thread is attached, and `object` is a strong
+        // reference. A count that reads too high only keeps the object.
+        let gone: Vec<usize> = self
+            .region_objects
+            .iter()
+            .filter(|(_, object)| unsafe { pyo3::ffi::Py_REFCNT(object.bind(py).as_ptr()) } == 1)
+            .map(|(&address, _)| address)
+            .collect();
+        gone.into_iter()
+            .filter_map(|address| {
+                self.known.remove(&address);
+                self.region_objects.remove(&address)
+            })
+            .collect()
     }
 
     /// Drop every value this recording holds, keeping only the reason it can
@@ -752,6 +775,8 @@ impl Recorder {
             inputs: self.inputs.clone(),
             consts: self.consts.clone(),
             known: self.known.clone(),
+            // An eager tape has none.
+            region_objects: HashMap::new(),
             input_objects: self.input_objects.iter().map(|o| o.clone_ref(py)).collect(),
             node_objects: self
                 .node_objects
@@ -1174,6 +1199,7 @@ impl Recorder {
             inputs: Vec::new(),
             consts: Vec::new(),
             known: HashMap::new(),
+            region_objects: HashMap::new(),
             input_objects: Vec::new(),
             node_objects: Vec::new(),
             node_storages: Vec::new(),
@@ -1853,15 +1879,17 @@ pub fn record(
     kwargs: Option<&Bound<'_, PyDict>>,
     out: &Py<PyAny>,
 ) {
-    RECORDER.with(|cell| {
+    let released = RECORDER.with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
-            return;
+            return Vec::new();
         };
         let Some(rec) = slot.as_mut() else {
-            return;
+            return Vec::new();
         };
         record_into(py, rec, op, args, kwargs, out);
+        rec.let_go(py)
     });
+    drop(released);
 }
 
 /// **W8**: the eager tape's half of the door.
@@ -2059,7 +2087,12 @@ fn record_into(
                             ));
                         }
                     }
-                    held.push(Some(item.clone().unbind()));
+                    if rec.eager {
+                        held.push(Some(item.clone().unbind()));
+                    } else {
+                        // Once, also when an in-place op returns it again.
+                        rec.region_objects.entry(address).or_insert_with(|| item.clone().unbind());
+                    }
                 }
                 Err(_) => {
                     if !rec.eager && !METADATA_ONLY.contains(&op) {
