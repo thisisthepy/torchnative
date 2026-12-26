@@ -2440,7 +2440,7 @@ pub(crate) struct KvAppend {
 }
 
 /// One decoder layer matched over the plan's other kinds: `RmsNorm`, the q/k/v
-/// projections with their head splits, two `Rope`s, the `KvAppend`, the
+/// projections with their biases, head splits and head norms, two `Rope`s, the `KvAppend`, the
 /// attention, the output projection, a residual, `RmsNorm`, the gated MLP and
 /// the last residual.
 pub(crate) struct Layer {
@@ -2448,10 +2448,14 @@ pub(crate) struct Layer {
     /// runs when the kernel declines.
     pub(crate) members: Vec<(usize, Kind)>,
     pub(crate) x: Ref,
-    /// Each norm's weight and epsilon.
-    pub(crate) norms: [(Ref, f64); 2],
+    /// Each norm's weight, epsilon and `RmsNorm::power`.
+    pub(crate) norms: [(Ref, f64, bool); 2],
+    /// The norms of the query's and the key's heads (Qwen3).
+    pub(crate) head_norms: [Option<(Ref, f64, bool)>; 2],
     /// q, k, v, o, gate, up, down.
     pub(crate) weights: [Ref; 7],
+    /// What the q, k and v projections add (Qwen2).
+    pub(crate) biases: [Option<Ref>; 3],
     pub(crate) cos: Ref,
     pub(crate) sin: Ref,
     pub(crate) length: Ref,
@@ -2479,7 +2483,7 @@ impl Layer {
             counter.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
         };
         add(&REPLAY_LAYERS, 1);
-        add(&REPLAY_FUSED_RMS_NORM, 2);
+        add(&REPLAY_FUSED_RMS_NORM, 2 + self.head_norms.iter().flatten().count() as u64);
         add(&REPLAY_FUSED_ROPE, 2);
         add(&REPLAY_FUSED_SILU_MUL, 1);
         add(&REPLAY_FUSED_KV_APPEND, 1);
@@ -3417,12 +3421,18 @@ fn match_layer(
     let nodes = &trace.nodes;
     let Kind::RmsNorm(first) = &kinds[start] else { return Ok(None) };
     let out = |node: usize| Ref::Node { node, output: 0 };
-    let linear = |node: usize, input: Ref| -> Option<Ref> {
+    // The weight and the bias of the projection `node` of `input`.
+    let projection = |node: usize, input: Ref| -> Option<(Ref, Option<Ref>)> {
         let it = &nodes[node];
         let plain = matches!(kinds[node], Kind::Plain) && it.op == crate::quant::QUANTIZED_LINEAR_OP && it.args.len() == 3 && it.kwargs.is_empty();
-        let bare = matches!(it.args.get(2), Some(Arg::Literal(bias)) if bias.is_none(py));
-        (plain && bare && value_of(it.args.first()) == Some(input)).then(|| value_of(it.args.get(1))).flatten()
+        let bias = match it.args.get(2) {
+            Some(Arg::Literal(bias)) if bias.is_none(py) => None,
+            bias => Some(value_of(bias)?),
+        };
+        let weight = value_of(it.args.get(1))?;
+        (plain && value_of(it.args.first()) == Some(input)).then_some((weight, bias))
     };
+    let linear = |node: usize, input: Ref| projection(node, input).filter(|(_, bias)| bias.is_none()).map(|(weight, _)| weight);
     let reads: Vec<usize> = consumers[start].clone();
     if reads.len() != 3 || reads.iter().any(|&r| nodes[r].op != crate::quant::QUANTIZED_LINEAR_OP) {
         return Ok(None);
@@ -3434,13 +3444,51 @@ fn match_layer(
     };
     let Some(&[b, l, _]) = shape(first.x) else { return Err("its input is not 3-D".to_owned()) };
 
-    // The head splits: `view(b, l, heads, d).transpose(1, 2)`.
+    // The head splits: `view(b, l, heads, d).transpose(1, 2)`, with a norm over
+    // the head size between the two for the query and the key of Qwen3.
     let mut members = vec![start];
     members.extend(first.inner);
     let mut split: Vec<(Ref, usize)> = Vec::with_capacity(3);
+    let mut extras: Vec<(Option<Ref>, Option<(Ref, f64, bool)>)> = Vec::with_capacity(3);
     for &p in &reads {
-        let weight = linear(p, out(start)).ok_or_else(|| format!("projection node {p} has a bias or another input"))?;
-        let v = only(p)?;
+        let (weight, bias) = projection(p, out(start)).ok_or_else(|| format!("projection node {p} has another input"))?;
+        let v = consumers[p].first().copied().ok_or_else(|| format!("projection node {p} is not read"))?;
+        // `norm(view(b, l, heads, d)).transpose(1, 2)`: three nodes of their own.
+        let normed = consumers[v].first().and_then(|&c| match kinds[c] {
+            Kind::Inner(to) if matches!(kinds[v], Kind::ViewOnly) => match &kinds[to] {
+                Kind::RmsNorm(norm) if norm.x == out(v) => Some((to, norm)),
+                _ => None,
+            },
+            _ => None,
+        });
+        only(p)?;
+        if let Some((norm_at, norm)) = normed {
+            let last = only(norm_at)?;
+            let turn = &nodes[last];
+            let (Some(&[vb, vl, heads, d]), Some(to)) = (shape(out(v)), shape(out(last))) else {
+                return Err(format!("projection node {p} is split into heads another way"));
+            };
+            let known = matches!(nodes[v].op.as_str(), "aten.view.default" | "aten._unsafe_view.default")
+                && value_of(arg_at(&nodes[v], 0, "self")) == Some(out(p))
+                && (vb, vl) == (b, l)
+                && matches!(kinds[last], Kind::ViewOnly)
+                && turn.op == "aten.transpose.int"
+                && value_of(arg_at(turn, 0, "self")) == Some(out(norm_at))
+                && (int_arg(py, arg_at(turn, 1, "dim0")), int_arg(py, arg_at(turn, 2, "dim1"))) == (Some(1), Some(2))
+                && *to == [b, heads, l, d]
+                && consumers[v].iter().all(|&c| c == norm_at || matches!(kinds[c], Kind::Inner(to) if to == norm_at));
+            if !known {
+                return Err(format!("projection node {p} is normed or split into heads another way"));
+            }
+            members.extend([p, v, norm_at, last]);
+            members.extend(norm.inner);
+            split.push((weight, last));
+            extras.push((bias, Some((norm.weight, norm.eps, norm.power))));
+            if d != shape(out(split[0].1)).map_or(0, |s| s[3]) {
+                return Err("the projections' head sizes differ".to_owned());
+            }
+            continue;
+        }
         // The chain's last node carries it.
         let last = match kinds[v] {
             Kind::Inner(last) => last,
@@ -3459,6 +3507,7 @@ fn match_layer(
         members.extend(&chain.inner);
         members.push(last);
         split.push((weight, last));
+        extras.push((bias, None));
         if heads != shape(out(split[0].1)).map_or(0, |s| s[3]) {
             return Err("the projections' head sizes differ".to_owned());
         }
@@ -3487,6 +3536,9 @@ fn match_layer(
     let (key_rope, query_rope) = if append.key.1 == out(r0.1) { (r0, r1) } else { (r1, r0) };
     if append.key.1 != out(key_rope.1) || append.count != l {
         return Err("the append does not take the rotated key".to_owned());
+    }
+    if extras[value_at].1.is_some() {
+        return Err("the value is normed".to_owned());
     }
     let (Kind::Rope(kr), Kind::Rope(qr)) = (&kinds[key_rope.1], &kinds[query_rope.1]) else {
         return Err("a rotary embedding is missing".to_owned());
@@ -3658,7 +3710,7 @@ fn match_layer(
         .iter()
         .map(|&m| match &kinds[m] {
             Kind::ViewChain(chain) => chain.steps.len() as u64,
-            Kind::ResidualAdd(..) => 1,
+            Kind::ResidualAdd(..) | Kind::ViewOnly => 1,
             _ => 0,
         })
         .sum();
@@ -3666,7 +3718,9 @@ fn match_layer(
     let layer = Layer {
         members: Vec::with_capacity(members.len()),
         x: first.x,
-        norms: [(first.weight, first.eps), (second.weight, second.eps)],
+        norms: [(first.weight, first.eps, first.power), (second.weight, second.eps, second.power)],
+        head_norms: [extras[query_rope.0].1, extras[key_rope.0].1],
+        biases: [extras[query_rope.0].0, extras[key_rope.0].0, extras[value_at].0],
         weights: [weight(query_rope.0), weight(key_rope.0), weight(value_at), weight_o, weight_gate, weight_up, weight_down],
         cos: qr.cos,
         sin: qr.sin,
@@ -5243,8 +5297,9 @@ impl PyCaptureTrace {
     /// kernel does not take these operands.
     fn decoder_layer(&self, py: Python<'_>, env: &Env, layer: &Layer) -> PyResult<Option<Py<PyAny>>> {
         let refs = [layer.x, layer.norms[0].0, layer.norms[1].0, layer.cos, layer.sin, layer.length, layer.key, layer.value];
-        let mut held = Vec::with_capacity(16);
-        for r in refs.into_iter().chain(layer.weights).chain(layer.mask) {
+        let head_norms = layer.head_norms.iter().flatten().map(|norm| norm.0);
+        let mut held = Vec::with_capacity(21);
+        for r in refs.into_iter().chain(layer.weights).chain(layer.mask).chain(layer.biases.into_iter().flatten()).chain(head_norms) {
             match env.get(py, r)?.cast_into::<PyTensorBase>() {
                 Ok(t) => held.push(t),
                 Err(_) => {
@@ -5256,19 +5311,26 @@ impl PyCaptureTrace {
         let done = {
             let t: Vec<_> = held.iter().map(|t| t.borrow()).collect();
             let weights: [&PyTensorBase; 7] = std::array::from_fn(|k| &*t[8 + k]);
+            // Those a layer may not have, in the order they were taken in.
+            let mut more = t[15..].iter().map(|t| &**t);
+            let mask = layer.mask.and_then(|_| more.next());
+            let biases = layer.biases.map(|bias| bias.and_then(|_| more.next()));
+            let head_norms = layer.head_norms.map(|norm| norm.and_then(|(_, eps, power)| more.next().map(|w| (w, eps, power))));
             crate::decoder_layer::decoder_layer_f32(
                 py,
                 &crate::decoder_layer::Operands {
                     x: &t[0],
-                    norms: [(&t[1], layer.norms[0].1), (&t[2], layer.norms[1].1)],
+                    norms: [(&t[1], layer.norms[0].1, layer.norms[0].2), (&t[2], layer.norms[1].1, layer.norms[1].2)],
+                    head_norms,
                     weights,
+                    biases,
                     cos: &t[3],
                     sin: &t[4],
                     length: &t[5],
                     step: layer.step,
                     key: &t[6],
                     value: &t[7],
-                    mask: layer.mask.map(|_| &*t[15]),
+                    mask,
                     scale: layer.scale,
                     is_causal: layer.is_causal,
                     head_dim: layer.head_dim,

@@ -287,6 +287,21 @@ def test_op_without_rule_refuses_by_name_and_frame_goes_static():
     assert c.graphs == 3, f"after the refusal the frame compiles per shape, got {c.graphs}"
 
 
+def test_unpacking_integers_compiles_once_across_lengths():
+    """transformers' Gemma unpacks the table of a QAT checkpoint so, in the rows that are read (#623)."""
+    c = _Counter()
+    eng = Engine(c)
+
+    def unpack(packed):
+        return torch.stack([packed & 15, packed >> 4], -1).flatten(-2)
+
+    for n in (3, 5, 7, 9):
+        x = torch.arange(n * 4, dtype=torch.int32).reshape(n, 4)
+        assert torch.equal(eng.run(unpack, (x,), {}), unpack(x)), n
+    assert eng.dynamic_refusals == []
+    assert c.graphs == 2, f"one length as it is, then one graph for all, got {c.graphs}"
+
+
 def test_a_wrong_rule_is_caught_by_the_hint_check():
     from torchnative import _dynamo_symbolic as sy
 
@@ -528,6 +543,7 @@ def _main():
         test_a_shape_outside_the_guards_recompiles,
         test_recompile_limit_still_refuses_with_dynamic_shapes,
         test_op_without_rule_refuses_by_name_and_frame_goes_static,
+        test_unpacking_integers_compiles_once_across_lengths,
         test_a_wrong_rule_is_caught_by_the_hint_check,
         test_no_symbol_is_silently_specialized,
         test_a_clamped_slice_guards_its_bound,

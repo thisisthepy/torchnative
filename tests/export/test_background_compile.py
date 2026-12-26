@@ -120,6 +120,30 @@ def test_a_large_room_costs_nothing_and_no_size_is_recorded_for_a_caller():
     assert after["blended"] > before["blended"] and not after["reasons"], after["reasons"]
 
 
+def test_a_cache_that_grows_stays_compiled():
+    """No call runs uncompiled when the room doubles: in the prompt, at once after it, some tokens later or
+    twice, nor for a prompt exactly as long as the room (#622). The answers are the plain model's."""
+    from torchnative.compile import background as module
+
+    plain = _model("q4_0")
+    fast = in_background(plain)
+    background, engine = _state(fast)
+    assert background.wait(300) and background.ready, background.error
+    first, module._FIRST_ROOM = module._FIRST_ROOM, 32
+    try:
+        for prompt, new, rooms in ((10, 8, 32), (20, 30, 64), (31, 8, 64), (32, 8, 64), (33, 8, 64), (64, 8, 128), (20, 60, 128)):
+            torch.manual_seed(prompt)
+            ids = torch.randint(0, 128, (1, prompt))
+            cache = module.static_cache(plain.config, 400)
+            missed = engine.stats.get("missed", 0)
+            answer = _ask(fast, ids, new, cache)
+            assert engine.stats.get("missed", 0) == missed, f"prompt {prompt}, {new} new: a call ran uncompiled"
+            assert cache.layers[0].keys.shape[2] == rooms, (prompt, new, cache.layers[0].keys.shape)
+            assert torch.equal(answer, _ask(plain, ids, new)), f"prompt {prompt}, {new} new: another answer"
+    finally:
+        module._FIRST_ROOM = first
+
+
 def test_the_given_model_is_not_changed_and_shares_the_weights():
     plain = _model()
     before = {name: id(p) for name, p in plain.named_parameters()}
