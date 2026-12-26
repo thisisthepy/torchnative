@@ -15,6 +15,7 @@ import contextlib
 import copy
 import functools
 import logging
+import sys
 import threading
 import time
 
@@ -146,6 +147,92 @@ def _rest_between_steps():
     Guard.create = resting(Guard.create)
 
 
+# The room a cache starts with; it doubles from there.
+_FIRST_ROOM = 1024
+
+
+def static_cache(config, max_cache_len):
+    """transformers' `StaticCache` for `generate` with a compiled model, with room for
+    `max_cache_len` tokens and at least for a sliding window.
+
+    **It starts small.** transformers makes a mask of prompt times room before each call.
+    2,000 tokens in a room of 40,960 are 80 MB for each step of making it. So the
+    room doubles when the tokens need it, up to `max_cache_len`. `generate` of a model
+    from `in_background` does that, compiled or not; another model finds the first room only.
+
+    **A sliding layer keeps all tokens**, as the others do, and the mask, which
+    transformers makes either way, keeps to the window. transformers' own gives such a
+    layer a buffer as long as the window and counts its tokens with a Python integer. A
+    graph is good for one value of it, so each token needed a graph of its own. The
+    answers are the same. The cache can also be cut back to an earlier length after the
+    window is full: set `cumulative_length` of every layer.
+
+    A model whose last layers share keys and values (Gemma 4) computes those layers for
+    the last token of a prompt only, but not in a prompt that starts an empty static
+    cache. Feed the first token of such a prompt in a call of its own."""
+    from transformers.cache_utils import StaticCache, StaticLayer, StaticSlidingWindowLayer
+
+    limit = max(max_cache_len, _longest_window(config))
+    room = min(limit, max(_FIRST_ROOM, _longest_window(config)))
+    cache = StaticCache(config=config, max_cache_len=room)
+    cache.layers = [StaticLayer(room) if type(layer) is StaticSlidingWindowLayer else layer for layer in cache.layers]
+    cache.torchnative_most = limit
+    return cache
+
+
+def _make_room(cache, length):
+    """Let a `static_cache` have room for `length` tokens in all."""
+    import torch
+    from transformers.cache_utils import StaticLayer
+
+    most = getattr(cache, "torchnative_most", 0)
+    layers = [layer for layer in getattr(cache, "layers", ()) if type(layer) is StaticLayer]
+    if not layers or not layers[0].max_cache_len < min(length, most):
+        return
+    room = layers[0].max_cache_len
+    while room < length:
+        room *= 2
+    room = min(room, most)
+    for layer in layers:
+        layer.max_cache_len = room
+        if not layer.is_initialized:
+            continue
+        held = int(layer.cumulative_length)
+        for name in ("keys", "values"):
+            old = getattr(layer, name)
+            new = torch.zeros((*old.shape[:2], room, old.shape[3]), dtype=old.dtype, device=old.device)
+            new[:, :, :held].copy_(old[:, :, :held])
+            torch._dynamo.mark_static_address(new)
+            setattr(layer, name, new)
+            del old
+
+
+def _with_room(prepare):
+    """`prepare_inputs_for_generation`, which makes the mask, after the cache has room for the coming tokens.
+    Not in the cache's class: a graph is good for the classes it was traced with, and a plain
+    `StaticCache` is to find the same graphs."""
+    @functools.wraps(prepare)
+    def prepare_inputs_for_generation(input_ids, *args, **kwargs):
+        cache = kwargs.get("past_key_values")
+        cache = kwargs.get("cache") if cache is None else cache
+        if cache is not None:
+            mask = kwargs.get("attention_mask")
+            length = mask.shape[-1] if getattr(mask, "ndim", 0) == 2 else 0
+            _make_room(cache, max(input_ids.shape[-1], length))
+        return prepare(input_ids, *args, **kwargs)
+
+    return prepare_inputs_for_generation
+
+
+def _longest_window(config):
+    """The tokens the longest sliding layer looks back on; 0 without such a layer."""
+    from transformers.cache_utils import StaticCache, StaticSlidingWindowLayer
+
+    # With endless room a sliding layer's buffer is its window. Nothing is allocated yet.
+    layers = StaticCache(config=config, max_cache_len=sys.maxsize).layers
+    return max((layer.max_cache_len for layer in layers if type(layer) is StaticSlidingWindowLayer), default=0)
+
+
 def _twin(model):
     """A copy of the modules and the config on the same tensors.
 
@@ -225,9 +312,8 @@ class BackgroundCompile:
 
     def _converse(self, torch, length, room, steps):
         """A prompt, steps, and a second turn on the same cache."""
-        from transformers.cache_utils import StaticCache
-
-        cache = StaticCache(config=self.model.config.get_text_config(decoder=True), max_cache_len=room)
+        config = self.model.config.get_text_config(decoder=True)
+        cache = static_cache(config, _longest_window(config) + room)
         ids = torch.zeros((1, length), dtype=torch.long)
         for more in (0, length - 2):
             if self._stop.is_set():
@@ -244,13 +330,15 @@ def in_background(model, *, backend="replay"):
 
     `model` is left as it is. The result's `torchnative_compile["background"]` is
     the `BackgroundCompile`. The graphs are for `generate` on one unpadded
-    sequence with a `StaticCache`; any other call runs uncompiled.
+    sequence with a `static_cache`, which is a `StaticCache` for a model without sliding
+    windows; any other call runs uncompiled.
     """
     from . import attach_to_module
 
     _trace_lock()
     twin = attach_to_module(_twin(model), backend=backend)
     engine = twin.torchnative_compile["engine"]
+    twin.prepare_inputs_for_generation = _with_room(twin.prepare_inputs_for_generation)
     engine.translator = -1
     background = BackgroundCompile(twin, engine)
     twin.torchnative_compile["background"] = background
