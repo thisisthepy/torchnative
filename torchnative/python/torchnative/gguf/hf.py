@@ -250,6 +250,7 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
         skeleton = model_class(config)
     mapping = get_gguf_hf_weights_map(skeleton, processor)
     linear_weights = set()
+    tables = set()
     tied_weights = {}
     if keep_blocks:
         from transformers.quantizers.base import HfQuantizer
@@ -260,10 +261,14 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
         for mod_name, mod in skeleton.named_modules():
             table = QuantizedEmbedding.takes(mod)
             if (table or isinstance(mod, torch.nn.Linear)) and should_convert_module(mod_name, skip):
+                if table:
+                    tables.add(f"{mod_name}.weight")
                 prefix = f"{mod_name}." if mod_name else ""
                 linear_weights.add(f"{prefix}weight")
         for dst_key, src_key in (getattr(skeleton, "all_tied_weights_keys", None) or {}).items():
             tied_weights[dst_key] = src_key
+        # A table no layer multiplies by is read a row at a time: it stays in the file.
+        tables -= {key for pair in tied_weights.items() for key in pair}
     del skeleton
 
     is_llama = processor_cls is LlamaTensorProcessor
@@ -280,7 +285,7 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
         hf_to_gguf[hf_name] = (gguf_name, info)
         perm_heads = _llama_permute_heads(gguf_name, config) if is_llama else None
         if keep_blocks and info.kind == "block" and len(info.shape) == 2 and hf_name in linear_weights:
-            q = load_tensor(f, gguf_name, keep_blocks=True, permute_heads=perm_heads)
+            q = load_tensor(f, gguf_name, keep_blocks=True, permute_heads=perm_heads, mapped=hf_name in tables)
             state_dict[hf_name] = _GGUFBlockCarrier(q, info.format)
             report.kept_blocks.append(hf_name)
         else:

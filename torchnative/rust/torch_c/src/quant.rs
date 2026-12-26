@@ -27,7 +27,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
+use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor, QuantizedType};
 use candle_core::{Device, Module};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
@@ -523,6 +523,108 @@ fn quantized_linear(
     crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
 }
 
+/// GGML blocks left in the file they came from: a private, read-only mapping.
+///
+/// For a table of which a step reads a row or two. Gemma 4 E4B's per-layer
+/// embeddings are 2.3 GB of `q6_K`, more than a phone has to spare, and a token
+/// needs 9 kB of them. A row costs a page fault the first time, and its pages
+/// can be dropped by the system at any time.
+struct MappedBlocks {
+    map: memmap2::Mmap,
+    dtype: GgmlDType,
+}
+
+impl MappedBlocks {
+    /// The blocks in memory, for the uses that read all of them.
+    fn owned(&self) -> Box<dyn QuantizedType> {
+        self.dtype.from_data(Cow::Borrowed(&self.map))
+    }
+}
+
+impl QuantizedType for MappedBlocks {
+    fn dtype(&self) -> GgmlDType {
+        self.dtype
+    }
+    fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> candle_core::Result<()> {
+        self.owned().matmul_t(mkn, lhs, dst)
+    }
+    fn matmul_t_f16(
+        &self,
+        mkn: (usize, usize, usize),
+        lhs: &[half::f16],
+        dst: &mut [half::f16],
+    ) -> candle_core::Result<()> {
+        self.owned().matmul_t_f16(mkn, lhs, dst)
+    }
+    fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> candle_core::Result<candle_core::CpuStorage> {
+        self.owned().embedding(ids, rows, hidden)
+    }
+    fn dequantize(&self, elem_count: usize) -> candle_core::Result<candle_core::CpuStorage> {
+        self.owned().dequantize(elem_count)
+    }
+    fn storage_size_in_bytes(&self) -> usize {
+        self.map.len()
+    }
+    fn data(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(&self.map)
+    }
+    fn dequantize_rows(&self, cols: usize, start: usize, out: &mut [f32]) {
+        let row = cols / self.dtype.block_size() * self.dtype.type_size();
+        for (i, out) in out.chunks_exact_mut(cols).enumerate() {
+            let blocks = &self.map[(start + i) * row..][..row];
+            self.dtype.from_data(Cow::Borrowed(blocks)).dequantize_rows(cols, 0, out);
+        }
+    }
+    fn block_size(&self) -> usize {
+        self.dtype.block_size()
+    }
+    fn from_float(&mut self, _: &[f32]) {
+        unreachable!("mapped blocks are only read")
+    }
+    fn from_float_imatrix(&mut self, _: &[f32], _: &[f32], _: usize) {
+        unreachable!("mapped blocks are only read")
+    }
+    /// Not the weight's size: candle interleaves a storage of that size when it
+    /// makes a `QTensor`, which would read the whole table into memory.
+    fn size(&self) -> usize {
+        0
+    }
+}
+
+/// `_C._quantized_mapped(path, offset, shape, format)` -- `_quantized_from_blob`
+/// of a part of a file, which stays there (`MappedBlocks`).
+#[pyfunction]
+#[pyo3(name = "_quantized_mapped")]
+fn quantized_mapped(py: Python<'_>, path: std::path::PathBuf, offset: u64, shape: (usize, usize), format: &str) -> PyResult<Py<PyAny>> {
+    const OP: &str = "torch._C._quantized_mapped";
+    let dtype = format_from_name(OP, format)?;
+    let (rows, cols) = shape;
+    if !cols.is_multiple_of(dtype.block_size()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{OP}: {format} stores {} elements per block, and a row has {cols}",
+            dtype.block_size()
+        )));
+    }
+    let len = rows * (cols / dtype.block_size()) * dtype.type_size();
+    let file = std::fs::File::open(&path)?;
+    if offset + len as u64 > file.metadata()?.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{OP}: {len} bytes from {offset} reach past the end of {}",
+            path.display()
+        )));
+    }
+    // SAFETY: as for a mapped checkpoint (`storage.rs`): the file must not be
+    // truncated while the table lives.
+    let map = unsafe { memmap2::MmapOptions::new().offset(offset).len(len).map(&file) }?;
+    // Neighbouring rows have nothing to do with each other.
+    #[cfg(unix)]
+    let _ = map.advise(memmap2::Advice::Random);
+    let storage = QStorage::Cpu(Box::new(MappedBlocks { map, dtype }));
+    let q = QTensor::new(storage, shape).map_err(|e| candle_err(OP, e))?;
+    let wrapped = PyTensorBase::quantized(Arc::new(q), TorchDType::Float32);
+    crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
+}
+
 /// The node name a capture records `_C._quantized_embedding` under.
 pub(crate) const QUANTIZED_EMBEDDING_OP: &str = "torchnative.quantized_embedding";
 
@@ -633,6 +735,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_from_blob, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_linear_py, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_embedding_py, m)?)?;
+    m.add_function(wrap_pyfunction!(quantized_mapped, m)?)?;
     Ok(())
 }
 

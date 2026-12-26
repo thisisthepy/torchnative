@@ -846,6 +846,10 @@ from torchnative.transformers import AutoModelForCausalLM
 from torchnative.quant import QuantizedLinear, TorchnativeConfig
 import torchnative.gguf as g
 
+in_file = []  # the tables left in the file
+make = torch._C._quantized_mapped
+torch._C._quantized_mapped = lambda path, offset, shape, fmt: in_file.append(shape) or make(path, offset, shape, fmt)
+
 path = os.environ["TN_GGUF_FILE"]
 mode = os.environ.get("TN_KEEP_MODE", "flag")
 if mode == "flag":
@@ -903,6 +907,7 @@ with torch.no_grad():
 
 table, head = model.get_input_embeddings(), model.get_output_embeddings()
 print(json.dumps({
+    "in_file": in_file,
     "table": type(table).__name__,
     "one_table": getattr(table, "qweight", table._parameters.get("weight")) is getattr(head, "qweight", head._parameters.get("weight")),
     "class": type(model).__module__ + "." + type(model).__name__,
@@ -978,6 +983,7 @@ def test_from_pretrained_gguf_keeps_blocks_in_quantized_linear_per_layer():
         want_q = dict(base_q)
         # The tied table is there once: as the file's blocks, or dense when `lm_head` is skipped (#584).
         assert out["one_table"] and out["table"] == {"flag": "QuantizedEmbedding", "config": "Embedding"}[mode], (mode, out["table"])
+        assert out["in_file"] == [], "the output layer multiplies by this table"
         if mode == "flag":
             want_q["lm_head"] = ("token_embd.weight", "q8_0")
         assert set(out["q_layers"]) == set(want_q), (mode, sorted(out["q_layers"]), sorted(want_q))
@@ -1031,6 +1037,8 @@ def test_an_untied_block_lm_head_is_kept_by_the_flag_and_loaded_dense_when_skipp
     head = flag["q_layers"].get("lm_head")
     assert head is not None, ("lm_head was not kept as blocks", sorted(flag["dense_layers"]))
     assert head["format"] == "q4_0" and head["raw_sha256"] == by_gguf["output.weight"]["raw_sha256"], head
+    # Nothing multiplies by the token table of this file, so it is read from there a row at a time.
+    assert flag["table"] == "QuantizedEmbedding" and len(flag["in_file"]) == 1, (flag["table"], flag["in_file"])
 
     cfg = _run_door_script(_KEEP_BLOCKS_SCRIPT, path, {"TN_KEEP_MODE": "config_q4_0"})
     assert cfg["logits_finite"], cfg["logits_shape"]
