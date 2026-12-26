@@ -288,7 +288,7 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
                 linear_weights.add(f"{prefix}weight")
         for dst_key, src_key in (getattr(skeleton, "all_tied_weights_keys", None) or {}).items():
             tied_weights[dst_key] = src_key
-        # A table no layer multiplies by is read a row at a time: it stays in the file.
+        # A table no layer multiplies by is read a row at a time.
         tables -= {key for pair in tied_weights.items() for key in pair}
     del skeleton
 
@@ -309,7 +309,7 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
         hf_to_gguf[hf_name] = (gguf_name, info)
         perm_heads = _llama_permute_heads(gguf_name, config) if is_llama else None
         if keep_blocks and info.kind == "block" and len(info.shape) == 2 and hf_name in linear_weights:
-            q = load_tensor(f, gguf_name, keep_blocks=True, permute_heads=perm_heads, mapped=hf_name in tables)
+            q = load_tensor(f, gguf_name, keep_blocks=True, permute_heads=perm_heads, mapped="rows" if hf_name in tables else "whole")
             state_dict[hf_name] = _GGUFBlockCarrier(q, info.format)
             report.kept_blocks.append(hf_name)
         else:
