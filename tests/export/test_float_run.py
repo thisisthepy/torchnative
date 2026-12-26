@@ -127,7 +127,7 @@ def test_what_is_read_after_a_run_is_handed_out():
 
 def test_heads_and_their_rotation_join_a_run():
     """The split into heads, their norm, the rotary embedding and a pure call made twice, whose first
-    result has to live as long as the second is read."""
+    result has to live as long as the second is read: the second heads are one run."""
     torch = _torch()
     if torch is None:
         return
@@ -153,11 +153,11 @@ def test_heads_and_their_rotation_join_a_run():
             torch._C._capture_begin(o + angles, in_place=True)
             trace = torch._C._capture_end(heads(o, angles))
             report = trace.fusion()
-            assert report["float_runs"] == 2 and report["fused_rope"] == 2 and report["same"] >= 2, report
+            assert report["float_runs"] == 1 and report["fused_rope"] == 2 and report["same"] >= 2, report
             o, angles = operands(2, rows)
             have, counters = _replayed(torch, trace, o + angles)
             _same(torch, have, heads(o, angles), f"{rows} rows")
-            assert counters["float_runs"] == 2 and counters["fused_rope"] == 2, counters
+            assert counters["float_runs"] == 1 and counters["fused_rope"] == 2, counters
             assert counters["same"] >= 2 and counters["fused_fallbacks"] == 0, counters
 
 
