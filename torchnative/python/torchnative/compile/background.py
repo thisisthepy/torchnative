@@ -311,8 +311,9 @@ def _twin(model):
 class BackgroundCompile:
     """The state of one `in_background` call: `ready`, `error`, `wait()`, `busy()`, `stop()`."""
 
-    def __init__(self, model, engine, assistant_model=None):
-        self.model, self.engine, self.assistant_model = model, engine, assistant_model
+    def __init__(self, model, engine, assistant_model=None, cache_dir=None):
+        self.model, self.engine, self.assistant_model, self.cache_dir = model, engine, assistant_model, cache_dir
+        self.kept = False  # whether the graphs were read from `cache_dir`
         self.error = None
         self.layers = {}  # layer -> the shape, dtype and device of its keys and values (`_note_sizes`)
         self._gate = engine.gate = _GiveWay()
@@ -345,6 +346,7 @@ class BackgroundCompile:
     def _drop(self):
         from . import _all_engines
 
+        self.engine.kept = None
         self.engine.entries.clear()
         self.engine.frame_state.clear()
         if self.engine in _all_engines:
@@ -357,6 +359,9 @@ class BackgroundCompile:
         try:
             _rest_between_steps()
             _resting[me] = self._gate
+            folder = self._folder()
+            if folder is not None and self._read(folder):
+                return
             with torch.no_grad():
                 self._watch(torch)
                 for at, (length, room) in enumerate(_PROMPTS):
@@ -367,6 +372,8 @@ class BackgroundCompile:
                     for at, (length, room) in enumerate(_PROMPTS):
                         for steps in (*_DRAFTED, 2) if at in (0, 1, 3) else _DRAFTED:
                             self._converse(torch, length, room, steps, assistant_model=self.assistant_model)
+                if folder is not None and not self._stop.is_set():
+                    self._keep(torch, folder)
         except Exception as error:  # the model goes on uncompiled
             self.error = error
             logger.warning("compiling in the background failed; the model runs uncompiled: %s", error)
@@ -377,6 +384,59 @@ class BackgroundCompile:
             self._done.set()
             if self._stop.is_set():
                 self._drop()
+
+    def _folder(self):
+        """`cache_dir` for this model, or None: without one, or for a model whose files are not known."""
+        from . import kept
+
+        if self.cache_dir is None:
+            return None
+        try:
+            return kept.Folder(self.cache_dir, self.model, self.assistant_model, [_PROMPTS, _DRAFTED])
+        except Exception as error:
+            logger.warning("the compiled graphs are not kept: %s", error)
+
+    def _read(self, folder):
+        """Take the graphs of an earlier start. Whatever does not hold means a compile."""
+        import torch
+
+        from . import kept
+
+        try:
+            data = folder.read()
+            if data is None:
+                return False
+            graphs = [kept.KeptGraph(graph, self.model) for graph in data["graphs"]]
+            for layer, held in data["cache"]:
+                self.layers[layer] = [(*shape, getattr(torch, dtype), torch.device(device)) for *shape, dtype, device in held]
+        except Exception as error:
+            self.layers.clear()
+            logger.warning("the kept graphs in %s are not used, the model is compiled: %s", folder.path, error)
+            return False
+        self.engine.kept, self.kept = kept.KeptGraphs(graphs, type(self.model).forward), True
+        return True
+
+    def _keep(self, torch, folder):
+        """Let every graph answer once more beside its copy read back from data, and write them."""
+        from . import kept
+
+        keeping = self.engine.keeping = kept.Keeping(self.model)
+        try:
+            for drafter in ({}, {"assistant_model": self.assistant_model}) if self.assistant_model is not None else ({},):
+                for steps in (*_DRAFTED, 2) if drafter else (3,):
+                    self._converse(torch, *_PROMPTS[1], steps, **drafter)
+            made = sum(map(len, self.engine.entries.values()))
+            if len(keeping.graphs) != made:
+                raise kept.NotKept(f"{made} graphs, of which {len(keeping.graphs)} were seen again")
+            folder.write({
+                "graphs": list(keeping.graphs.values()),
+                "cache": [[layer, [(*held[:4], str(held[4]).removeprefix("torch."), str(held[5])) for held in pair]]
+                          for layer, pair in self.layers.items()],
+            })
+        except Exception as error:  # the graphs of this start are fine
+            logger.warning("the compiled graphs are not kept: %s", error)
+        finally:
+            self.engine.keeping = None
 
     def _watch(self, torch):
         """Two short prompts of different sizes, uncompiled, so that Dynamo knows what varies."""
@@ -411,7 +471,7 @@ class BackgroundCompile:
             )
 
 
-def in_background(model, *, assistant_model=None, backend="replay"):
+def in_background(model, *, assistant_model=None, backend="replay", cache_dir=None):
     """A model on `model`'s weights that is compiled in a thread and usable at once.
 
     `model` is left as it is. The result's `torchnative_compile["background"]` is
@@ -421,6 +481,11 @@ def in_background(model, *, assistant_model=None, backend="replay"):
 
     With `assistant_model`, transformers' name for a drafter, the check of its tokens is
     compiled as well, for `generate(assistant_model=...)`. The drafter itself is not.
+
+    With `cache_dir`, a folder of the app's own, the graphs are kept there, and the next start
+    reads them instead of compiling. The file is for these weights files, this build and this
+    machine; for anything else, or when it is damaged, the model is compiled as without it.
+    The folder is trusted like the app's own files: who can write there can change the answers.
     """
     from . import attach_to_module
 
@@ -428,7 +493,7 @@ def in_background(model, *, assistant_model=None, backend="replay"):
     twin = attach_to_module(_twin(model), backend=backend)
     engine = twin.torchnative_compile["engine"]
     engine.translator = -1
-    background = BackgroundCompile(twin, engine, assistant_model)
+    background = BackgroundCompile(twin, engine, assistant_model, cache_dir)
     twin.prepare_inputs_for_generation = _with_room(twin.prepare_inputs_for_generation, background.layers)
     twin.torchnative_compile["background"] = background
     background._thread.start()
