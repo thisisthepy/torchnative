@@ -228,9 +228,11 @@ def _note_sizes(seen, layers):
     def note(code, closure, frame_locals):
         state = seen[CodeId.make(code, closure)].automatic_dynamic
         found = {f"L[{name!r}]": value for name, value in frame_locals.items()}
-        for name, value in list(found.items()):
-            if type(value) is dict:
-                found.update({f"{name}[{key!r}]": item for key, item in value.items()})
+        dicts = [(name, value) for name, value in found.items() if type(value) is dict]
+        for name, value in dicts:  # `kwargs`, and in it a mask for each kind of layer
+            inside = {f"{name}[{key!r}]": item for key, item in value.items()}
+            found.update(inside)
+            dicts += [(key, item) for key, item in inside.items() if type(item) is dict]
         for name, value in list(found.items()):
             for i, layer in enumerate(getattr(value, "layers", ()) if hasattr(value, "get_seq_length") else ()):
                 if type(layer) is StaticLayer and layer.is_initialized:
@@ -387,6 +389,10 @@ class BackgroundCompile:
         try:
             for length, room in _PROMPTS[:2]:
                 self._converse(torch, length, room, 1)
+            if self.assistant_model is not None:
+                # The first call that asks for hidden states puts transformers' hooks on the layers,
+                # under a lock, which no graph can hold.
+                self._converse(torch, *_PROMPTS[0], 2, assistant_model=self.assistant_model)
         finally:
             self.engine.watching = None
 
