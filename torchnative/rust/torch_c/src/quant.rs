@@ -217,11 +217,16 @@ fn quantized_format(tensor: PyTensorBase) -> PyResult<&'static str> {
 ///
 /// The question `element_size()` refuses, answered. `numel()` divided by this
 /// is the compression ratio, and it is the only honest way to state one: the
-/// tag says `float32` and the blob is nothing of the kind.
+/// tag says `float32` and the blob is nothing of the kind. Takes a
+/// `_PackedIntegers` too, whose bytes are those in its file.
 #[pyfunction]
 #[pyo3(name = "_quantized_nbytes")]
-fn quantized_nbytes(tensor: PyTensorBase) -> PyResult<usize> {
+fn quantized_nbytes(tensor: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if let Ok(packed) = tensor.cast::<crate::packed::PackedIntegers>() {
+        return Ok(packed.get().nbytes());
+    }
     Ok(tensor
+        .extract::<PyTensorBase>()?
         .qtensor("torch._C._quantized_nbytes")?
         .storage_size_in_bytes())
 }
@@ -468,7 +473,7 @@ pub(crate) fn quantized_linear_call(py: Python<'_>, args: &Bound<'_, pyo3::types
 pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core::Result<candle_core::Tensor> {
     // Rebuilt per call, and that is cheap on purpose: `from_arc` is an `Arc`
     // clone and a match for every quantised format. It is *not* cheap for
-    // F32/BF16, where it dequantises -- but those are the control path, not the
+    // F32, where it dequantises -- but those are the control path, not the
     // shipping one.
     let (out_features, in_features) = q.shape().dims2()?;
     let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
@@ -478,6 +483,17 @@ pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core
         let (head, weight, tail) = unsafe { bytes.align_to::<half::f16>() };
         if head.is_empty() && tail.is_empty() {
             let out = crate::half_linear::multiply(weight, out_features, in_features, x)?;
+            let mut dims = x.dims().to_vec();
+            *dims.last_mut().unwrap() = out_features;
+            return candle_core::Tensor::from_vec(out, dims, &Device::Cpu);
+        }
+    }
+    if q.dtype() == GgmlDType::BF16 && q.device().is_cpu() {
+        let bytes = q.data()?;
+        // SAFETY: any two bytes are a `bf16`; what is not aligned is left out.
+        let (head, weight, tail) = unsafe { bytes.align_to::<half::bf16>() };
+        if head.is_empty() && tail.is_empty() {
+            let out = crate::bf16_linear::multiply(weight, out_features, in_features, x)?;
             let mut dims = x.dims().to_vec();
             *dims.last_mut().unwrap() = out_features;
             return candle_core::Tensor::from_vec(out, dims, &Device::Cpu);
@@ -816,14 +832,15 @@ fn quantized_mapped(py: Python<'_>, path: std::path::PathBuf, offset: u64, shape
 pub(crate) const QUANTIZED_EMBEDDING_OP: &str = "torchnative.quantized_embedding";
 
 /// `_C._quantized_embedding(ids, weight)` -- the rows of `weight` that `ids`
-/// name, dequantised: `embedding(dequantize(weight), ids)` bit for bit, without
+/// name, dequantised (of a `_PackedIntegers`, its integers):
+/// `embedding(dequantize(weight), ids)` bit for bit, without
 /// the dense table. The table of a tied model is otherwise its largest tensor
 /// (622 MB of `float32` for Qwen3-0.6B next to 88 MB of `q4_0` blocks). The
 /// blocks are on the CPU; the rows go to the device of `ids`.
 #[pyfunction]
 #[pyo3(name = "_quantized_embedding")]
 fn quantized_embedding_py(py: Python<'_>, ids: Bound<'_, PyAny>, weight: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-    let out = quantized_embedding(py, ids.extract()?, weight.extract()?)?;
+    let out = quantized_embedding(py, ids.extract()?, &weight)?;
     if crate::capture::is_active() {
         let args = pyo3::types::PyTuple::new(py, [ids, weight])?;
         crate::capture::record(py, QUANTIZED_EMBEDDING_OP, &args, None, &out);
@@ -833,12 +850,14 @@ fn quantized_embedding_py(py: Python<'_>, ids: Bound<'_, PyAny>, weight: Bound<'
 
 /// A recorded [`QUANTIZED_EMBEDDING_OP`] node run again from its arguments.
 pub(crate) fn quantized_embedding_call(py: Python<'_>, args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Py<PyAny>> {
-    quantized_embedding(py, args.get_item(0)?.extract()?, args.get_item(1)?.extract()?)
+    quantized_embedding(py, args.get_item(0)?.extract()?, &args.get_item(1)?)
 }
 
-fn quantized_embedding(py: Python<'_>, ids: PyTensorBase, weight: PyTensorBase) -> PyResult<Py<PyAny>> {
+fn quantized_embedding(py: Python<'_>, ids: PyTensorBase, weight: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     const OP: &str = "torch._C._quantized_embedding";
-    let q = weight.qtensor(OP)?;
+    let packed = weight.cast::<crate::packed::PackedIntegers>().ok().map(|packed| packed.get());
+    let weight: Option<PyTensorBase> = if packed.is_none() { Some(weight.extract()?) } else { None };
+    let q = weight.as_ref().map(|weight| weight.qtensor(OP)).transpose()?;
     if !matches!(ids.tag(), TorchDType::Int64 | TorchDType::Int32) {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
             "{OP}: Expected tensor for argument #1 'indices' to have one of the following scalar types: \
@@ -846,7 +865,11 @@ fn quantized_embedding(py: Python<'_>, ids: PyTensorBase, weight: PyTensorBase) 
             ids.tag().name()
         )));
     }
-    let (rows, cols) = q.shape().dims2().map_err(|e| candle_err(OP, e))?;
+    let (rows, cols) = match (packed, q) {
+        (Some(packed), _) => packed.dims(),
+        (None, Some(q)) => q.shape().dims2().map_err(|e| candle_err(OP, e))?,
+        (None, None) => unreachable!("one of them is the weight"),
+    };
     let ids = ids.tensor()?;
     let list = ids
         .flatten_all()
@@ -857,7 +880,7 @@ fn quantized_embedding(py: Python<'_>, ids: PyTensorBase, weight: PyTensorBase) 
         return Err(pyo3::exceptions::PyIndexError::new_err("index out of range in self"));
     }
     let mut out = vec![0f32; list.len() * cols];
-    if !q.device().is_cpu() {
+    if let Some(q) = q.filter(|q| !q.device().is_cpu()) {
         return Err(not_implemented(format!(
             "{OP}: the blocks are on {}, and rows are read from blocks on the CPU only. \
              QuantizedEmbedding keeps its own there.",
@@ -865,7 +888,11 @@ fn quantized_embedding(py: Python<'_>, ids: PyTensorBase, weight: PyTensorBase) 
         )));
     }
     for (&id, row) in list.iter().zip(out.chunks_exact_mut(cols.max(1))) {
-        q.dequantize_rows(id as usize, row).map_err(|e| candle_err(OP, e))?;
+        match (packed, q) {
+            (Some(packed), _) => packed.unpack_row(id as usize, row),
+            (None, Some(q)) => q.dequantize_rows(id as usize, row).map_err(|e| candle_err(OP, e))?,
+            (None, None) => {}
+        }
     }
     let mut dims = ids.dims().to_vec();
     dims.push(cols);

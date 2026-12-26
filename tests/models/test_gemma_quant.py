@@ -217,6 +217,105 @@ def gemma_test_the_table_is_unpacked_only_where_it_is_read():
             assert torch.equal(getattr(ours.model, name)(ids), getattr(upstream.model, name)(ids))
 
 
+def gemma_test_tables_and_a_bfloat16_layer_stay_in_the_file():
+    from safetensors.torch import load_file, save_file
+
+    with tempfile.TemporaryDirectory() as folder:
+        checkpoint(folder)
+        path = os.path.join(folder, "model.safetensors")
+        name = "model.per_layer_model_projection.weight"
+        state = load_file(path)
+        state[name] = state[name].to(torch.bfloat16)
+        # Names of the inner model, to which the loader adds the prefix.
+        state = {key.removeprefix("model."): value for key, value in state.items()}
+        wide = state[name.removeprefix("model.")].to(torch.float32)
+        save_file(state, path, metadata={"format": "pt"})
+        ours = load(folder, OURS)
+        mapped = ours.hf_quantizer.mapped
+        assert sorted(mapped) == [
+            "model.embed_tokens.embedding_quantized", "model.embed_tokens_per_layer.embedding_quantized", name], mapped
+        assert not set(mapped) & {key for key, _ in ours.named_parameters()}
+        projection = ours.model.per_layer_model_projection
+        assert torch._C._quantized_format(projection.qweight) == "bf16"
+        assert (projection.weight.dtype, projection.weight.shape) == (torch.float32, wide.shape)
+        for rows in (1, 4, 5, 9):
+            x = torch.randn(rows, projection.in_features)
+            assert relative(projection(x), torch.nn.functional.linear(x, wide)) < 1e-5, rows
+        prompt = torch.tensor([[1, 17, 40, 3, 250, 9, 77]])
+        answer = generate(ours, prompt)
+        half = load(folder, OURS, torch.bfloat16)
+        assert type(half.model.per_layer_model_projection) is torch.nn.Linear
+        ids = torch.tensor([[5, 0, 299]])
+        assert half.model.embed_tokens(ids).dtype == torch.bfloat16
+        assert torch.equal(half.model.embed_tokens(ids), load(folder, Upstream, torch.bfloat16).model.embed_tokens(ids))
+        state[name.removeprefix("model.")] = wide
+        save_file(state, path, metadata={"format": "pt"})
+        dense = load(folder, OURS)
+        assert type(dense.model.per_layer_model_projection) is torch.nn.Linear
+        wanted = generate(dense, prompt)
+        assert torch.equal(answer.sequences, wanted.sequences)
+        assert relative(torch.stack(answer.logits), torch.stack(wanted.logits)) < 1e-3
+
+
+def test_packed_integers():
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "table")
+        stored = torch.randint(0, 256, (7, 16), dtype=torch.uint8)
+        with open(path, "wb") as file:
+            file.write(b"123" + stored.numpy().tobytes())
+        ids = torch.tensor([[6, 0], [3, 6]])
+        for bits, wanted in ((2, [(stored >> 2 * i & 3).to(torch.float32) - 2 for i in range(4)]),
+                             (4, [(stored >> 4 * i & 15).to(torch.float32) - 8 for i in range(2)]),
+                             (8, [stored.view(torch.int8).to(torch.float32)])):
+            wanted = torch.stack(wanted, -1).flatten(1)
+            table = torch._C._PackedIntegers(path, 3, tuple(wanted.shape), bits)
+            assert table.shape == tuple(wanted.shape) and table.bits == bits
+            assert torch.equal(torch._C._quantized_embedding(ids, table), wanted[ids])
+        for ids in ([7], [-1]):
+            try:
+                torch._C._quantized_embedding(torch.tensor(ids), table)
+            except IndexError:
+                continue
+            raise AssertionError(f"row {ids} was read")
+        for arguments in ((path, 4, (7, 16), 8), (path, 0, (7, 3), 2), (path, 0, (7, 16), 3)):
+            try:
+                torch._C._PackedIntegers(*arguments)
+            except ValueError:
+                continue
+            raise AssertionError(f"{arguments[1:]} was taken")
+
+
+def test_a_bfloat16_row_answers_alike_alone_and_among_others():
+    """Several drafted tokens are checked in one call and must give the answer of one at a time."""
+    torch.manual_seed(3)
+    for shape in ((64, 512), (67, 520), (1030, 256)):
+        weight = (torch.randn(*shape) * 0.05).to(torch.bfloat16)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "weight")
+            with open(path, "wb") as file:
+                file.write(bytes(64) + weight.view(torch.uint8).numpy().tobytes())
+            mapped = torch._C._quantized_mapped(path, 64, shape, "bf16", False)
+            x = torch.randn(40, shape[1])
+            alone = torch.cat([torch._C._quantized_linear(row[None], mapped, None) for row in x])
+            assert relative(alone, torch.nn.functional.linear(x, weight.to(torch.float32))) < 1e-5
+            prompt = torch._C._quantized_linear(x, mapped, None)  # 40 rows go through a faster product
+            assert relative(prompt, alone) < 1e-5
+            for rows in range(1, 32):
+                got = torch._C._quantized_linear(x[:rows], mapped, None)
+                assert torch.equal(got, alone[:rows]), (shape, rows)
+            del mapped
+
+
+def gemma_test_a_weight_in_the_file_has_a_size():
+    """Gemstone adds up `_quantized_nbytes` of all `qweight`s for a model's size."""
+    with tempfile.TemporaryDirectory() as folder:
+        table = checkpoint(folder)["model.embed_tokens.embedding_quantized"]
+        ours = load(folder, OURS)
+        held = [module.qweight for module in ours.modules() if getattr(module, "qweight", None) is not None]
+        assert held and all(torch._C._quantized_nbytes(weight) > 0 for weight in held)
+        assert torch._C._quantized_nbytes(ours.model.embed_tokens.qweight) == table.numel()
+
+
 def gemma_test_what_does_not_fit_runs_in_transformers_layers_and_is_said():
     messages = []
 

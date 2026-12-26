@@ -474,6 +474,8 @@ PYTHONPATH=$PWD/torchnative/python TORCH_USE_RTLD_GLOBAL=1 $PY <스크립트>
 | 생성 속도 | 초당 6.6~6.9토큰 | 재지 않음 (매번 가중치를 풂) |
 | "What is the capital of France?" | "The capital of France is Paris." | 같은 8토큰 |
 
+임베딩 표 두 개와 bfloat16으로 저장된 층은 메모리에 올리지 않고 safetensors 파일에서 읽습니다(#630). 같은 Mac에서 16토큰을 답한 뒤 파일이 아닌 메모리(`footprint`, 이미지와 소리 부분 포함)는 4.3 GB에서 3.4 GB로 줄었습니다. 남은 것은 대부분 블록으로 옮긴 4비트 층입니다. 다른 작업이 도는 Mac에서 한두 번 잰 값입니다. `.bin` 체크포인트, CPU가 아닌 장치, 가중치를 바꾸어 읽는 모델은 전처럼 메모리에 올립니다.
+
 층별로는 기준의 입력을 그대로 넣어 비교했습니다(층 0, 1, 20, 41의 선형층 35개).
 
 | 곱의 경로 | 층 출력의 상대 오차 | logits의 상대 오차 | 첫 번째 후보가 같은 자리 |
