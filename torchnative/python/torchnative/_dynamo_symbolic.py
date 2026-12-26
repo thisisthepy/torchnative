@@ -534,6 +534,7 @@ def _r_linear(func, args, kwargs, out):
 
 
 @rule("torchnative.quantized_linear")
+@rule("torchnative.quantized_linear_srq")
 def _r_quantized_linear(func, args, kwargs, out):
     # The weight is not an argument (`quant/__init__.py`): the width is the kernel's.
     return [tuple(sizes_of(args[0])[:-1]) + (out.shape[-1],)]
