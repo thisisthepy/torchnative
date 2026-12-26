@@ -73,6 +73,15 @@ on:
         required: false
         default: false
 
+      android_c_only:
+        description: >-
+          Issue #505: build only the Android `_C` (cp313-abi3 and free-threaded
+          3.15t, no optional feature) and keep both as artifacts,
+          to measure a branch on a phone. Runs no test and none of the other jobs.
+        type: boolean
+        required: false
+        default: false
+
 permissions:
   contents: read
 
@@ -97,7 +106,7 @@ jobs:
   # Copied from publish-pypi.yml's `vendor` job rather than re-derived. A Linux
   # runner vendors the macOS tree with a pure `pip download` (never executed).
   vendor:
-    if: ${{ !inputs.arm64_quant_only }}
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -160,7 +169,7 @@ jobs:
   # install_shim.sh only needs the directory to exist.
   arm64-quant:
     name: quantised kernels (linux arm64, i8mm)
-    if: ${{ inputs.arm64_quant_only }}
+    if: ${{ inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -254,7 +263,7 @@ jobs:
   linux:
     name: gate (linux, device-free)
     needs: vendor
-    if: ${{ !inputs.arm64_quant_only }}
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ${{ inputs.linux_runner || 'ubuntu-24.04' }}
     timeout-minutes: 180
     env:
@@ -461,7 +470,7 @@ jobs:
   macos:
     name: gate (macos VM, no GPU claim, shard ${{ matrix.shard }}/3)
     needs: vendor
-    if: ${{ !inputs.arm64_quant_only }}
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 180
     strategy:
@@ -605,7 +614,7 @@ jobs:
   windows:
     name: gate (windows, MSVC)
     needs: vendor
-    if: ${{ !inputs.arm64_quant_only }}
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: windows-latest
     timeout-minutes: 180
     env:
@@ -716,6 +725,98 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # -------------------------------------------------------------- android-c
+  # Only on request (android_c_only): the extension a phone measurement needs,
+  # without the shared Mac. The ABIs, API levels and Python prefixes are
+  # publish-pypi.yml's; no optional feature is on (the free-threaded wheel's
+  # `executorch-qnn` adds a back end that CPU measurements do not touch).
+  android-c:
+    name: android-c (${{ matrix.abi }}, no device)
+    if: ${{ inputs.android_c_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { abi: abi3, python: "3.13", platform: "21", flags: "", file: _C.abi3.so }
+          - { abi: cp315t, python: "3.15", platform: "24", flags: "--no-default-features", file: _C.so }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: materialise the candle forks
+        run: sh scripts/vendor/vendor_candle.sh
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # torch_c's serializer embeds three ExecuTorch schemas, which are not in
+      # the tree (issue #498).
+      - name: fetch the ExecuTorch schemas
+        run: python scripts/vendor/fetch_upstream.py --only exir
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: target CPython 3.13 (bundled, Android prefix only)
+        if: matrix.abi == 'abi3'
+        env:
+          BUNDLE_URL: ${{ vars.TARGET_PYTHON_BUNDLE_URL }}
+          BUNDLE_SHA256: ${{ vars.TARGET_PYTHON_BUNDLE_SHA256 }}
+        run: |
+          set -eu
+          test -n "${BUNDLE_URL:-}" && test -n "${BUNDLE_SHA256:-}" || { echo "::error::TARGET_PYTHON_BUNDLE_URL or TARGET_PYTHON_BUNDLE_SHA256 is unset (docs/platform/PUBLISH_CI.md §3)"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/tp"
+          curl -sSfL "$BUNDLE_URL" -o "$RUNNER_TEMP/python.tar.gz"
+          echo "${BUNDLE_SHA256}  $RUNNER_TEMP/python.tar.gz" | shasum -a 256 -c -
+          tar -C "$RUNNER_TEMP/tp" -xzf "$RUNNER_TEMP/python.tar.gz" --wildcards '*aarch64-linux-android/prefix/lib/*'
+          echo "PYO3_CROSS_LIB_DIR=$RUNNER_TEMP/tp/aarch64-linux-android/prefix/lib" >> "$GITHUB_ENV"
+          ls "$RUNNER_TEMP/tp/aarch64-linux-android/prefix/lib/libpython3.13.so"
+
+      # The same file and sha256 as publish-pypi.yml's Android job.
+      - name: target CPython 3.15t (python-multiplatform, Android prefix)
+        if: matrix.abi == 'cp315t'
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/tp"
+          curl -sSfL "https://github.com/thisisthepy/python-multiplatform/releases/download/cpython-3.15.0t-mobile/python-3.15.0t-aarch64-linux-android.tar.gz" -o "$RUNNER_TEMP/python.tar.gz"
+          echo "40995c530c3e454d829b4fdea8404d8c0b0e58f60c2d41d400daa1fb0ab65991  $RUNNER_TEMP/python.tar.gz" | shasum -a 256 -c -
+          tar -C "$RUNNER_TEMP/tp" -xzf "$RUNNER_TEMP/python.tar.gz"
+          echo "PYO3_CROSS_LIB_DIR=$RUNNER_TEMP/tp/prefix/lib" >> "$GITHUB_ENV"
+          ls "$RUNNER_TEMP/tp/prefix/lib/libpython3.15t.so"
+
+      - name: the NDK
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" || { echo "::error::no NDK at '$ndk'"; exit 1; }
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "NDK_BIN=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: cross-build _C
+        working-directory: torchnative/rust/torch_c
+        env:
+          PYO3_CROSS: "1"
+          PYO3_CROSS_PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          set -eux
+          cargo ndk -t arm64-v8a --platform ${{ matrix.platform }} build --release ${{ matrix.flags }}
+          mkdir -p "$RUNNER_TEMP/android-c"
+          cp target/aarch64-linux-android/release/lib_C.so "$RUNNER_TEMP/android-c/${{ matrix.file }}"
+
+      - name: check the artefact
+        run: python .github/scripts/android_so_check.py "$NDK_BIN" "$RUNNER_TEMP/android-c/${{ matrix.file }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-c-${{ matrix.abi }}
+          path: ${{ runner.temp }}/android-c/${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 7
+
   # ----------------------------------------------------------- android-build
   # Issue #350, step R3: torch_c cross-built for arm64-v8a at API 21 the way
   # publish-pypi.yml's android-arm64-v8a job builds the wheel's `_C` (rustup
@@ -727,7 +828,7 @@ jobs:
   # Standalone (no vendored tree needed); the report job does not read it.
   android-build:
     name: android-build (aarch64-linux-android, no device)
-    if: ${{ !inputs.arm64_quant_only }}
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -868,7 +969,7 @@ jobs:
 
   report:
     needs: [linux, macos, windows]
-    if: ${{ always() && !inputs.arm64_quant_only }}
+    if: ${{ always() && !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -928,7 +1029,7 @@ jobs:
   ppp-wheel-linux:
     name: wheel via pypackpack (linux x86_64)
     needs: vendor
-    if: ${{ !inputs.arm64_quant_only }}
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ${{ inputs.linux_runner || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:

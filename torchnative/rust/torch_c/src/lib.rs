@@ -33,6 +33,8 @@ use pyo3::types::PyModule;
 mod aten;
 mod capture;
 mod guard_plan;
+mod guard_settle;
+mod guard_watch;
 mod contract;
 mod device;
 mod dtype;

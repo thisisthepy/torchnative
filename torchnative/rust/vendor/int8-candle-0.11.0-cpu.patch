@@ -3360,10 +3360,10 @@ index dc1cea8..64590ea 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..6258038 100644
+index 0756103..287f394 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
-@@ -196,6 +196,619 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
+@@ -196,6 +196,640 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
      }
  }
  
@@ -3424,6 +3424,24 @@ index 0756103..6258038 100644
 +    }
 +}
 +
++/// Asks for the packed weights a kilobyte ahead of `x`, a block of `bytes`
++/// (torchnative, issue #572). One activation row reads each weight once, and
++/// with several threads the CPU's own prefetching falls behind memory: measured
++/// on a Galaxy Z Flip4 over 60 MB of Q4_0, 12% less time on three threads and
++/// 20% on two. 256 bytes ahead is too late, 4096 worse than nothing. A hint:
++/// an address past the weights is not an error.
++#[cfg(target_arch = "aarch64")]
++#[inline(always)]
++unsafe fn prefetch_weights(x: *const u8, bytes: usize) {
++    for line in (0..bytes).step_by(64) {
++        core::arch::asm!(
++            "prfm pldl1keep, [{x}]",
++            x = in(reg) x.wrapping_add(1024 + line),
++            options(nostack, readonly, preserves_flags),
++        );
++    }
++}
++
 +/// The four `f16` at `x`, widened.
 +#[cfg(target_arch = "aarch64")]
 +#[inline(always)]
@@ -3475,6 +3493,7 @@ index 0756103..6258038 100644
 +        let mut sum = vdupq_n_f32(0.0);
 +        for (x, y) in packed.chunks_exact(Q4_0X4_BYTES).zip(ys) {
 +            let x = x.as_ptr();
++            prefetch_weights(x, Q4_0X4_BYTES);
 +            let v0 = vld1q_u8(x.add(8));
 +            let v1 = vld1q_u8(x.add(24));
 +            let v2 = vld1q_u8(x.add(40));
@@ -3526,6 +3545,7 @@ index 0756103..6258038 100644
 +        let mut sum = vdupq_n_f32(0.0);
 +        for (x, y) in packed.chunks_exact(Q8_0X4_BYTES).zip(ys) {
 +            let x = x.as_ptr();
++            prefetch_weights(x, Q8_0X4_BYTES);
 +            let q = x.add(8);
 +            let mut acc = vdupq_n_s32(0);
 +            core::arch::asm!(
@@ -3821,6 +3841,7 @@ index 0756103..6258038 100644
 +            .zip(ys.chunks_exact(2))
 +        {
 +            let x = x.as_ptr();
++            prefetch_weights(x, group_bytes::<NIBBLES>());
 +            let w = load_words::<NIBBLES>(x);
 +            let (mut c01, mut c23) = (vdupq_n_s32(0), vdupq_n_s32(0));
 +            for c in 0..4 {

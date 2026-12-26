@@ -35,6 +35,7 @@ the workflow as text and YAML.
 import importlib.util
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -1102,7 +1103,9 @@ def test_the_arm64_quant_input_runs_that_job_and_no_other():
         return
     jobs = yaml.safe_load((REPO / ".github/workflows/test.yml").read_text(encoding="utf-8"))["jobs"]
     quick = jobs.pop("arm64-quant")
-    assert quick["if"] == "${{ inputs.arm64_quant_only }}" and quick["runs-on"] == "ubuntu-24.04-arm", quick
+    phone = jobs.pop("android-c")
+    assert "inputs.arm64_quant_only" not in phone["if"] and "arm64-quant" not in str(phone.get("needs")), phone
+    assert quick["if"] == "${{ inputs.arm64_quant_only && !inputs.android_c_only }}" and quick["runs-on"] == "ubuntu-24.04-arm", quick
     for name, job in jobs.items():
         needs = job.get("needs") or []
         needs = [needs] if isinstance(needs, str) else needs
@@ -1111,6 +1114,31 @@ def test_the_arm64_quant_input_runs_that_job_and_no_other():
         assert off or ("vendor" in needs and "always()" not in str(job.get("if"))), name
     assert "quant_rows.sh" in quick["steps"][-1]["run"], quick["steps"][-1]
     print("ok   cigate: arm64_quant_only runs arm64-quant alone")
+
+
+def test_the_android_c_input_builds_for_the_phone_and_runs_no_other_job():
+    """Issue #505: a phone measurement's build must not start the gate, nor pass for it."""
+    try:
+        import yaml
+    except ImportError:
+        _skip.skip("pyyaml is not installed in this interpreter")
+        return
+    jobs = yaml.safe_load((REPO / ".github/workflows/test.yml").read_text(encoding="utf-8"))["jobs"]
+    phone = jobs.pop("android-c")
+    assert phone["if"] == "${{ inputs.android_c_only }}" and not phone.get("needs"), phone
+    for name, job in jobs.items():
+        needs = job.get("needs") or []
+        needs = [needs] if isinstance(needs, str) else needs
+        assert "android-c" not in needs, name
+        off = "!inputs.android_c_only" in str(job.get("if"))
+        assert off or ("vendor" in needs and "always()" not in str(job.get("if"))), name
+    abis = {row["abi"]: row for row in phone["strategy"]["matrix"]["include"]}
+    assert set(abis) == {"abi3", "cp315t"} and "--no-default-features" in abis["cp315t"]["flags"], abis
+    # The free-threaded prefix is the file the release pins.
+    publish = (REPO / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
+    pinned = re.search(r'echo "([0-9a-f]{64})  _dl/android.tar.gz"', publish).group(1)
+    assert pinned in str(phone["steps"]), "another Python than the release's"
+    print("ok   cigate: android_c_only runs android-c alone")
 
 
 if __name__ == "__main__":

@@ -132,6 +132,8 @@ SUITES = {
     "bindings/test_dynamo_guards_diff.py": BOTH,
     "bindings/test_dynamo_guards_unit.py": BOTH,
     "bindings/test_dynamo_surface.py": BOTH,
+    # Issue #505: the settled part of a guard tree.
+    "bindings/test_guard_settle.py": BOTH,
     # Issue #372: the CompositeImplicitAutograd decomposition frame.
     "bindings/test_cia_frame.py": BOTH,
     "bindings/test_functional_ops.py": BOTH,

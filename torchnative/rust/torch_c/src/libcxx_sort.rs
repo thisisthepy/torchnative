@@ -18,10 +18,10 @@
 
 #![allow(clippy::many_single_char_names)]
 
-type Cmp<'a, T> = &'a mut dyn FnMut(&T, &T) -> bool;
+// `C` is the comparator's own type, so that it is compiled into the algorithm.
 
 /// `__sort3`: returns whether it swapped anything.
-fn sort3<T: Copy>(v: &mut [T], x: usize, y: usize, z: usize, c: Cmp<T>) -> bool {
+fn sort3<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], x: usize, y: usize, z: usize, c: &mut C) -> bool {
     if !c(&v[y], &v[x]) {
         if !c(&v[z], &v[y]) {
             return false;
@@ -43,7 +43,7 @@ fn sort3<T: Copy>(v: &mut [T], x: usize, y: usize, z: usize, c: Cmp<T>) -> bool 
     true
 }
 
-fn sort4<T: Copy>(v: &mut [T], x1: usize, x2: usize, x3: usize, x4: usize, c: Cmp<T>) {
+fn sort4<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], x1: usize, x2: usize, x3: usize, x4: usize, c: &mut C) {
     sort3(v, x1, x2, x3, c);
     if c(&v[x4], &v[x3]) {
         v.swap(x3, x4);
@@ -56,14 +56,14 @@ fn sort4<T: Copy>(v: &mut [T], x1: usize, x2: usize, x3: usize, x4: usize, c: Cm
     }
 }
 
-fn sort5<T: Copy>(
+fn sort5<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     x1: usize,
     x2: usize,
     x3: usize,
     x4: usize,
     x5: usize,
-    c: Cmp<T>,
+    c: &mut C,
 ) {
     sort4(v, x1, x2, x3, x4, c);
     if c(&v[x5], &v[x4]) {
@@ -81,7 +81,7 @@ fn sort5<T: Copy>(
 }
 
 /// `__selection_sort` over `[first, last)`, `last - first >= 1`.
-fn selection_sort<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) {
+fn selection_sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, c: &mut C) {
     let lm1 = last - 1;
     let mut f = first;
     while f != lm1 {
@@ -102,7 +102,7 @@ fn selection_sort<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) {
 }
 
 /// `__insertion_sort` (guarded).
-fn insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) {
+fn insertion_sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, c: &mut C) {
     if first == last {
         return;
     }
@@ -131,7 +131,7 @@ fn insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) {
 }
 
 /// `__insertion_sort_unguarded`: assumes `v[first - 1]` is not greater than any element.
-fn insertion_sort_unguarded<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) {
+fn insertion_sort_unguarded<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, c: &mut C) {
     if first == last {
         return;
     }
@@ -157,7 +157,7 @@ fn insertion_sort_unguarded<T: Copy>(v: &mut [T], first: usize, last: usize, c: 
 }
 
 /// `__insertion_sort_incomplete`: true when it finished sorting.
-fn insertion_sort_incomplete<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) -> bool {
+fn insertion_sort_incomplete<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, c: &mut C) -> bool {
     match last - first {
         0 | 1 => return true,
         2 => {
@@ -215,11 +215,11 @@ fn insertion_sort_incomplete<T: Copy>(v: &mut [T], first: usize, last: usize, c:
 }
 
 /// `__partition_with_equals_on_right`: returns (pivot position, already partitioned).
-fn partition_eq_right<T: Copy>(
+fn partition_eq_right<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     mut first: usize,
     mut last: usize,
-    c: Cmp<T>,
+    c: &mut C,
 ) -> (usize, bool) {
     let begin = first;
     let pivot = v[first];
@@ -269,7 +269,7 @@ fn partition_eq_right<T: Copy>(
 }
 
 /// `__partition_with_equals_on_left`: returns the position after the pivot.
-fn partition_eq_left<T: Copy>(v: &mut [T], mut first: usize, mut last: usize, c: Cmp<T>) -> usize {
+fn partition_eq_left<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], mut first: usize, mut last: usize, c: &mut C) -> usize {
     let begin = first;
     let pivot = v[first];
     if c(&pivot, &v[last - 1]) {
@@ -318,7 +318,7 @@ fn partition_eq_left<T: Copy>(v: &mut [T], mut first: usize, mut last: usize, c:
     first
 }
 
-fn sift_down<T: Copy>(v: &mut [T], first: usize, c: Cmp<T>, len: usize, start: usize) {
+fn sift_down<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, c: &mut C, len: usize, start: usize) {
     let mut start = start;
     let mut child = start - first;
     if len < 2 || (len - 2) / 2 < child {
@@ -353,7 +353,7 @@ fn sift_down<T: Copy>(v: &mut [T], first: usize, c: Cmp<T>, len: usize, start: u
     v[start] = top;
 }
 
-fn make_heap<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) {
+fn make_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, c: &mut C) {
     let n = last - first;
     if n > 1 {
         let mut start = (n as isize - 2) / 2;
@@ -364,7 +364,7 @@ fn make_heap<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) {
     }
 }
 
-fn sift_up<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>, len: usize) {
+fn sift_up<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, c: &mut C, len: usize) {
     if len > 1 {
         let mut len = (len - 2) / 2;
         let mut ptr = first + len;
@@ -389,7 +389,7 @@ fn sift_up<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>, len: usiz
 }
 
 /// `__floyd_sift_down`: returns the hole.
-fn floyd_sift_down<T: Copy>(v: &mut [T], first: usize, c: Cmp<T>, len: usize) -> usize {
+fn floyd_sift_down<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, c: &mut C, len: usize) -> usize {
     let mut hole = first;
     let mut child_i = first;
     let mut child = 0usize;
@@ -408,7 +408,7 @@ fn floyd_sift_down<T: Copy>(v: &mut [T], first: usize, c: Cmp<T>, len: usize) ->
     }
 }
 
-fn pop_heap<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>, len: usize) {
+fn pop_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, c: &mut C, len: usize) {
     if len > 1 {
         let top = v[first];
         let mut hole = floyd_sift_down(v, first, c, len);
@@ -424,7 +424,7 @@ fn pop_heap<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>, len: usi
     }
 }
 
-fn sort_heap<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) {
+fn sort_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, c: &mut C) {
     let mut last = last;
     let mut n = last - first;
     while n > 1 {
@@ -435,7 +435,7 @@ fn sort_heap<T: Copy>(v: &mut [T], first: usize, last: usize, c: Cmp<T>) {
 }
 
 /// `std::partial_sort(first, middle, last)` over `v[first..last]`.
-fn partial_sort_range<T: Copy>(v: &mut [T], first: usize, middle: usize, last: usize, c: Cmp<T>) {
+fn partial_sort_range<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, middle: usize, last: usize, c: &mut C) {
     if first == middle {
         return;
     }
@@ -453,16 +453,16 @@ fn partial_sort_range<T: Copy>(v: &mut [T], first: usize, middle: usize, last: u
 }
 
 /// `std::partial_sort(v.begin(), v.begin() + middle, v.end(), less)`.
-pub fn partial_sort<T: Copy>(v: &mut [T], middle: usize, less: &mut dyn FnMut(&T, &T) -> bool) {
+pub fn partial_sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], middle: usize, less: &mut C) {
     let n = v.len();
     partial_sort_range(v, 0, middle, n, less);
 }
 
-fn introsort<T: Copy>(
+fn introsort<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     mut first: usize,
     mut last: usize,
-    c: Cmp<T>,
+    c: &mut C,
     mut depth: isize,
     mut leftmost: bool,
 ) {
@@ -545,7 +545,7 @@ fn introsort<T: Copy>(
 }
 
 /// `std::sort(v.begin(), v.end(), less)` on a non-arithmetic element type.
-pub fn sort<T: Copy>(v: &mut [T], less: &mut dyn FnMut(&T, &T) -> bool) {
+pub fn sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], less: &mut C) {
     let n = v.len();
     if n == 0 {
         return;
@@ -555,7 +555,7 @@ pub fn sort<T: Copy>(v: &mut [T], less: &mut dyn FnMut(&T, &T) -> bool) {
 }
 
 /// `__nth_element_find_guard`
-fn nth_find_guard<T: Copy>(v: &[T], i: &mut usize, j: &mut usize, m: usize, c: Cmp<T>) -> bool {
+fn nth_find_guard<T: Copy, C: FnMut(&T, &T) -> bool>(v: &[T], i: &mut usize, j: &mut usize, m: usize, c: &mut C) -> bool {
     loop {
         *j -= 1;
         if *i == *j {
@@ -568,12 +568,12 @@ fn nth_find_guard<T: Copy>(v: &[T], i: &mut usize, j: &mut usize, m: usize, c: C
 }
 
 #[allow(unused_assignments)]
-fn nth_element_range<T: Copy>(
+fn nth_element_range<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     mut first: usize,
     nth: usize,
     mut last: usize,
-    c: Cmp<T>,
+    c: &mut C,
 ) {
     const LIMIT: usize = 7;
     loop {
@@ -732,7 +732,7 @@ fn nth_element_range<T: Copy>(
 }
 
 /// `std::nth_element(v.begin(), v.begin() + nth, v.end(), less)`.
-pub fn nth_element<T: Copy>(v: &mut [T], nth: usize, less: &mut dyn FnMut(&T, &T) -> bool) {
+pub fn nth_element<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], nth: usize, less: &mut C) {
     let n = v.len();
     if nth == n {
         return;

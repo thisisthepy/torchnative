@@ -418,6 +418,13 @@ impl TensorMeta {
         }
     }
 
+    /// Whether this is what `of` would answer, for a tensor on the CPU, found
+    /// without allocating. False says nothing: compare `of`'s answer.
+    fn describes(&self, tensor: &Bound<'_, PyTensorBase>) -> bool {
+        let borrowed = tensor.borrow();
+        self.dtype == borrowed.tag() && self.device == "cpu" && borrowed.is_on_cpu() && self.shape == borrowed.dims()
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("shape", self.shape.clone())?;
@@ -4102,6 +4109,24 @@ fn note_fallback(reason: &str) {
     }
 }
 
+/// The steps inside one kernel in the replay's profile
+/// (`_C._capture_replay_profile`): each `lap` adds the time since the one
+/// before under its own name. Reads no clock while the profile is off.
+pub(crate) struct Laps(Option<std::time::Instant>);
+
+impl Laps {
+    pub(crate) fn begin() -> Self {
+        Laps(REPLAY_PROFILE.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now))
+    }
+
+    pub(crate) fn lap(&mut self, step: &str) {
+        if let Some(started) = self.0 {
+            profile_add(step, started);
+            self.0 = Some(std::time::Instant::now());
+        }
+    }
+}
+
 fn profile_add(op: &str, started: std::time::Instant) {
     // `TORCHNATIVE_REPLAY_PROFILE_SYNC=1`: drain the Metal queue after every
     // node, so a row is the node's device time and not only its enqueue
@@ -4839,8 +4864,9 @@ impl PyCaptureTrace {
                     value.get_type().name().map(|n| n.to_string()).unwrap_or_default()
                 ))
             })?;
-            let seen = TensorMeta::of(tensor);
-            self.check_guard(index, &seen)?;
+            if !self.inputs[index].describes(tensor) {
+                self.check_guard(index, &TensorMeta::of(tensor))?;
+            }
             env.inputs.push(value.clone().unbind());
         }
 

@@ -121,11 +121,14 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
     let err = |e| crate::err::candle_err(OP, e);
 
     let _hot = crate::host_rows::Hot::begin();
+    let mut laps = crate::capture::Laps::begin();
     let Some(normed) = crate::aten::rms_norm_rows(x, w1, a.norms[0].1).map_err(err)? else {
         return no("the first norm is not one the row kernel takes");
     };
+    laps.lap("layer: norm 1");
     // `view(b, l, heads, d).transpose(1, 2)` of a projection, without a copy.
     let projected = crate::quant::multiply_group(&weights[..3], &normed).map_err(err)?;
+    laps.lap("layer: q k v");
     let heads = |k: usize, heads: usize| projected[k].reshape((b, l, heads, d))?.transpose(1, 2);
     let (q, k, v) = (heads(0, h).map_err(err)?, heads(1, hk).map_err(err)?, heads(2, hk).map_err(err)?);
     let q = match crate::aten::rope_rows(&q, cos, sin) {
@@ -136,6 +139,7 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
         Ok(k) => k.map_err(err)?,
         Err(why) => return Ok(Err(why)),
     };
+    laps.lap("layer: rope");
     // Asked before the cache is written: past this point nothing may decline.
     if !crate::sdpa_decode::claims(&q, key, value, mask, scale, a.is_causal) {
         return no("the attention is not one the decode kernel takes");
@@ -145,6 +149,7 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
         return Ok(Err(why));
     }
 
+    laps.lap("layer: cache append");
     let broken = |what: &str| pyo3::exceptions::PyRuntimeError::new_err(format!("{OP}: {what} after the cache was written"));
     let Some(attended) = crate::sdpa_decode::try_attend(&q, key, value, mask, scale, a.is_causal) else {
         return Err(broken("the attention declined"));
@@ -152,19 +157,27 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
     let attended = attended
         .and_then(|(out, _)| out.transpose(1, 2)?.contiguous()?.reshape((b, l, wide)))
         .map_err(err)?;
+    laps.lap("layer: attention");
     let attended = crate::quant::multiply(weights[3], &attended).map_err(err)?;
+    laps.lap("layer: o");
     let Some(mid) = crate::aten::residual_sum(x, &attended).map_err(err)? else {
         return Err(broken("the first residual declined"));
     };
     let Some(normed) = crate::aten::rms_norm_rows(&mid, w2, a.norms[1].1).map_err(err)? else {
         return Err(broken("the second norm declined"));
     };
+    laps.lap("layer: sum 1, norm 2");
     let gate_up = crate::quant::multiply_group(&weights[4..6], &normed).map_err(err)?;
+    laps.lap("layer: gate up");
     let gated = crate::aten::silu_mul(&gate_up[0], &gate_up[1]).map_err(err)?;
+    laps.lap("layer: silu mul");
     let down = crate::quant::multiply(weights[6], &gated).map_err(err)?;
+    laps.lap("layer: down");
     let Some(out) = crate::aten::residual_sum(&mid, &down).map_err(err)? else {
         return Err(broken("the second residual declined"));
     };
     let out = PyTensorBase::new(out)?.into_pyobject(py)?.into_any().unbind();
-    Ok(Ok(crate::tensor::promote(py, out)?))
+    let out = crate::tensor::promote(py, out)?;
+    laps.lap("layer: sum 2, result");
+    Ok(Ok(out))
 }
