@@ -6,6 +6,7 @@ not foresee.
 """
 
 import contextlib
+import ctypes
 import gc
 import os
 import pathlib
@@ -77,6 +78,17 @@ def test_answers_before_during_and_after_are_those_of_the_plain_model():
         background.stop()
 
 
+def _kept_by_the_c_library():
+    """How much of the memory is freed blocks that glibc has not given back."""
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except AttributeError:
+        return "no malloc_trim here"
+    held = charged()
+    trim(0)
+    return f"{(held - charged()) / 2**20:.0f} MB of the process went with malloc_trim"
+
+
 def test_a_large_room_costs_nothing_and_no_size_is_recorded_for_a_caller():
     # A session without a token limit has room for the whole context. When such a call
     # was recorded, it took a copy of the room for every layer: 18 GB in Qwen3-0.6B (#586).
@@ -101,7 +113,7 @@ def test_a_large_room_costs_nothing_and_no_size_is_recorded_for_a_caller():
             more = torch.cat([answer, ids], dim=1)
             _ask(fast, more, cache=cache)
             grown = charged() - start
-            assert grown < most * mb, f"{grown / mb:.0f} MB more in a room of {room}"
+            assert grown < most * mb, f"{grown / mb:.0f} MB more in a room of {room}; {_kept_by_the_c_library()}"
             del cache
     after = replay_stats()
     assert after["captured"] == before["captured"] and after["eager"] == before["eager"], (before, after)
