@@ -54,7 +54,7 @@ importance matrix. This module adds a door, not a method.
 
 import torch
 
-from . import FORMATS, QuantizedEmbedding, QuantizedLinear
+from . import FORMATS, QuantizedEmbedding, QuantizedLinear, _quantized_linear_srq_op
 
 # transformers is imported at module scope on purpose. `torchnative.quant`
 # reaches this module only through its PEP 562 `__getattr__`, so a machine
@@ -600,8 +600,7 @@ class GemmaQuantizedLinear(QuantizedLinear):
 
     The blocks hold the integers of the checkpoint, exactly: their own scale is 1. The
     scale of each output is applied to the product, in float32, so no scale is rounded
-    to the float16 of a block. The activations are rounded as transformers does it. As in any block
-    product, a short input is rounded to 8 bits once more inside it.
+    to the float16 of a block. The kernel multiplies the 8-bit integers of the input as they are.
     """
 
     def __init__(self, layer):
@@ -634,17 +633,20 @@ class GemmaQuantizedLinear(QuantizedLinear):
         )
         del self._parameters["weight"]
 
-    def _multiply(self, x):
-        return torch._C._quantized_linear(x, self.qweight, None)
-
     def forward(self, x):
         from transformers.integrations.gemma_quant import apply_srq
 
-        x = apply_srq(x, self.input_activation_scale)
-        out = super().forward(x.to(torch.float32)) * self.weight_scale.reshape(-1)
-        if self.bias is not None:
-            out = out + self.bias
-        return apply_srq(out.to(x.dtype), self.output_activation_scale)
+        if x.dtype is torch.float32:
+            return self._multiply(x)
+        # transformers divides by the scale in the dtype of `x`. The kernel finds the same integers again.
+        return self._multiply(apply_srq(x, self.input_activation_scale).to(torch.float32)).to(x.dtype)
+
+    def _multiply(self, x):
+        if torch.compiler.is_compiling():
+            return _quantized_linear_srq_op(x, self._handle)
+        return torch._C._quantized_linear_srq(
+            x, self.qweight, self.input_activation_scale, self.weight_scale, self.output_activation_scale, self.bias
+        )
 
 
 class _PackedTable:

@@ -846,6 +846,10 @@ from torchnative.transformers import AutoModelForCausalLM
 from torchnative.quant import QuantizedLinear, TorchnativeConfig
 import torchnative.gguf as g
 
+in_file = []  # the tables left in the file
+make = torch._C._quantized_mapped
+torch._C._quantized_mapped = lambda path, offset, shape, fmt: in_file.append(shape) or make(path, offset, shape, fmt)
+
 path = os.environ["TN_GGUF_FILE"]
 mode = os.environ.get("TN_KEEP_MODE", "flag")
 if mode == "flag":
@@ -903,6 +907,7 @@ with torch.no_grad():
 
 table, head = model.get_input_embeddings(), model.get_output_embeddings()
 print(json.dumps({
+    "in_file": in_file,
     "table": type(table).__name__,
     "one_table": getattr(table, "qweight", table._parameters.get("weight")) is getattr(head, "qweight", head._parameters.get("weight")),
     "class": type(model).__module__ + "." + type(model).__name__,
@@ -978,6 +983,7 @@ def test_from_pretrained_gguf_keeps_blocks_in_quantized_linear_per_layer():
         want_q = dict(base_q)
         # The tied table is there once: as the file's blocks, or dense when `lm_head` is skipped (#584).
         assert out["one_table"] and out["table"] == {"flag": "QuantizedEmbedding", "config": "Embedding"}[mode], (mode, out["table"])
+        assert out["in_file"] == [], "the output layer multiplies by this table"
         if mode == "flag":
             want_q["lm_head"] = ("token_embd.weight", "q8_0")
         assert set(out["q_layers"]) == set(want_q), (mode, sorted(out["q_layers"]), sorted(want_q))
@@ -1000,6 +1006,44 @@ def test_from_pretrained_gguf_keeps_blocks_in_quantized_linear_per_layer():
         "    gguf: keep_blocks=True keeps all 6 per-layer GGUF block formats + tied Q8_0 lm_head "
         "byte for byte; TorchnativeConfig skips tied lm_head and leaves BF16 down_proj dense"
     )
+
+
+def test_what_upstream_leaves_out_of_a_gemma4_file_is_read():
+    """Three values of the file that transformers 5.23 drops, each of which made E4B answer nonsense."""
+    out = _run_door_script(r"""
+import json, os, sys
+sys.path.append(os.environ["TN_GGUF_SITE"])
+import types
+import torch
+import torchnative.gguf.hf as door
+
+config = types.SimpleNamespace(num_kv_shared_layers=0, final_logit_softcapping=None, hidden_size_per_layer_input=256)
+file = {"general.architecture": "gemma4", "gemma4.attention.shared_kv_layers": 18, "gemma4.final_logit_softcapping": 30.0}
+door._complete_config(config, file, given={"final_logit_softcapping"})
+first = dict(vars(config))
+door._complete_config(config, file)
+other = types.SimpleNamespace()
+door._complete_config(other, {"general.architecture": "qwen3", "qwen3.final_logit_softcapping": 1.0})
+
+from transformers import Qwen3Config, Qwen3ForCausalLM
+class Scaled(Qwen3ForCausalLM):
+    def __init__(self, config):
+        super().__init__(config)
+        self.register_buffer("scalar", torch.ones(1))
+upstream = door.get_gguf_hf_weights_map
+door.get_gguf_hf_weights_map = lambda *a, **k: {**upstream(*a, **k), "blk.0.layer_output_scale": "scalar"}
+value = torch.tensor([0.25])
+door.load_tensor = lambda f, name, **k: value
+info = types.SimpleNamespace(kind="dense", shape=(1,), ggml_type=0, format=None)
+f = types.SimpleNamespace(metadata={"general.architecture": "qwen3"}, version=3, path="x",
+                          tensors={"blk.0.layer_output_scale.weight": info, "nobody.weight": info})
+small = Qwen3Config(vocab_size=8, hidden_size=8, intermediate_size=8, num_hidden_layers=1, num_attention_heads=1, num_key_value_heads=1, head_dim=8)
+state, report = door.state_dict_from_gguf(f, Scaled, small)
+print(json.dumps({"first": first, "then": vars(config), "other": vars(other), "state": {k: v.tolist() for k, v in state.items()}, "unmapped": report.unmapped}))
+""", "-")
+    assert out["first"] == {"num_kv_shared_layers": 18, "final_logit_softcapping": None, "hidden_size_per_layer_input": 256}, out
+    assert out["then"]["final_logit_softcapping"] == 30.0 and out["other"] == {}, out
+    assert out["state"] == {"scalar": [0.25]} and out["unmapped"] == ["nobody.weight"], out
 
 
 def test_an_untied_block_lm_head_is_kept_by_the_flag_and_loaded_dense_when_skipped():
@@ -1031,6 +1075,8 @@ def test_an_untied_block_lm_head_is_kept_by_the_flag_and_loaded_dense_when_skipp
     head = flag["q_layers"].get("lm_head")
     assert head is not None, ("lm_head was not kept as blocks", sorted(flag["dense_layers"]))
     assert head["format"] == "q4_0" and head["raw_sha256"] == by_gguf["output.weight"]["raw_sha256"], head
+    # Nothing multiplies by the token table of this file, so it is read from there a row at a time.
+    assert flag["table"] == "QuantizedEmbedding" and len(flag["in_file"]) == 1, (flag["table"], flag["in_file"])
 
     cfg = _run_door_script(_KEEP_BLOCKS_SCRIPT, path, {"TN_KEEP_MODE": "config_q4_0"})
     assert cfg["logits_finite"], cfg["logits_shape"]

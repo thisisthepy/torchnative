@@ -534,6 +534,7 @@ def _r_linear(func, args, kwargs, out):
 
 
 @rule("torchnative.quantized_linear")
+@rule("torchnative.quantized_linear_srq")
 def _r_quantized_linear(func, args, kwargs, out):
     # The weight is not an argument (`quant/__init__.py`): the width is the kernel's.
     return [tuple(sizes_of(args[0])[:-1]) + (out.shape[-1],)]
@@ -1090,7 +1091,11 @@ def _attach(out, specs, func):
             offset = _base("storage_offset")(o)
         else:
             strides = tuple(_plain(x) for x in strides)
-            if tuple(_concrete(x) for x in strides) != hst and _numel(hs) > 1:
+            # The stride of a dimension of size 1 says nothing, and rule and kernel may differ there:
+            # the one key/value head of a model, repeated for its query heads.
+            if _numel(hs) > 1 and any(
+                _concrete(x) != h for x, h, size in zip(strides, hst, hs) if size != 1
+            ):
                 # The kernel laid the view out differently (it copied); describe its layout.
                 strides = _like_strides(sizes, hst, hs)
                 offset = _base("storage_offset")(o)

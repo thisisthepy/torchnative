@@ -30,6 +30,7 @@ __all__ = [
     "attach_to_module",
     "compile",
     "replay_stats",
+    "static_cache",
     "torch_compile",
 ]
 
@@ -1467,7 +1468,7 @@ def attach_to_module(model, *, backend=None, resolution=None, graph_runs_on=None
     return model
 
 
-from .background import in_background  # noqa: E402
+from .background import in_background, static_cache  # noqa: E402
 
 
 def compile(model_or_fn=None, *, backend="eager", monitor_roots=None, **options):

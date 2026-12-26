@@ -27,7 +27,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
+use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor, QuantizedType};
 use candle_core::{Device, Module};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
@@ -418,6 +418,38 @@ pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core
     }
 }
 
+/// `multiply` of 8-bit integers, which go into the product as they are (issue
+/// #602): each value is the sum of the integers' products, times the scales of
+/// the blocks. `dims` are the activation's.
+fn multiply_integers(q: &Arc<QTensor>, x: &[i8], dims: &[usize]) -> candle_core::Result<candle_core::Tensor> {
+    let (out_features, in_features) = q.shape().dims2()?;
+    let mut dims = dims.to_vec();
+    if let Some(last) = dims.last_mut() {
+        *last = out_features;
+    }
+    let rows = x.len() / in_features.max(1);
+    if prefill_dense(rows, q) {
+        let x: Vec<f32> = x.iter().map(|&x| x as f32).collect();
+        let x = candle_core::Tensor::from_vec(x, (rows, in_features), &Device::Cpu)?;
+        return multiply(q, &x)?.reshape(dims);
+    }
+    // The x86 kernels negate the activation where the weight is negative, and
+    // -128 has no negative in 8 bits. So it goes in as -127 and, in a second
+    // product, as the -1 that is missing.
+    let out = if cfg!(not(target_arch = "aarch64")) && x.contains(&i8::MIN) {
+        let near: Vec<i8> = x.iter().map(|&x| x.max(-i8::MAX)).collect();
+        let rest: Vec<i8> = x.iter().map(|&x| -i8::from(x == i8::MIN)).collect();
+        let mut out = q.matmul_i8(&near)?;
+        for (out, rest) in out.iter_mut().zip(q.matmul_i8(&rest)?) {
+            *out += rest;
+        }
+        out
+    } else {
+        q.matmul_i8(x)?
+    };
+    candle_core::Tensor::from_vec(out, dims, &Device::Cpu)
+}
+
 /// `multiply` of the same `x` by each of `weights`: in one parallel region with
 /// the rows quantised once where candle has that (`QTensor::matmul_group`), else
 /// one after another. The same bits either way.
@@ -456,9 +488,10 @@ fn quantized_linear(
 
     let q = weight.qtensor(OP)?;
     let x = input.tensor()?;
-    if input.tag() != TorchDType::Float32 {
+    let integers = input.tag() == TorchDType::Int8;
+    if !integers && input.tag() != TorchDType::Float32 {
         return Err(not_implemented(format!(
-            "{OP}: the activation must be float32, got torch.{}. candle's QMatMul \
+            "{OP}: the activation must be float32, or int8 to go into the product as it is, got torch.{}. candle's QMatMul \
              takes f32 or f16 only, and widening here would spend time the caller \
              cannot see. docs/numerics/DTYPE.md §6.2.",
             input.tag().name()
@@ -500,7 +533,12 @@ fn quantized_linear(
         x.contiguous().map_err(|e| candle_err(OP, e))?
     };
 
-    let mut out = multiply(q, &x).map_err(|e| candle_err(OP, e))?;
+    let out = if integers {
+        x.flatten_all().and_then(|v| v.to_vec1::<i8>()).and_then(|v| multiply_integers(q, &v, x.dims()))
+    } else {
+        multiply(q, &x)
+    };
+    let mut out = out.map_err(|e| candle_err(OP, e))?;
 
     if let Some(bias) = bias.as_ref() {
         let b = bias.tensor()?;
@@ -520,6 +558,210 @@ fn quantized_linear(
     }
 
     let wrapped = PyTensorBase::new(out)?;
+    crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
+}
+
+/// The node name a capture records `_C._quantized_linear_srq` under.
+pub(crate) const QUANTIZED_LINEAR_SRQ_OP: &str = "torchnative.quantized_linear_srq";
+
+/// `_C._quantized_linear_srq(x, weight, input_scale, weight_scale, output_scale, bias)`
+/// -- a linear layer trained for fixed ranges (issue #602), as transformers'
+/// Gemma has it: the input is rounded to 8 bits by `input_scale`, each output is
+/// scaled by its `weight_scale`, and the result is rounded by `output_scale`. A
+/// scale of 0 rounds nothing.
+///
+/// `_quantized_linear` would round an input that is on that grid once more, by
+/// the largest value of each block. Here the integers go into the product.
+#[pyfunction]
+#[pyo3(name = "_quantized_linear_srq")]
+#[pyo3(signature = (input, weight, input_scale, weight_scale, output_scale, bias = None))]
+fn quantized_linear_srq_py(
+    py: Python<'_>,
+    input: Bound<'_, PyAny>,
+    weight: Bound<'_, PyAny>,
+    input_scale: Bound<'_, PyAny>,
+    weight_scale: Bound<'_, PyAny>,
+    output_scale: Bound<'_, PyAny>,
+    bias: Option<Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let bias = bias.unwrap_or_else(|| py.None().into_bound(py));
+    let args = pyo3::types::PyTuple::new(py, [input, weight, input_scale, weight_scale, output_scale, bias])?;
+    let out = quantized_linear_srq_call(py, &args)?;
+    if crate::capture::is_active() {
+        crate::capture::record(py, QUANTIZED_LINEAR_SRQ_OP, &args, None, &out);
+    }
+    Ok(out)
+}
+
+/// The values of a `float32` tensor on the CPU with `len` of them.
+fn floats(op: &str, name: &str, t: &PyTensorBase, len: Option<usize>) -> PyResult<Vec<f32>> {
+    let v = t.tensor()?;
+    if t.tag() != TorchDType::Float32 || !v.device().is_cpu() {
+        return Err(not_implemented(format!(
+            "{op}: {name} must be float32 on the CPU, got torch.{} on {}",
+            t.tag().name(),
+            crate::device::PyDevice::from_candle(v.device()).__str__()
+        )));
+    }
+    if len.is_some_and(|len| len != v.elem_count()) {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "{op}: {name} of shape {:?} must have {} elements",
+            v.dims(),
+            len.unwrap_or(0)
+        )));
+    }
+    v.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(|e| candle_err(op, e))
+}
+
+/// A recorded [`QUANTIZED_LINEAR_SRQ_OP`] node run again from its arguments.
+pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Py<PyAny>> {
+    const OP: &str = "torch._C._quantized_linear_srq";
+    let arg = |i: usize| -> PyResult<PyTensorBase> { Ok(args.get_item(i)?.extract()?) };
+    let (input, weight) = (arg(0)?, arg(1)?);
+    let q = weight.qtensor(OP)?;
+    let (out_features, in_features) = q.shape().dims2().map_err(|e| candle_err(OP, e))?;
+    let dims = input.tensor()?.dims().to_vec();
+    if dims.last() != Some(&in_features) {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "{OP}: mat1 and mat2 shapes cannot be multiplied ({dims:?} and {in_features}x{out_features})"
+        )));
+    }
+    let x = floats(OP, "the activation", &input, None)?;
+    let input_scale = floats(OP, "input_scale", &arg(2)?, Some(1))?[0];
+    let weight_scale = floats(OP, "weight_scale", &arg(3)?, Some(out_features))?;
+    let output_scale = floats(OP, "output_scale", &arg(4)?, Some(1))?[0];
+    let bias = args.get_item(5)?;
+    let bias = if bias.is_none() { None } else { Some(floats(OP, "the bias", &bias.extract()?, Some(out_features))?) };
+
+    let (product, scale) = if input_scale == 0.0 {
+        (candle_core::Tensor::from_vec(x, dims.as_slice(), &Device::Cpu).and_then(|x| multiply(q, &x)), 1.0)
+    } else {
+        // `as i8` clamps to -128..=127.
+        let x: Vec<i8> = x.iter().map(|&x| (x / input_scale).round_ties_even() as i8).collect();
+        (multiply_integers(q, &x, &dims), input_scale)
+    };
+    let product = product.map_err(|e| candle_err(OP, e))?;
+    let shape = product.dims().to_vec();
+    let scales: Vec<f32> = weight_scale.iter().map(|weight| scale * weight).collect();
+    let mut out = product.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(|e| candle_err(OP, e))?;
+    for row in out.chunks_exact_mut(out_features.max(1)) {
+        row.iter_mut().zip(&scales).for_each(|(out, scale)| *out *= scale);
+        if let Some(bias) = &bias {
+            row.iter_mut().zip(bias).for_each(|(out, bias)| *out += bias);
+        }
+        if output_scale != 0.0 {
+            for out in row {
+                *out = (*out / output_scale).round_ties_even().clamp(-128.0, 127.0) * output_scale;
+            }
+        }
+    }
+    let out = candle_core::Tensor::from_vec(out, shape, &Device::Cpu).map_err(|e| candle_err(OP, e))?;
+    let wrapped = PyTensorBase::new(out)?;
+    crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
+}
+
+/// GGML blocks left in the file they came from: a private, read-only mapping.
+///
+/// For a table of which a step reads a row or two. Gemma 4 E4B's per-layer
+/// embeddings are 2.3 GB of `q6_K`, more than a phone has to spare, and a token
+/// needs 9 kB of them. A row costs a page fault the first time, and its pages
+/// can be dropped by the system at any time.
+struct MappedBlocks {
+    map: memmap2::Mmap,
+    dtype: GgmlDType,
+}
+
+impl MappedBlocks {
+    /// The blocks in memory, for the uses that read all of them.
+    fn owned(&self) -> Box<dyn QuantizedType> {
+        self.dtype.from_data(Cow::Borrowed(&self.map))
+    }
+}
+
+impl QuantizedType for MappedBlocks {
+    fn dtype(&self) -> GgmlDType {
+        self.dtype
+    }
+    fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> candle_core::Result<()> {
+        self.owned().matmul_t(mkn, lhs, dst)
+    }
+    fn matmul_t_f16(
+        &self,
+        mkn: (usize, usize, usize),
+        lhs: &[half::f16],
+        dst: &mut [half::f16],
+    ) -> candle_core::Result<()> {
+        self.owned().matmul_t_f16(mkn, lhs, dst)
+    }
+    fn matmul_t_i8(&self, mkn: (usize, usize, usize), lhs: &[i8], dst: &mut [f32]) -> candle_core::Result<()> {
+        self.owned().matmul_t_i8(mkn, lhs, dst)
+    }
+    fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> candle_core::Result<candle_core::CpuStorage> {
+        self.owned().embedding(ids, rows, hidden)
+    }
+    fn dequantize(&self, elem_count: usize) -> candle_core::Result<candle_core::CpuStorage> {
+        self.owned().dequantize(elem_count)
+    }
+    fn storage_size_in_bytes(&self) -> usize {
+        self.map.len()
+    }
+    fn data(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(&self.map)
+    }
+    fn dequantize_rows(&self, cols: usize, start: usize, out: &mut [f32]) {
+        let row = cols / self.dtype.block_size() * self.dtype.type_size();
+        for (i, out) in out.chunks_exact_mut(cols).enumerate() {
+            let blocks = &self.map[(start + i) * row..][..row];
+            self.dtype.from_data(Cow::Borrowed(blocks)).dequantize_rows(cols, 0, out);
+        }
+    }
+    fn block_size(&self) -> usize {
+        self.dtype.block_size()
+    }
+    fn from_float(&mut self, _: &[f32]) {
+        unreachable!("mapped blocks are only read")
+    }
+    fn from_float_imatrix(&mut self, _: &[f32], _: &[f32], _: usize) {
+        unreachable!("mapped blocks are only read")
+    }
+    /// Not the weight's size: candle interleaves a storage of that size when it
+    /// makes a `QTensor`, which would read the whole table into memory.
+    fn size(&self) -> usize {
+        0
+    }
+}
+
+/// `_C._quantized_mapped(path, offset, shape, format)` -- `_quantized_from_blob`
+/// of a part of a file, which stays there (`MappedBlocks`).
+#[pyfunction]
+#[pyo3(name = "_quantized_mapped")]
+fn quantized_mapped(py: Python<'_>, path: std::path::PathBuf, offset: u64, shape: (usize, usize), format: &str) -> PyResult<Py<PyAny>> {
+    const OP: &str = "torch._C._quantized_mapped";
+    let dtype = format_from_name(OP, format)?;
+    let (rows, cols) = shape;
+    if !cols.is_multiple_of(dtype.block_size()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{OP}: {format} stores {} elements per block, and a row has {cols}",
+            dtype.block_size()
+        )));
+    }
+    let len = rows * (cols / dtype.block_size()) * dtype.type_size();
+    let file = std::fs::File::open(&path)?;
+    if offset + len as u64 > file.metadata()?.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{OP}: {len} bytes from {offset} reach past the end of {}",
+            path.display()
+        )));
+    }
+    // SAFETY: as for a mapped checkpoint (`storage.rs`): the file must not be
+    // truncated while the table lives.
+    let map = unsafe { memmap2::MmapOptions::new().offset(offset).len(len).map(&file) }?;
+    // Neighbouring rows have nothing to do with each other.
+    #[cfg(unix)]
+    let _ = map.advise(memmap2::Advice::Random);
+    let storage = QStorage::Cpu(Box::new(MappedBlocks { map, dtype }));
+    let q = QTensor::new(storage, shape).map_err(|e| candle_err(OP, e))?;
+    let wrapped = PyTensorBase::quantized(Arc::new(q), TorchDType::Float32);
     crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
 }
 
@@ -633,6 +875,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_from_blob, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_linear_py, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_embedding_py, m)?)?;
+    m.add_function(wrap_pyfunction!(quantized_linear_srq_py, m)?)?;
+    m.add_function(wrap_pyfunction!(quantized_mapped, m)?)?;
     Ok(())
 }
 

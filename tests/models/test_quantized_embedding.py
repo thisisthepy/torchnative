@@ -17,6 +17,7 @@ sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "te
 
 import torch
 import _skip
+from _memory import charged
 from torchnative.compile import attach_to_module
 from torchnative.quant import QuantizedEmbedding, QuantizedLinear, quantize_, storage_bytes
 from transformers import LlamaConfig, LlamaForCausalLM
@@ -53,6 +54,52 @@ def test_rows_are_those_of_the_dequantised_table():
     _raises(IndexError, lambda: torch._C._quantized_embedding(torch.tensor([259]), blocks), "index out of range")
     _raises(IndexError, lambda: torch._C._quantized_embedding(torch.tensor([-1]), blocks), "index out of range")
     _raises(RuntimeError, lambda: torch._C._quantized_embedding(torch.tensor([1.0]), blocks), "indices")
+
+
+def _write(folder, blocks, offset=0):
+    path = os.path.join(folder, "blocks.bin")
+    with open(path, "wb") as f:
+        f.write(b"x" * offset + bytes(torch._C._quantized_blob(blocks)))
+    return path
+
+
+def test_a_table_left_in_its_file_answers_like_one_in_memory():
+    with tempfile.TemporaryDirectory() as folder:
+        for fmt in ("q4_0", "q8_0", "q6_k"):
+            blocks = torch._C._quantize(torch.randn(259, 256), fmt)
+            path = _write(folder, blocks, offset=4096 + 32)
+            mapped = torch._C._quantized_mapped(path, 4096 + 32, (259, 256), fmt)
+            for ids in (torch.tensor([[258, 0, 5], [5, 2, 7]]), torch.arange(259), torch.tensor(3)):
+                assert torch.equal(torch._C._quantized_embedding(ids, mapped), torch._C._quantized_embedding(ids, blocks)), fmt
+            assert torch.equal(torch._C._dequantize(mapped), torch._C._dequantize(blocks))
+            x = torch.randn(3, 256)
+            # In memory the blocks lie in groups of four rows, whose kernel adds in another order.
+            got, want = (torch._C._quantized_linear(x, q, None) for q in (mapped, blocks))
+            assert torch.allclose(got, want, rtol=0, atol=1e-6 * want.abs().max().item()), fmt
+            assert mapped.shape == blocks.shape and torch._C._quantized_nbytes(mapped) == torch._C._quantized_nbytes(blocks)
+        _raises(ValueError, lambda: torch._C._quantized_mapped(path, 8192, (259, 256), "q6_k"), "past the end")
+        _raises(ValueError, lambda: torch._C._quantized_mapped(path, 0, (4, 100), "q6_k"), "per block")
+        del mapped
+
+
+def test_a_table_left_in_its_file_takes_no_memory():
+    if sys.platform not in ("darwin", "linux", "android"):
+        _skip.skip(f"no reading of the process's own memory on {sys.platform}")
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "zeros.bin")
+        rows, cols = 100_000, 1024  # 109 MB of q8_0
+        with open(path, "wb") as f:
+            f.truncate(rows * cols // 32 * 34)
+        table = QuantizedEmbedding.over(torch.nn.Embedding(rows, cols, device="meta"),
+                                        torch._C._quantized_mapped(path, 0, (rows, cols), "q8_0"))
+        table(torch.tensor([0]))
+        start = charged()
+        for first in range(0, rows, 1000):
+            table(torch.arange(first, first + 100))
+        grown = (charged() - start) / 2**20
+        assert grown < 16, f"{grown:.0f} MB for rows of a table in a file"
+        del table
 
 
 def test_quantising_a_tied_head_leaves_one_table():
@@ -121,6 +168,34 @@ def test_a_checkpoint_with_a_tied_head_loads_as_one_table():
         # Without the empty list the output layer is left alone, as before.
         default = LlamaForCausalLM.from_pretrained(home, dtype=torch.float32, quantization_config=TorchnativeConfig(format="q8_0")).eval()
         assert default.lm_head.weight is default.get_input_embeddings().weight
+
+
+def test_a_buffer_beside_the_table_is_still_initialised():
+    """Gemma's `embed_scale` is in no checkpoint: transformers sets it, and left at 0 it makes every row 0."""
+    from safetensors.torch import save_file
+    from torchnative.quant import TorchnativeConfig
+    try:
+        from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+    except ImportError:
+        _skip.skip("this transformers has no Gemma 4")
+        return
+    config = Gemma4TextConfig(
+        vocab_size=96, vocab_size_per_layer_input=96, hidden_size=64, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=32, hidden_size_per_layer_input=32,
+        layer_types=["sliding_attention", "full_attention"], pad_token_id=0, tie_word_embeddings=True,
+    )
+    ids = torch.tensor([[1, 2, 95, 7]])
+    with tempfile.TemporaryDirectory() as home, torch.no_grad():
+        torch.manual_seed(5)
+        made = Gemma4ForCausalLM(config).eval()
+        made.config.save_pretrained(home)
+        save_file({k: v.contiguous() for k, v in made.state_dict().items() if k != "lm_head.weight"},
+                  os.path.join(home, "model.safetensors"), metadata={"format": "pt"})
+        got = Gemma4ForCausalLM.from_pretrained(
+            home, dtype=torch.float32, quantization_config=TorchnativeConfig(format="q8_0", modules_to_not_convert=[])).eval()
+        table = got.get_input_embeddings()
+        assert isinstance(table, QuantizedEmbedding) and table.embed_scale.item() == made.get_input_embeddings().embed_scale.item() == 8
+        assert torch.equal(table(ids), torch._C._dequantize(table.qweight)[ids] * 8)
 
 
 def test_a_moved_model_reads_its_rows_on_the_cpu():

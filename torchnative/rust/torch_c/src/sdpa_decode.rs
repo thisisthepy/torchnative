@@ -393,6 +393,11 @@ pub fn try_attend(
         Some(m) => mask_extent(m, [b, h, l, s]),
         None => s,
     };
+    // Nor are the keys that a sliding window has left behind in every row.
+    let lead = mask.as_ref().map_or(0, |m| mask_lead(m, [b, h, l, s]));
+    let (k_data, v_data) = (&k_data[lead * ks[2]..], &v_data[lead * vs_[2]..]);
+    let mask = mask.map(|m| Mask { data: &m.data[lead * m.s[3]..], s: m.s });
+    let s = s - lead;
 
     let rows = b * h * l;
     let mut out = vec![0f32; rows * d];
@@ -494,6 +499,34 @@ fn mask_extent(m: &Mask<'_>, [b, h, l, s]: [usize; 4]) -> usize {
         }
     }
     if keep == 0 { s } else { keep }
+}
+
+/// The keys in front of the first one that some row does not mask: what a sliding
+/// window has left behind. Not read, for the reason `mask_extent` gives. 0 when
+/// a row masks every key: its answer stays the one the full pass gives.
+fn mask_lead(m: &Mask<'_>, [b, h, l, s]: [usize; 4]) -> usize {
+    if m.s[3] == 0 {
+        return 0;
+    }
+    let span = |n: usize, st: usize| if st == 0 { 1 } else { n };
+    let mut lead = s;
+    for bi in 0..span(b, m.s[0]) {
+        for hi in 0..span(h, m.s[1]) {
+            for i in 0..span(l, m.s[2]) {
+                let row = bi * m.s[0] + hi * m.s[1] + i * m.s[2];
+                let open = |j: &usize| m.data[row + j * m.s[3]] != f32::NEG_INFINITY;
+                match (0..lead).find(open) {
+                    Some(j) => lead = j,
+                    None if (lead..s).any(|j| open(&j)) => {}
+                    None => return 0,
+                }
+                if lead == 0 {
+                    return 0;
+                }
+            }
+        }
+    }
+    lead
 }
 
 fn f32_slice(storage: &Storage, start: usize) -> Option<&[f32]> {

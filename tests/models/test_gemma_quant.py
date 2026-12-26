@@ -60,6 +60,11 @@ def test_right_shift():
             raise AssertionError("a shift of or by a float")
 
 
+def output_step(module, width):
+    """A step with which 256 of them reach over the outputs. The scale of `module` is 0: it does not round them."""
+    return module(torch.randn(1, 64, width)).std() * 4 / 127
+
+
 def layer(bits, width, rows=37, calibrated=True, bias=False):
     """transformers' layer with random integers and with scales that float16 does not hold exactly."""
     module = gemma_quant.QuantizedLinear(width, rows, bias=bias, num_bits=bits).requires_grad_(False)
@@ -68,8 +73,7 @@ def layer(bits, width, rows=37, calibrated=True, bias=False):
     module.weight_scale.data = torch.rand(rows, 1) * 0.01 + 0.0001
     if calibrated:
         module.input_activation_scale.data = torch.tensor(0.031)
-        spread = module(torch.randn(1, 64, width)).std()  # the scale is still 0 here: not rounded
-        module.output_activation_scale.data = spread * 4 / 127
+        module.output_activation_scale.data = output_step(module, width)
     return module
 
 
@@ -95,17 +99,20 @@ def gemma_test_the_blocks_hold_the_integers_of_the_checkpoint():
 def gemma_test_a_layer_answers_as_that_of_transformers():
     for bits, width in ((4, 160), (2, 256), (8, 96)):
         for bias in (False, True):
-            module = layer(bits, width, calibrated=False, bias=bias)
-            ours = converted(module)
-            many, one = torch.randn(2, 40, width), torch.randn(1, 1, width)
-            error = relative(ours(one), module(one))
-            # a short input is rounded to 8 bits once more in the product, a long one may not be
-            assert relative(ours(many), module(many)) < 0.015 and error < 0.015, (bits, bias, error)
             module = layer(bits, width, bias=bias)
             ours = converted(module)
-            error = relative(ours(one), module(one))
-            assert error < 0.03, (bits, bias, error)  # both are rounded to 256 steps
-            assert ours(one.to(torch.bfloat16)).dtype == torch.bfloat16
+            for x in (torch.randn(1, 1, width), torch.randn(2, 40, width)):
+                steps = (ours(x) - module(x)) / module.output_activation_scale
+                # a sum in float32 can end on the other side of the middle between two steps
+                assert steps.abs().max() < 1.01 and steps.abs().round().sum() <= 1, (bits, bias, steps.abs().max())
+                module.output_activation_scale.data = ours.output_activation_scale.data = torch.tensor(0.0)
+                assert relative(ours(x), module(x)) < 1e-5, (bits, bias)
+                module.output_activation_scale.data = ours.output_activation_scale.data = output_step(module, width)
+            half = ours(x.to(torch.bfloat16))
+            assert half.dtype == torch.bfloat16 and relative(half.float(), module(x)) < 0.03
+            module = layer(bits, width, calibrated=False, bias=bias)
+            # no range for the input: the rounding of any block product
+            assert relative(converted(module)(x), module(x)) < 0.015
 
 
 def checkpoint(folder, bits_of_head=2, hidden=256):
@@ -178,6 +185,23 @@ def gemma_test_a_loaded_model_answers_as_with_transformers_layers():
         half = load(folder, OURS, torch.bfloat16)
         assert half.lm_head.weight_scale.dtype == torch.float32 and half.model.norm.weight.dtype == torch.bfloat16
         assert generate(half, prompt, 2).sequences.shape == (1, 9)
+
+
+def gemma_test_a_compiled_model_multiplies_the_blocks():
+    import copy
+    from torchnative.compile import attach_to_module
+
+    with tempfile.TemporaryDirectory() as folder:
+        checkpoint(folder)
+        model = load(folder, OURS)
+        plain = copy.copy(model)
+        attach_to_module(model, backend="replay")
+        ids = torch.tensor([[1, 17, 40, 3, 250, 9, 77]])
+        ask = lambda m: m.generate(ids, max_new_tokens=6, do_sample=False, past_key_values=transformers.StaticCache(
+            config=m.config, max_cache_len=40))
+        with torch.no_grad():
+            assert torch.equal(ask(model), ask(plain))
+        assert model.torchnative_compile["engine"].stats["translate"]
 
 
 def gemma_test_the_table_is_unpacked_only_where_it_is_read():
