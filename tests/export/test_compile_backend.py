@@ -154,6 +154,50 @@ def test_to_npu_records_that_the_graph_runs_on_the_host():
     print("ok   compile_backend: .to(npu)'s attach records that the graph between leaves runs on the host")
 
 
+def test_the_stack_of_a_node_names_its_lines_and_parses_no_source():
+    """Dynamo writes on each node where it came from. Python 3.13 parses the source again for each
+    frame to place `^^^^` marks, a quarter of a compile (#611). The lines stay, the marks do not."""
+    got = _imports()
+    if got is None:
+        return _skip.skip("the shim is not assembled")
+    torch, C = got
+    import traceback
+
+    stacks, marked = [], []
+
+    def backend(gm, example_inputs):
+        stacks.extend(n.stack_trace for n in gm.graph.nodes if n.op.startswith("call"))
+        return gm.forward
+
+    class Twice(torch.nn.Module):
+        def forward(self, x):
+            return torch.sin(x) + torch.cos(x) * 2  # the line under test
+
+    real = traceback.StackSummary.format_frame_summary
+
+    def seen(self, frame, **kwargs):
+        marked.append(getattr(frame, "colno", None) is not None)
+        return real(self, frame, **kwargs)
+
+    traceback.StackSummary.format_frame_summary = seen
+    try:
+        x = torch.arange(4.0)
+        assert torch.equal(C.compile(Twice(), backend=backend)(x), torch.sin(x) + torch.cos(x) * 2)
+    finally:
+        traceback.StackSummary.format_frame_summary = real
+    assert len(stacks) >= 4 and marked and not any(marked), (len(stacks), marked)
+    for stack in stacks:
+        assert "test_compile_backend.py" in stack and "in forward" in stack and "# the line under test" in stack, stack
+        assert "^" not in stack and "~" not in stack, stack
+    # Only what Dynamo writes on a node: a user's own traceback is as before.
+    try:
+        [][0] + (1, 2)[0]
+    except IndexError as exc:
+        text = "".join(traceback.format_exception(exc))
+    assert sys.version_info < (3, 11) or "^" in text, text
+    print("ok   compile_backend: a node's stack names file, function and line, without parsing the source for marks")
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(list(globals().items())):

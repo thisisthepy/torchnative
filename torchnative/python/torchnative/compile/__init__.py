@@ -64,6 +64,7 @@ def _ensure_shim_ready():
         _dynamo_surface.install(torch._C)
         _dynamo_guards.install(torch._C)
         _dynamo_fills.install(torch._C)
+        _dynamo_fills.plain_node_stacks()
         # Symbolic sizes through the shim's fake tensors (#262): the bridge has to be in
         # place before Dynamo makes its first fake tensor with a SymInt size.
         from .. import _dynamo_symbolic
