@@ -809,10 +809,10 @@ def _gemma_quantizer(base):
                 # An older loader (5.15) does not ask that, and does not cast what is converted.
                 self.pre_quantized = False
 
-        def update_weight_conversions(self, weight_conversions):
+        def update_weight_conversions(self, weight_conversions, *model):  # transformers 5.23 passes the model too
             # The first place that is told all the names, with the `key_mapping` of the caller:
             # one who loads the text part of a larger model alone renames its tensors with that.
-            conversions = super().update_weight_conversions(weight_conversions)
+            conversions = super().update_weight_conversions(weight_conversions, *model)
             if self._to_map is not None:
                 (tied, files), self._to_map = self._to_map, None
                 self._map_all(self._model, tied, _tensors_in_files(self._model, files, conversions))
