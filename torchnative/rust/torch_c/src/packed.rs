@@ -57,6 +57,10 @@ impl PackedIntegers {
 }
 
 impl PackedIntegers {
+    pub(crate) fn nbytes(&self) -> usize {
+        self.map.len()
+    }
+
     pub(crate) fn dims(&self) -> (usize, usize) {
         (self.rows, self.cols)
     }

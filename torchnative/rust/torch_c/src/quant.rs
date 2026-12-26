@@ -209,11 +209,16 @@ fn quantized_format(tensor: PyTensorBase) -> PyResult<&'static str> {
 ///
 /// The question `element_size()` refuses, answered. `numel()` divided by this
 /// is the compression ratio, and it is the only honest way to state one: the
-/// tag says `float32` and the blob is nothing of the kind.
+/// tag says `float32` and the blob is nothing of the kind. Takes a
+/// `_PackedIntegers` too, whose bytes are those in its file.
 #[pyfunction]
 #[pyo3(name = "_quantized_nbytes")]
-fn quantized_nbytes(tensor: PyTensorBase) -> PyResult<usize> {
+fn quantized_nbytes(tensor: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if let Ok(packed) = tensor.cast::<crate::packed::PackedIntegers>() {
+        return Ok(packed.get().nbytes());
+    }
     Ok(tensor
+        .extract::<PyTensorBase>()?
         .qtensor("torch._C._quantized_nbytes")?
         .storage_size_in_bytes())
 }
