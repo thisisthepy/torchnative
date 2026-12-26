@@ -41,6 +41,7 @@ else:
     UNPACK = {2: gemma_quant._unpack_int2, 4: gemma_quant._unpack_int4, 8: lambda packed, _: packed}
 
 VOCABULARY = 300
+MULTIPLIES_FAST = torch._C._PackedIntegers.kernel() != "plain"
 
 
 def test_right_shift():
@@ -152,10 +153,10 @@ def checkpoint(folder, bits_of_head=2, hidden=256):
     return state
 
 
-def load(folder, quantizer, dtype=torch.float32):
+def load(folder, quantizer, dtype=torch.float32, **how):
     AUTO_QUANTIZER_MAPPING["gemma"] = quantizer
     try:
-        return transformers.Gemma4ForCausalLM.from_pretrained(folder, dtype=dtype, local_files_only=True).eval()
+        return transformers.Gemma4ForCausalLM.from_pretrained(folder, dtype=dtype, local_files_only=True, **how).eval()
     finally:
         AUTO_QUANTIZER_MAPPING["gemma"] = OURS
 
@@ -175,7 +176,7 @@ def gemma_test_a_loaded_model_answers_as_with_transformers_layers():
         for name, module in ours.named_modules():
             if isinstance(module, hf.GemmaQuantizedLinear):
                 packed = state[f"{name}.weight"]
-                assert torch.equal(torch._C._dequantize(module.qweight),
+                assert torch.equal(torch._C._quantized_embedding(torch.arange(module.out_features), module.qweight),
                                    UNPACK[module.num_bits](packed, module.in_features).to(torch.float32)), name
         assert ours.hf_quantizer.pre_quantized and not ours.hf_quantizer.is_serializable
         prompt = torch.tensor([[1, 17, 40, 3, 250, 9, 77]])
@@ -232,8 +233,10 @@ def gemma_test_tables_and_a_bfloat16_layer_stay_in_the_file():
         save_file(state, path, metadata={"format": "pt"})
         ours = load(folder, OURS)
         mapped = ours.hf_quantizer.mapped
-        assert sorted(mapped) == [
-            "model.embed_tokens.embedding_quantized", "model.embed_tokens_per_layer.embedding_quantized", name], mapped
+        tables = ["model.embed_tokens.embedding_quantized", "model.embed_tokens_per_layer.embedding_quantized"]
+        layers = [f"{layer}.weight" for layer in ours.hf_quantizer.converted] if MULTIPLIES_FAST else []
+        assert sorted(mapped) == sorted([*tables, name, *layers]), mapped
+        ours.to("cpu")
         assert not set(mapped) & {key for key, _ in ours.named_parameters()}
         projection = ours.model.per_layer_model_projection
         assert torch._C._quantized_format(projection.qweight) == "bf16"
@@ -243,6 +246,14 @@ def gemma_test_tables_and_a_bfloat16_layer_stay_in_the_file():
             assert relative(projection(x), torch.nn.functional.linear(x, wide)) < 1e-5, rows
         prompt = torch.tensor([[1, 17, 40, 3, 250, 9, 77]])
         answer = generate(ours, prompt)
+        # The text part of a larger model, whose names the caller changes.
+        whole = {f"model.language_model.{key}" if not key.startswith("lm_head") else key: value
+                 for key, value in state.items()}
+        save_file({**whole, "model.vision_tower.other.weight": torch.zeros(3)}, path, metadata={"format": "pt"})
+        text = load(folder, OURS, key_mapping={r"^model\.language_model\.": "model."})
+        assert sorted(text.hf_quantizer.mapped) == sorted(mapped), text.hf_quantizer.mapped
+        assert torch.equal(torch.stack(generate(text, prompt).logits), torch.stack(answer.logits))
+        save_file(state, path, metadata={"format": "pt"})
         half = load(folder, OURS, torch.bfloat16)
         assert type(half.model.per_layer_model_projection) is torch.nn.Linear
         ids = torch.tensor([[5, 0, 299]])
@@ -255,34 +266,6 @@ def gemma_test_tables_and_a_bfloat16_layer_stay_in_the_file():
         wanted = generate(dense, prompt)
         assert torch.equal(answer.sequences, wanted.sequences)
         assert relative(torch.stack(answer.logits), torch.stack(wanted.logits)) < 1e-3
-
-
-def test_packed_integers():
-    with tempfile.TemporaryDirectory() as folder:
-        path = os.path.join(folder, "table")
-        stored = torch.randint(0, 256, (7, 16), dtype=torch.uint8)
-        with open(path, "wb") as file:
-            file.write(b"123" + stored.numpy().tobytes())
-        ids = torch.tensor([[6, 0], [3, 6]])
-        for bits, wanted in ((2, [(stored >> 2 * i & 3).to(torch.float32) - 2 for i in range(4)]),
-                             (4, [(stored >> 4 * i & 15).to(torch.float32) - 8 for i in range(2)]),
-                             (8, [stored.view(torch.int8).to(torch.float32)])):
-            wanted = torch.stack(wanted, -1).flatten(1)
-            table = torch._C._PackedIntegers(path, 3, tuple(wanted.shape), bits)
-            assert table.shape == tuple(wanted.shape) and table.bits == bits
-            assert torch.equal(torch._C._quantized_embedding(ids, table), wanted[ids])
-        for ids in ([7], [-1]):
-            try:
-                torch._C._quantized_embedding(torch.tensor(ids), table)
-            except IndexError:
-                continue
-            raise AssertionError(f"row {ids} was read")
-        for arguments in ((path, 4, (7, 16), 8), (path, 0, (7, 3), 2), (path, 0, (7, 16), 3)):
-            try:
-                torch._C._PackedIntegers(*arguments)
-            except ValueError:
-                continue
-            raise AssertionError(f"{arguments[1:]} was taken")
 
 
 def test_a_bfloat16_row_answers_alike_alone_and_among_others():
@@ -304,6 +287,26 @@ def test_a_bfloat16_row_answers_alike_alone_and_among_others():
                 got = torch._C._quantized_linear(x[:rows], mapped, None)
                 assert torch.equal(got, alone[:rows]), (shape, rows)
             del mapped
+
+
+def gemma_test_a_loader_that_passes_the_model_with_the_names_is_served_too():
+    """transformers 5.15 gives `update_weight_conversions` the names alone, 5.23 the model as well."""
+    seen = []
+
+    class Newer(UPSTREAM):
+        def update_weight_conversions(self, weight_conversions, model):
+            seen.append(model)
+            return weight_conversions
+
+    class Caller(hf._gemma_quantizer(Newer)):
+        def update_weight_conversions(self, weight_conversions, *_):
+            return super().update_weight_conversions(weight_conversions, "the model")
+
+    with tempfile.TemporaryDirectory() as folder:
+        checkpoint(folder)
+        ours, wanted = load(folder, Caller), load(folder, OURS)
+        assert seen == ["the model"]
+        assert ours.hf_quantizer.mapped and ours.hf_quantizer.mapped == wanted.hf_quantizer.mapped
 
 
 def gemma_test_a_weight_in_the_file_has_a_size():

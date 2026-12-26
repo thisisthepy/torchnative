@@ -271,7 +271,7 @@ class QuantizedLinear(torch.nn.Module):
         the blocks have their own format and the activation must be float32.
         """
         result = super()._apply(fn, recurse)
-        if self.qweight is not None:
+        if isinstance(self.qweight, torch.Tensor):  # and not mapped integers, which stay in their file
             target = fn(torch.empty(0)).device
             if self.qweight.device != target:
                 self.qweight = torch._C._quantized_to(self.qweight, target)

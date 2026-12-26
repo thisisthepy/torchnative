@@ -9,7 +9,7 @@ export PYTHONPATH="$stage:tests/_support:tests"
 bad=0
 run() { # expected kernel, then the switches that select it
   kernel=$1; shift
-  for t in 1 4; do for suite in test_qgemm test_q4ref test_qprefill; do
+  for t in 1 4; do for suite in test_qgemm test_q4ref test_qprefill test_packed_integers; do
     log="$stage/$suite.log"
     env "$@" CANDLE_NUM_THREADS=$t TORCHNATIVE_EXPECT_ROWS_KERNEL="$kernel" python "tests/numerics/$suite.py" > "$log" 2>&1
     rc=$?; fail=$(grep -c '^FAIL' "$log"); skip=$(grep -c '^SKIP' "$log")
