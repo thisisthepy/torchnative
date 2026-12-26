@@ -2,7 +2,7 @@
 
 The products are held to integers multiplied by numpy, exactly. How many rows of
 the input there are decides which way through the kernel they take: one, two or
-four side by side, and with `smmla` two rows of the weight at once. Needs no torch,
+four side by side, and with `smmla` two rows of the weight by up to four. Needs no torch,
 as test_qgemm.py: the only CI machine with `smmla` runs both.
 """
 
@@ -17,7 +17,7 @@ import _skip
 
 # bits, columns, rows: with and without a rest after the kernel's 16 bytes, its 64, and its rows
 SHAPES = ((4, 32, 5), (4, 160, 37), (4, 2560, 600), (2, 256, 37), (2, 768, 33), (8, 32, 18), (8, 96, 37), (8, 2560, 40), (8, 5, 3))
-ROWS = (1, 2, 3, 4, 5, 8, 17)
+ROWS = (1, 2, 3, 4, 5, 6, 7, 8, 17)
 
 
 def _tensor(values, dtype=None):
@@ -79,6 +79,8 @@ def test_products_are_those_of_the_integers():
             integers[0] = -128
             wanted = (integers @ values.T).astype(np.float32) * (step * scale)
             assert np.array_equal(_product(integers * step, packed, step, scale), wanted), (bits, values.shape, count)
+            if count > 1 and values.shape[1] * bits // 8 % 16 == 0:
+                assert _C._PackedIntegers.ran() == _C._PackedIntegers.kernel(), (bits, values.shape, count)
 
 
 def test_an_input_without_a_range_is_not_rounded_to_8_bits():
