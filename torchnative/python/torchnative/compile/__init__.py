@@ -873,6 +873,9 @@ class Engine:
         # as it is (`in_background`). None: every thread translates.
         self.translator = None
         self.gate = None  # `background._GiveWay` while a thread compiles
+        # While set, frames of the translating thread run as they are and only show it
+        # their code, closure and locals (`background._note_sizes`).
+        self.watching = None
         self.debug = False
 
         _all_engines.append(self)
@@ -1006,6 +1009,10 @@ class Engine:
 
         if self.translator is not None and self.translator != threading.get_ident():
             self.stats["missed"] = self.stats.get("missed", 0) + 1
+            return fn(*args, **kwargs)
+
+        if self.watching is not None:
+            self.watching(code, fn.__closure__, loc)
             return fn(*args, **kwargs)
 
         if code in self.skip_codes:

@@ -214,8 +214,55 @@ def _make_room(cache, length):
             del old
 
 
-def _with_room(prepare):
-    """`prepare_inputs_for_generation`, which makes the mask, after the cache has room for the coming tokens.
+def _note_sizes(seen, layers):
+    """What an engine calls while it is `watching`: write into `seen` the sizes of a call's
+    tensors, as Dynamo would, and into `layers` what the keys and values of a cache are.
+
+    Dynamo makes a size a variable once it has seen two values of it. So it compiled
+    each graph for the sizes of the first prompt, and again for all sizes (issue #611).
+    Two short prompts that run uncompiled show it the sizes beforehand."""
+    import torch
+    from torch._dynamo.pgo import CodeId, FrameStateSizeEntry
+    from transformers.cache_utils import StaticLayer
+
+    def note(code, closure, frame_locals):
+        state = seen[CodeId.make(code, closure)].automatic_dynamic
+        found = {f"L[{name!r}]": value for name, value in frame_locals.items()}
+        for name, value in list(found.items()):
+            if type(value) is dict:
+                found.update({f"{name}[{key!r}]": item for key, item in value.items()})
+        for name, value in list(found.items()):
+            for i, layer in enumerate(getattr(value, "layers", ()) if hasattr(value, "get_seq_length") else ()):
+                if type(layer) is StaticLayer and layer.is_initialized:
+                    found.update({f"{name}.layers[{i}].{part}": getattr(layer, part) for part in ("keys", "values", "max_cache_len")})
+                    layers[i] = [(*x.shape[:2], 0, x.shape[3], x.dtype, x.device) for x in (layer.keys, layer.values)]
+        for name, value in found.items():
+            if isinstance(value, torch.Tensor):
+                state[name] |= FrameStateSizeEntry.make_size(tuple(value.shape))
+                if value._base is not None:
+                    state[f"{name}._base"] |= FrameStateSizeEntry.make_size(tuple(value._base.shape))
+            elif name.endswith(".max_cache_len"):
+                state[name] |= FrameStateSizeEntry.make_scalar(value)
+
+    return note
+
+
+def _start(cache, layers):
+    """Give an unused cache its keys and values before the first call, as that call would. So a
+    prompt that starts a cache runs from the graph of one that goes on in it."""
+    import torch
+    from transformers.cache_utils import StaticLayer
+
+    mine = [(i, layer) for i, layer in enumerate(getattr(cache, "layers", ())) if type(layer) is StaticLayer]
+    if not mine or [i for i, _ in mine] != sorted(layers) or any(layer.is_initialized for _, layer in mine):
+        return
+    for i, layer in mine:
+        layer.lazy_initialization(*(torch.zeros(shape, dtype=dtype, device=device) for *shape, dtype, device in layers[i]))
+
+
+def _with_room(prepare, layers=None):
+    """`prepare_inputs_for_generation`, which makes the mask, after the cache has room for the coming tokens
+    and, once `layers` says how they look, its keys and values.
     Not in the cache's class: a graph is good for the classes it was traced with, and a plain
     `StaticCache` is to find the same graphs."""
     @functools.wraps(prepare)
@@ -226,6 +273,8 @@ def _with_room(prepare):
             mask = kwargs.get("attention_mask")
             length = mask.shape[-1] if getattr(mask, "ndim", 0) == 2 else 0
             _make_room(cache, max(input_ids.shape[-1], length))
+            if layers and input_ids.shape[0] == 1:
+                _start(cache, layers)
             if (new := unread(input_ids, kwargs)) is not None:
                 kwargs["next_sequence_length"] = new
         return prepare(input_ids, *args, **kwargs)
@@ -263,6 +312,7 @@ class BackgroundCompile:
     def __init__(self, model, engine, assistant_model=None):
         self.model, self.engine, self.assistant_model = model, engine, assistant_model
         self.error = None
+        self.layers = {}  # layer -> the shape, dtype and device of its keys and values (`_note_sizes`)
         self._gate = engine.gate = _GiveWay()
         self._done, self._stop = threading.Event(), threading.Event()
         self._thread = threading.Thread(target=self._run, name="torchnative-compile", daemon=True)
@@ -306,6 +356,7 @@ class BackgroundCompile:
             _rest_between_steps()
             _resting[me] = self._gate
             with torch.no_grad():
+                self._watch(torch)
                 for at, (length, room) in enumerate(_PROMPTS):
                     self._converse(torch, length, room, 3 if at < 2 else 2)
                 if self.assistant_model is not None:
@@ -324,6 +375,20 @@ class BackgroundCompile:
             self._done.set()
             if self._stop.is_set():
                 self._drop()
+
+    def _watch(self, torch):
+        """Two short prompts of different sizes, uncompiled, so that Dynamo knows what varies."""
+        import collections
+
+        from torch._dynamo.pgo import CodeState
+
+        self.engine.seen = collections.defaultdict(CodeState)
+        self.engine.watching = _note_sizes(self.engine.seen, self.layers)
+        try:
+            for length, room in _PROMPTS[:2]:
+                self._converse(torch, length, room, 1)
+        finally:
+            self.engine.watching = None
 
     def _converse(self, torch, length, room, steps, **drafter):
         """A prompt, steps, and a second turn on the same cache."""
@@ -356,9 +421,9 @@ def in_background(model, *, assistant_model=None, backend="replay"):
     _trace_lock()
     twin = attach_to_module(_twin(model), backend=backend)
     engine = twin.torchnative_compile["engine"]
-    twin.prepare_inputs_for_generation = _with_room(twin.prepare_inputs_for_generation)
     engine.translator = -1
     background = BackgroundCompile(twin, engine, assistant_model)
+    twin.prepare_inputs_for_generation = _with_room(twin.prepare_inputs_for_generation, background.layers)
     twin.torchnative_compile["background"] = background
     background._thread.start()
     return twin
