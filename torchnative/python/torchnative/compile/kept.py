@@ -399,11 +399,29 @@ def _call_of(kwargs):
     return found
 
 
+def _holding(cache):
+    """The layers with keys and values of their own. Newer transformers put a `DummyLayer` where a layer
+    reads those of another one (Gemma 4)."""
+    return [layer for layer in cache.layers if type(layer).__name__ != "DummyLayer"]
+
+
+def _kinds(cache):
+    """The classes of a cache's layers; None for a layer that a graph cannot be sure of."""
+    from transformers import cache_utils
+
+    empty = getattr(cache_utils, "DummyLayer", None)
+    return [
+        type(layer).__name__
+        if (type(layer) is cache_utils.StaticLayer and layer.is_initialized and not vars(layer).keys() & _METHODS)
+        or (type(layer) is empty and vars(layer) == {"is_initialized": True, "keys": None, "values": None}) else None
+        for layer in cache.layers]
+
+
 def _tensors(kwargs, cache):
     import torch
 
     found = [value for _, value in _flat(kwargs) if isinstance(value, torch.Tensor)]
-    for layer in cache.layers:
+    for layer in _holding(cache):
         found += [layer.keys, layer.values, layer.cumulative_length]
     return found
 
@@ -487,16 +505,15 @@ class KeptGraph:
     def look(self, loc):
         """As `fits`, with the reason in place of None."""
         import torch
-        from transformers.cache_utils import StaticCache, StaticLayer
+        from transformers.cache_utils import StaticCache
 
         kwargs = loc["kwargs"]
         cache = kwargs.get("past_key_values")
-        if (type(cache) is not StaticCache or cache.offloading or len(cache.layers) != self.layers
+        if (type(cache) is not StaticCache or cache.offloading
                 or vars(cache).keys() & _METHODS or loc["args"] or loc["self"] is not self.model):
             return "another cache"
-        for layer in cache.layers:
-            if type(layer) is not StaticLayer or not layer.is_initialized or vars(layer).keys() & _METHODS:
-                return "another layer of the cache"
+        if _kinds(cache) != self.layers:
+            return "another layer of the cache"
         at = 0
         for name, value in _flat(kwargs):
             if at == len(self.call):
@@ -531,7 +548,7 @@ class KeptGraph:
             if not all([holds(loc) for holds in self.always]):
                 return f"condition {[holds(loc) for holds in self.always].index(False)} of the others"
             args = self._inputs(loc, cache.layers)
-            sizes = (*[a for a in args if type(a) is int], *[layer.max_cache_len for layer in cache.layers],
+            sizes = (*[a for a in args if type(a) is int], *[layer.max_cache_len for layer in _holding(cache)],
                      *[t.shape for t in tensors])
             if sizes not in self.known:
                 if len(self.known) >= 64:
@@ -636,7 +653,7 @@ def _same(a, b):
 
 
 def _same_cache(a, b):
-    return all(_same(getattr(x, k), getattr(y, k)) for x, y in zip(a.layers, b.layers, strict=True)
+    return all(_same(getattr(x, k), getattr(y, k)) for x, y in zip(_holding(a), _holding(b), strict=True)
                for k in ("keys", "values", "cumulative_length"))
 
 
@@ -655,6 +672,8 @@ class Keeping:
         cache = loc["kwargs"].get("past_key_values")
         if cache is None:
             raise NotKept("a graph for a call without a cache")
+        if None in _kinds(cache):
+            raise NotKept("a layer of the cache is of no known kind")
         beside = copy.deepcopy(cache)
         before = [dict(vars(x)) for x in (cache, *cache.layers)]
         runs = _runs.seen = []
@@ -704,7 +723,7 @@ class Keeping:
         else:
             records = [record(key, parts(held)) for key, held in state["records"].items()]
         return {
-            "places": places, "conditions": _conditions(manager), "call": _call_of(kwargs), "layers": len(cache.layers),
+            "places": places, "conditions": _conditions(manager), "call": _call_of(kwargs), "layers": _kinds(cache),
             "training": [m.training for m in self.model.modules()],
             "blend": blend, "records": records, "answer": _pack_answer(answer, cache, inputs, outs),
         }
