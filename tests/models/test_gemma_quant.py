@@ -285,6 +285,25 @@ def test_packed_integers():
             raise AssertionError(f"{arguments[1:]} was taken")
 
 
+def test_a_bfloat16_row_answers_alike_alone_and_among_others():
+    """Several drafted tokens are checked in one call and must give the answer of one at a time."""
+    torch.manual_seed(3)
+    for shape in ((64, 512), (67, 520), (1030, 256)):
+        weight = (torch.randn(*shape) * 0.05).to(torch.bfloat16)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "weight")
+            with open(path, "wb") as file:
+                file.write(bytes(64) + weight.view(torch.uint8).numpy().tobytes())
+            mapped = torch._C._quantized_mapped(path, 64, shape, "bf16", False)
+            x = torch.randn(40, shape[1])
+            alone = torch.cat([torch._C._quantized_linear(row[None], mapped, None) for row in x])
+            assert relative(alone, torch.nn.functional.linear(x, weight.to(torch.float32))) < 1e-5
+            for rows in (*range(1, 14), 40):
+                got = torch._C._quantized_linear(x[:rows], mapped, None)
+                assert torch.equal(got, alone[:rows]), (shape, rows)
+            del mapped
+
+
 def gemma_test_what_does_not_fit_runs_in_transformers_layers_and_is_said():
     messages = []
 
