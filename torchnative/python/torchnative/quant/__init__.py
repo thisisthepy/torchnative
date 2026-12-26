@@ -338,6 +338,7 @@ class QuantizedEmbedding(torch.nn.Embedding):
                 quantised = cls._kinds[kind] = type(f"Quantized{kind.__name__}", (kind, cls), {})
         module.__class__ = quantised
         module.qweight = None
+        module._adopted = False
         module._pending = (fmt, tuple(readers))
         module._handle = next(_HANDLES)
         _LAYERS[module._handle] = module
@@ -370,6 +371,7 @@ class QuantizedEmbedding(torch.nn.Embedding):
                 f"({self.num_embeddings}, {self.embedding_dim})"
             )
         self.qweight = qweight
+        self._adopted = True
         for reader in readers:
             reader.qweight = qweight
         self._pending = (None, ())
@@ -381,7 +383,8 @@ class QuantizedEmbedding(torch.nn.Embedding):
     def __getattr__(self, name):
         # Callers ask the table for its device, dtype and shape, which the blocks
         # answer; a dense operation on them is refused by name.
-        if name == "weight" and self.__dict__.get("qweight") is not None:
+        # `_adopted` and not `qweight`, which Dynamo would have to describe to look at.
+        if name == "weight" and self.__dict__.get("_adopted"):
             if torch.compiler.is_compiling():
                 # Dynamo cannot describe the blocks. NaN: only the description is meant.
                 return torch.full((1, 1), float("nan")).expand(self.num_embeddings, self.embedding_dim)
