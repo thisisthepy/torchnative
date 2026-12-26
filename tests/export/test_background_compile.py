@@ -5,6 +5,7 @@ of one: not while the thread is tracing, not with its graphs, not for a call it 
 not foresee.
 """
 
+import contextlib
 import gc
 import os
 import sys
@@ -56,7 +57,8 @@ def test_answers_before_during_and_after_are_those_of_the_plain_model():
         plain = _model(fmt)
         prompts = _prompts()
         want = [_ask(plain, ids) for ids in prompts]
-        fast = in_background(plain)
+        with _patience(2.0):
+            fast = in_background(plain)
         background, engine = _state(fast)
         asked = 0
         while not background._done.is_set() or not asked:
@@ -114,11 +116,20 @@ def test_a_failed_compile_leaves_a_model_that_answers():
     assert torch.equal(_ask(fast, ids), _ask(plain, ids))
 
 
-def test_the_compile_rests_while_a_call_runs_and_finishes_under_calls_that_never_end():
+@contextlib.contextmanager
+def _patience(seconds):
+    """These tests ask without a pause, which the compile gives way to for a minute."""
     import torchnative.compile.background as B
 
-    patience, B._PATIENCE = B._PATIENCE, 2.0
+    was, B._PATIENCE = B._PATIENCE, seconds
     try:
+        yield B
+    finally:
+        B._PATIENCE = was
+
+
+def test_the_compile_rests_while_a_call_runs_and_finishes_under_calls_that_never_end():
+    with _patience(2.0) as B:
         fast = in_background(_model())
         background, engine = _state(fast)
         steps, thread = [], background._thread.ident
@@ -134,8 +145,6 @@ def test_the_compile_rests_while_a_call_runs_and_finishes_under_calls_that_never
             assert background.wait(120), background.error  # the patience is over: it goes on
         assert engine.gate is None and thread not in B._resting
         background.stop()
-    finally:
-        B._PATIENCE = patience
 
 
 def test_stopping_frees_the_weights():
