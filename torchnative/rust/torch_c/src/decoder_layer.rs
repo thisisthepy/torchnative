@@ -1,5 +1,6 @@
 //! One Llama-style decoder layer over a static cache as one kernel (issues
-//! #505 and #572): the RMSNorm, the four attention projections, the rotary
+//! #505, #572 and #619; also with the biases Qwen2 has on its q, k and v
+//! projections and the norms Qwen3 has on the heads of its queries and keys): the RMSNorm, the four attention projections, the rotary
 //! embedding, the cache append, the attention, the two residual sums and the
 //! gated MLP that a replayed trace otherwise issues as about twenty calls, each
 //! with its own Python result object.
@@ -30,9 +31,14 @@ use std::sync::Arc;
 /// The operands of one layer. `heads` and `head_dim` are the attention's.
 pub(crate) struct Operands<'a> {
     pub(crate) x: &'a PyTensorBase,
-    pub(crate) norms: [(&'a PyTensorBase, f64); 2],
+    /// Weight, epsilon, and whether the inverse root is `pow(m, -0.5)`.
+    pub(crate) norms: [(&'a PyTensorBase, f64, bool); 2],
+    /// The same for the heads of the query and of the key, where there is one.
+    pub(crate) head_norms: [Option<(&'a PyTensorBase, f64, bool)>; 2],
     /// q, k, v, o, gate, up, down.
     pub(crate) weights: [&'a PyTensorBase; 7],
+    /// Of q, k and v.
+    pub(crate) biases: [Option<&'a PyTensorBase>; 3],
     pub(crate) cos: &'a PyTensorBase,
     pub(crate) sin: &'a PyTensorBase,
     pub(crate) length: &'a PyTensorBase,
@@ -116,21 +122,50 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
     if !fits {
         return no("the projections' shapes are not one layer's");
     }
+    // A row of `n` floats, or nothing where the layer has none.
+    let row = |t: Option<&'_ PyTensorBase>, n: usize| -> Result<Option<Tensor>, ()> {
+        t.map(|t| host_f32(t).filter(|t| t.dims() == [n] && t.is_contiguous()).cloned().ok_or(())).transpose()
+    };
+    let head_norms = [row(a.head_norms[0].map(|n| n.0), d), row(a.head_norms[1].map(|n| n.0), d)];
+    let [Ok(q_norm), Ok(k_norm)] = head_norms else {
+        return no("the weight of a norm over the heads is not one contiguous row of the head size");
+    };
+    let biases = [row(a.biases[0], wide), row(a.biases[1], hk * d), row(a.biases[2], hk * d)];
+    let [Ok(q_bias), Ok(k_bias), Ok(v_bias)] = biases else {
+        return no("a projection's bias is not one contiguous row of its size");
+    };
     let h = wide / d;
     let scale = a.scale.unwrap_or_else(|| 1.0 / (d as f64).sqrt());
     let err = |e| crate::err::candle_err(OP, e);
 
     let _hot = crate::host_rows::Hot::begin();
     let mut laps = crate::capture::Laps::begin();
-    let Some(normed) = crate::aten::rms_norm_rows(x, w1, a.norms[0].1, false).map_err(err)? else {
+    let Some(normed) = crate::aten::rms_norm_rows(x, w1, a.norms[0].1, a.norms[0].2).map_err(err)? else {
         return no("the first norm is not one the row kernel takes");
     };
     laps.lap("layer: norm 1");
     // `view(b, l, heads, d).transpose(1, 2)` of a projection, without a copy.
     let projected = crate::quant::multiply_group(&weights[..3], &normed).map_err(err)?;
+    let heads = |k: usize, heads: usize, bias: &Option<Tensor>, norm: &Option<Tensor>| {
+        let split = match bias {
+            Some(bias) => projected[k].broadcast_add(bias)?,
+            None => projected[k].clone(),
+        };
+        let split = split.reshape((b, l, heads, d))?;
+        let split = match (norm, a.head_norms.get(k).copied().flatten()) {
+            (Some(weight), Some((_, eps, power))) => crate::aten::rms_norm_rows(&split, weight, eps, power)?,
+            _ => Some(split),
+        };
+        split.map(|split| split.transpose(1, 2)).transpose()
+    };
+    let (Some(q), Some(k), Some(v)) = (
+        heads(0, h, &q_bias, &q_norm).map_err(err)?,
+        heads(1, hk, &k_bias, &k_norm).map_err(err)?,
+        heads(2, hk, &v_bias, &None).map_err(err)?,
+    ) else {
+        return no("a norm over the heads is not one the row kernel takes");
+    };
     laps.lap("layer: q k v");
-    let heads = |k: usize, heads: usize| projected[k].reshape((b, l, heads, d))?.transpose(1, 2);
-    let (q, k, v) = (heads(0, h).map_err(err)?, heads(1, hk).map_err(err)?, heads(2, hk).map_err(err)?);
     let q = match crate::aten::rope_rows(&q, cos, sin) {
         Ok(q) => q.map_err(err)?,
         Err(why) => return Ok(Err(why)),
@@ -163,7 +198,7 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
     let Some(mid) = crate::aten::residual_sum(x, &attended).map_err(err)? else {
         return Err(broken("the first residual declined"));
     };
-    let Some(normed) = crate::aten::rms_norm_rows(&mid, w2, a.norms[1].1, false).map_err(err)? else {
+    let Some(normed) = crate::aten::rms_norm_rows(&mid, w2, a.norms[1].1, a.norms[1].2).map_err(err)? else {
         return Err(broken("the second norm declined"));
     };
     laps.lap("layer: sum 1, norm 2");
