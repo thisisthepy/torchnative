@@ -188,27 +188,30 @@ def static_cache(config, max_cache_len):
 
 
 def _make_room(cache, length):
-    """Let a `static_cache` have room for `length` tokens in all."""
+    """Let a `static_cache` have room for `length` tokens in all, and for one more if it may grow so far:
+    the graph is not good for a prompt that is exactly as long as the room (#622)."""
     import torch
     from transformers.cache_utils import StaticLayer
 
     most = getattr(cache, "torchnative_most", 0)
     layers = [layer for layer in getattr(cache, "layers", ()) if type(layer) is StaticLayer]
-    if not layers or not layers[0].max_cache_len < min(length, most):
+    if not layers or not layers[0].max_cache_len < min(length + 1, most):
         return
     room = layers[0].max_cache_len
-    while room < length:
+    while room <= length:
         room *= 2
     room = min(room, most)
     for layer in layers:
         layer.max_cache_len = room
         if not layer.is_initialized:
             continue
-        held = int(layer.cumulative_length)
+        # `index_copy_` copies whole rows. `copy_` into a slice takes five times as long, and all
+        # layers are copied between two tokens of an answer (#622).
+        held = torch.arange(int(layer.cumulative_length), device=layer.keys.device)
         for name in ("keys", "values"):
             old = getattr(layer, name)
             new = torch.zeros((*old.shape[:2], room, old.shape[3]), dtype=old.dtype, device=old.device)
-            new[:, :, :held].copy_(old[:, :, :held])
+            new.index_copy_(2, held, old[:, :, : len(held)])
             torch._dynamo.mark_static_address(new)
             setattr(layer, name, new)
             del old
