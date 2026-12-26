@@ -18764,7 +18764,7 @@ def test_quantise_refuses_the_call_that_would_have_done_nothing():
 #
 #   1. The claim itself, measured. Three subprocesses load the same 68 MB
 #      checkpoint -- dense, dense-then-`quantize_`, and through the plugin --
-#      and report `ru_maxrss`. A regression that turned the plugin back into a
+#      and report their peak memory (`peak_mb`). A regression that turned the plugin back into a
 #      post-hoc swap would leave the third number sitting on the second.
 #      Separate processes because `ru_maxrss` is a high-water mark, so two
 #      loads in one process would both report the larger.
@@ -18818,8 +18818,21 @@ def peak_mb():
         for line in open("/proc/self/status"):
             if line.startswith("VmHWM:"):
                 return int(line.split()[1]) / 1024.0
+    if sys.platform == "darwin":
+        # The memory the process is charged with, not what is resident: a mapped
+        # checkpoint (#579) is resident in all three loads, and its clean pages
+        # are the system's to drop. Measured alone, post-hoc minus plugin was
+        # 59 MB resident and 59 charged before #579, 37 and 61 after it.
+        import ctypes
+
+        class Usage(ctypes.Structure):  # rusage_info_v4: a uuid, then 35 counters
+            _fields_ = [("uuid", ctypes.c_uint8 * 16), ("counters", ctypes.c_uint64 * 35)]
+
+        usage = Usage()
+        assert ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 4, ctypes.byref(usage)) == 0
+        return usage.counters[28] / (1024.0 * 1024.0)  # ri_lifetime_max_phys_footprint
     r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return r / (1024.0 * 1024.0) if sys.platform == "darwin" else r / 1024.0
+    return r / 1024.0
 
 
 if MODE == "inert":
