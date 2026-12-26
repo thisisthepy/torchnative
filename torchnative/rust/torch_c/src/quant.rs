@@ -705,7 +705,7 @@ fn quantized_linear_srq_py(
 
 /// The values of a tensor where they are, or a copy if they are not in a row.
 enum Floats<'a> {
-    There(std::sync::RwLockReadGuard<'a, candle_core::Storage>, std::ops::Range<usize>),
+    There(candle_core::StorageReadGuard<'a>, std::ops::Range<usize>),
     Copy(Vec<f32>),
 }
 
