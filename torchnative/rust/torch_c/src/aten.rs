@@ -11847,7 +11847,8 @@ pub(crate) fn view_chain(
         let next = match step {
             ViewStep::Transpose(a, b) => at.transpose(*a, *b).ok(),
             // A copy where the layout gives no view, as in `view_only_fast`.
-            ViewStep::View(shape) | ViewStep::Reshape(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::Copy).ok(),
+            ViewStep::View(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::CopyInReplay).ok(),
+            ViewStep::Reshape(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::Copy).ok(),
             ViewStep::Contiguous => contiguous_blocked(&at).ok(),
         };
         let Some(next) = next else { return Ok(None) };
@@ -12125,12 +12126,12 @@ pub(crate) fn view_only_fast(
             // embedding's is row-major, and attention lays its result out as its
             // query is), and nothing writes through this node or returns it: where
             // the layout gives no view, a copy is the same tensor (#586).
-            reshape_like(py, args, kwargs, "aten.view.default", "size", Unviewable::Copy)?
+            reshape_like(py, args, kwargs, "aten.view.default", "size", Unviewable::CopyInReplay)?
         }
         "aten.reshape.default" => {
             reshape_like(py, args, kwargs, "aten.reshape.default", "shape", Unviewable::Copy)?
         }
-        _ => reshape_like(py, args, kwargs, "aten._unsafe_view.default", "size", Unviewable::Copy)?,
+        _ => reshape_like(py, args, kwargs, "aten._unsafe_view.default", "size", Unviewable::CopyInReplay)?,
     };
     Ok(Some(crate::tensor::promote(py, out)?))
 }
@@ -20766,6 +20767,9 @@ enum Unviewable {
     Refuse,
     /// `reshape`, `reshape_as`, `unflatten`: upstream copies.
     Copy,
+    /// A `view` in a replay whose source has another layout than the recorded one
+    /// had (`view_only_fast`): copies and counts it (`view_copies`).
+    CopyInReplay,
 }
 
 /// Upstream's refusal for a `view` `computeStride` cannot express, word for
@@ -20819,10 +20823,12 @@ fn dense_view(
             .map_err(|e| candle_err(op, e)),
         None => match unviewable {
             Unviewable::Refuse => Err(pyo3::exceptions::PyRuntimeError::new_err(VIEW_NOT_COMPATIBLE)),
-            Unviewable::Copy => input
-                .contiguous()
-                .and_then(|t| t.reshape(target))
-                .map_err(|e| candle_err(op, e)),
+            Unviewable::Copy | Unviewable::CopyInReplay => {
+                if unviewable == Unviewable::CopyInReplay {
+                    crate::capture::note_view_copy();
+                }
+                input.contiguous().and_then(|t| t.reshape(target)).map_err(|e| candle_err(op, e))
+            }
         },
     }
 }

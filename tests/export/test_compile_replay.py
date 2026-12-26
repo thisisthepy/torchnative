@@ -958,7 +958,8 @@ def test_a_view_recorded_over_an_operator_s_layout_replays_over_a_fused_kernel_s
         trace = torch._C._capture_end([attend(*args)])
         torch._C._capture_replay_counters(reset=True)
         (have,) = trace.replay(args)
-    assert torch._C._capture_replay_counters()["fused_rope"] == 1, "nothing was fused, so nothing was tested"
+    counts = torch._C._capture_replay_counters()
+    assert counts["fused_rope"] == 1 and counts["view_copies"] == 1, counts
     assert torch.equal(have, want)
     print("ok   compile_replay: a view recorded over an operator's layout replays over a fused kernel's")
 

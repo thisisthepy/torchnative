@@ -19885,13 +19885,14 @@ def _install_dynamo_bool(C, put) -> None:
         _attach_module_catchall(guards)
         sys.modules[f"{prefix}._dynamo.guards"] = guards
     setattr(C._dynamo, "guards", guards)
-    state = {"value": False}
+    # Per thread, as the modes are (#586).
+    state = threading.local()
 
     def set_is_in_mode_without_ignore_compile_internals(value):
-        state["value"] = bool(value)
+        state.value = bool(value)
 
     def is_in_mode_without_ignore_compile_internals():
-        return state["value"]
+        return getattr(state, "value", False)
 
     put(guards, "set_is_in_mode_without_ignore_compile_internals",
         set_is_in_mode_without_ignore_compile_internals,

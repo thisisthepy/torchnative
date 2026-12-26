@@ -11,6 +11,7 @@ Runs Dynamo frame conversion and bytecode tracing without PEP 523 set_eval_frame
 """
 
 import builtins
+import collections
 import contextlib
 import functools
 import gc
@@ -33,7 +34,17 @@ __all__ = [
 ]
 
 _shim_initialized = False
-_active_engines = []
+
+
+class _Translating(threading.local):
+    """The engines that are translating a frame on this thread, innermost last. Two
+    models may be compiled at once on two threads (`in_background`)."""
+
+    def __init__(self):
+        self.engines = []
+
+
+_translating = _Translating()
 _all_engines = []
 _orig_install_resume_function_global = None
 _eval_frame_wired = False
@@ -211,7 +222,8 @@ def _ensure_resume_patch():
     def patched(self_og, name, code, f_globals):
         _orig_install_resume_function_global(self_og, name, code, f_globals)
         val = self_og.global_scope[name]
-        eng = _active_engines[-1] if _active_engines else (_all_engines[-1] if _all_engines else None)
+        active = _translating.engines
+        eng = active[-1] if active else (_all_engines[-1] if _all_engines else None)
         if eng is not None:
             if code.co_freevars:
                 factory = val
@@ -225,6 +237,26 @@ def _ensure_resume_patch():
             eng.stats["resume_wrapped"] += 1
 
     og.OutputGraph.install_resume_function_global = patched
+
+    # What changed between two calls, and so becomes an input of the graph, is kept
+    # by Dynamo per code object for the whole process. Two models of one class share
+    # their code: compiled after one with another head size, a model had its constant
+    # `scaling` for a changing float, the record refused the read of it, and every
+    # graph of that model ran eagerly for good (#586). So each engine keeps its own.
+    # A saved profile (`TORCH_COMPILE_JOB_ID`) is still read as upstream reads it.
+    import torch._dynamo.pgo as pgo
+
+    shared = pgo.get_code_state
+
+    def get_code_state():
+        active = _translating.engines
+        if not active or pgo.get_cache_key() is not None:
+            return shared()
+        if active[-1].seen is None:
+            active[-1].seen = collections.defaultdict(pgo.CodeState)
+        return active[-1].seen
+
+    pgo.get_code_state = get_code_state
 
 
 def _ensure_eval_frame_wired():
@@ -246,8 +278,8 @@ def _ensure_eval_frame_wired():
         # `test_compile_skip.py`, `{'translate': 1, 'skip': 3, 'fail': 3}`).
         # Outside a translation (a caller inspecting the cache) the newest
         # engine that holds the code answers, as before.
-        if _active_engines:
-            return _active_engines[-1].entries.get(code, ())
+        if _translating.engines:
+            return _translating.engines[-1].entries.get(code, ())
         for eng in reversed(_all_engines):
             if code in eng.entries:
                 return eng.entries.get(code, ())
@@ -804,6 +836,7 @@ class Engine:
         self._last_cause = None
         self.entries = {}  # code -> [(guard_manager, newfn)]
         self.frame_state = {}  # code -> frame_state dict
+        self.seen = None  # the values Dynamo saw change, per code (`_ensure_resume_patch`)
         # Codes Dynamo answered with SKIP or RUN_ONLY for all future frames
         # (`ConvertFrameReturn.apply_to_code`), as upstream's eval_frame keeps them:
         # a cached graph still serves its guards, anything else runs eagerly.
@@ -983,7 +1016,8 @@ class Engine:
         fs = self.frame_state.setdefault(code, {})
         self.stats["translate"] += 1
 
-        _active_engines.append(self)
+        active = _translating.engines
+        active.append(self)
         try:
             try:
                 ret = self._translate(frame, fs, static=code in self.static_codes)
@@ -1000,8 +1034,7 @@ class Engine:
                 self.static_codes.add(code)
                 ret = self._translate(frame, fs, static=True)
         finally:
-            if _active_engines and _active_engines[-1] is self:
-                _active_engines.pop()
+            active.pop()
 
         cause, self._last_cause = self._last_cause, None
         gc_res = getattr(ret, "guarded_code", None)
