@@ -244,6 +244,31 @@ def test_a_chat_of_many_lengths_holds_few_records():
         background.stop()
 
 
+def test_the_weights_are_read_before_the_first_answer():
+    model = _llama(0)
+    with _place(model) as (_, graphs):
+        _start(model, graphs)[1].stop()
+        read, run = [], kept.KeptGraph.run
+        kept.KeptGraph.run = lambda self, *a: (read.append(self), run(self, *a))[1]
+        try:
+            _, background = _start(model, graphs)
+            assert background.kept and read, "no graph has run when the model is ready"
+            background.stop()
+
+            def fail(self, *a):
+                raise RuntimeError("a kernel that is missing")
+
+            kept.KeptGraph.run = fail
+            with _log() as said:
+                fast, background = _start(model, graphs)
+            # The check before writing fails as well: compiled, and nothing kept.
+            assert not background.kept and any("not used" in line for line in said), said
+        finally:
+            kept.KeptGraph.run = run
+        assert torch.equal(_ask(fast, 9), _ask(model, 9))
+        background.stop()
+
+
 def test_a_condition_is_read_and_never_run():
     read = kept._Reader().read
     loc = {"kwargs": {"x": torch.zeros(3, 8)}}

@@ -425,11 +425,17 @@ class BackgroundCompile:
             graphs = [kept.KeptGraph(graph, self.model) for graph in data["graphs"]]
             for layer, held in data["cache"]:
                 self.layers[layer] = [(*shape, getattr(torch, dtype), torch.device(device)) for *shape, dtype, device in held]
+            self.engine.kept = kept.KeptGraphs(graphs, type(self.model).forward)
+            # One prompt, so that the weights come from their file now, as they do in a compile,
+            # and not in the first answer: for Gemma 4 E4B its first step took four times as long.
+            with torch.no_grad():
+                self._converse(torch, *_PROMPTS[0], 1)
         except Exception as error:
+            self.engine.kept = None
             self.layers.clear()
             logger.warning("the kept graphs in %s are not used, the model is compiled: %s", folder.path, error)
             return False
-        self.engine.kept, self.kept = kept.KeptGraphs(graphs, type(self.model).forward), True
+        self.kept = True
         return True
 
     def _keep(self, torch, folder):
