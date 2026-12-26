@@ -354,6 +354,7 @@ SUITES = {
     "ops/test_tail4.py": BOTH,
     "ops/test_asstrided_inplace.py": BOTH,
     "ops/test_meta_index_put.py": BOTH,
+    "ops/test_meta_inplace_arith.py": BOTH,
     "ops/test_elemstride.py": BOTH,
     "ops/test_empty_storage_slice.py": BOTH,
     "ops/test_extremum_index.py": BOTH,

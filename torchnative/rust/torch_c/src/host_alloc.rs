@@ -17,15 +17,16 @@
 //! It is the crate's allocator on Android only; elsewhere the C library already
 //! keeps such buffers.
 //!
-//! # Zeroed memory on Apple systems takes no pages until it is written
+//! # Zeroed memory on Apple systems and Linux takes no pages until it is written
 //!
 //! A `StaticCache` is zeroed for as many tokens as a session may reach, and
 //! most of it is never written (issue #586). Fresh memory from the kernel is zero
 //! without being touched, but Apple's `calloc` also serves a large request from a
 //! block freed before, and then writes every byte of it: a second session in a
 //! room of 40,000 tokens took 2.4 GB for 8 layers of cache. `Untouched` maps new
-//! pages over such a block instead. The other systems return large blocks to the
-//! kernel when they are freed.
+//! pages over such a block instead. glibc does the same for blocks of up to
+//! 32 MB: once one of them has been freed, it takes that size from its heap. There
+//! `Untouched` gives the pages back, and the next touch finds them zero.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
@@ -250,27 +251,47 @@ unsafe impl GlobalAlloc for Reusing {
 static ALLOCATOR: Reusing = Reusing::new();
 
 /// The system's allocator, but for zeroed requests of `Untouched::MIN` bytes or more.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
 pub struct Untouched;
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
 impl Untouched {
     const MIN: usize = 4 * 1024 * 1024;
-    /// The largest page of any Apple system.
-    const PAGE: usize = 16 * 1024;
+    /// The largest page of any of these systems: Linux on arm64 can have 64 KB.
+    const PAGE: usize = 64 * 1024;
+
+    /// Make whole pages of private anonymous memory zero without touching them.
+    ///
+    /// # Safety
+    /// The range must be the caller's alone, and hold nothing that is still needed.
+    unsafe fn renew(first: *mut u8, len: usize) -> bool {
+        #[cfg(target_vendor = "apple")]
+        {
+            extern "C" {
+                fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+            }
+            // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANON.
+            unsafe { mmap(first, len, 1 | 2, 0x0002 | 0x0010 | 0x1000, -1, 0) == first }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn madvise(at: *mut u8, len: usize, advice: i32) -> i32;
+            }
+            // MADV_DONTNEED. Not `mmap`, which would cut a hole into the heap `brk` grows.
+            unsafe { madvise(first, len, 4) == 0 }
+        }
+    }
 }
 
 // SAFETY: every block comes from `System` and goes back to it with its own layout.
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
 unsafe impl GlobalAlloc for Untouched {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        extern "C" {
-            fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
-        }
         if layout.size() < Self::MIN {
             return unsafe { System.alloc_zeroed(layout) };
         }
@@ -282,9 +303,8 @@ unsafe impl GlobalAlloc for Untouched {
         let (start, end) = (at as usize, at as usize + layout.size());
         let (first, last) = (start.next_multiple_of(Self::PAGE), end / Self::PAGE * Self::PAGE);
         // SAFETY: the range lies inside a block that belongs to this call alone.
-        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANON.
         unsafe {
-            if mmap(first as *mut u8, last - first, 1 | 2, 0x0002 | 0x0010 | 0x1000, -1, 0) as usize != first {
+            if !Self::renew(first as *mut u8, last - first) {
                 at.write_bytes(0, layout.size());
                 return at;
             }
@@ -303,7 +323,7 @@ unsafe impl GlobalAlloc for Untouched {
     }
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
 #[global_allocator]
 static ALLOCATOR: Untouched = Untouched;
 
@@ -419,5 +439,20 @@ mod tests {
         });
         empty_small(&a);
         a.with(|l| (0..l.len).for_each(|i| unsafe { System.dealloc(l.kept[i].at, Layout::from_size_align_unchecked(l.kept[i].size, 16)) }));
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn a_zeroed_block_is_zero_when_it_was_used_before() {
+        let layout = Layout::from_size_align(Untouched::MIN + 12_345, 64).unwrap();
+        for _ in 0..4 {
+            unsafe {
+                let at = Untouched.alloc_zeroed(layout);
+                let block = std::slice::from_raw_parts_mut(at, layout.size());
+                assert!(block.iter().all(|&b| b == 0));
+                block.fill(7);
+                Untouched.dealloc(at, layout);
+            }
+        }
     }
 }
