@@ -414,7 +414,7 @@ fn tail(bits: usize, row: &[u8], x: &[i8], from: usize) -> i32 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{tail, AT_ONCE};
+    use super::{tail, AT_ONCE, PANEL};
     use std::arch::aarch64::*;
 
     /// `acc` plus the products of four neighbours each: SDOT.
