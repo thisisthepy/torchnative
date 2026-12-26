@@ -11,7 +11,7 @@
 //! Nothing a run does is seen outside before its end, so it may decline at any step
 //! (`Ok(Err(reason))`), and the caller then issues the recorded nodes.
 
-use crate::capture::{Env, Ref};
+use crate::capture::{Env, Ref, ViewStep};
 use crate::dtype::TorchDType;
 use crate::tensor::PyTensorBase;
 use candle_core::{DType, Tensor};
@@ -37,6 +37,12 @@ pub(crate) enum Op {
     Add(Operand, Operand),
     /// Of two tensors of one shape, or of a tensor and a single value.
     Mul(Operand, Operand),
+    /// Views of a value one after another.
+    Views(Operand, Vec<ViewStep>),
+    /// The rotary embedding of a value by a cosine and a sine.
+    Rope(Operand, Operand, Operand),
+    /// A pure call made before, whose result this is.
+    Same(Ref),
 }
 
 pub(crate) struct Step {
@@ -103,7 +109,15 @@ pub(crate) fn run<'py>(
             Op::Gelu(x) => ("aten.gelu.default", read(x)?.map(|x| crate::aten::gelu_tanh(&x)).transpose()),
             Op::Add(a, b) => ("aten.add.Tensor", both(a, b)?.map(|(a, b)| crate::aten::residual_sum(&a, &b)).transpose().map(Option::flatten)),
             Op::Mul(a, b) => ("aten.mul.Tensor", both(a, b)?.map(|(a, b)| crate::aten::product(&a, &b)).transpose().map(Option::flatten)),
+            Op::Views(x, views) => ("fused.view_chain", Ok(read(x)?.and_then(|x| views.iter().try_fold(x, |x, view| crate::aten::view_step(&x, view))))),
+            Op::Rope(x, cos, sin) => match both(cos, sin)?.zip(read(x)?).map(|((cos, sin), x)| crate::aten::rope_rows(&x, &cos, &sin)) {
+                Some(Ok(out)) => ("fused.rope_f32", out.map(Some)),
+                Some(Err(why)) => return Ok(Err(why)),
+                None => ("fused.rope_f32", Ok(None)),
+            },
+            Op::Same(first) => ("same", Ok(host(&env.get(py, *first)?))),
         };
+        let out = out.map(|out| out.filter(|out| out.elem_count() > 0));
         let Some(out) = out.map_err(|e| crate::err::candle_err(name, e))? else {
             return Ok(Err(format!("node {} ({name}) has operands the run does not take", step.node)));
         };

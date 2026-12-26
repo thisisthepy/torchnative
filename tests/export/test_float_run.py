@@ -125,6 +125,42 @@ def test_what_is_read_after_a_run_is_handed_out():
             assert counters["float_runs"] >= 1, (how, counters)
 
 
+def test_heads_and_their_rotation_join_a_run():
+    """The split into heads, their norm, the rotary embedding and a pure call made twice, whose first
+    result has to live as long as the second is read."""
+    torch = _torch()
+    if torch is None:
+        return
+
+    def heads(o, angles):
+        x, n0 = o[0], o[2]
+        rows = x.shape[1]
+        out = []
+        for scale in (1.0, 2.0):
+            h = (x * n0).view(1, rows, 4, 16)
+            h = h * torch.pow(h.pow(2).mean(-1, keepdim=True) + 1e-6, -0.5) * n0[:16]
+            cos, sin = angles[0].unsqueeze(2), angles[1].unsqueeze(2)
+            h = h * cos + torch.cat((-h[..., 8:], h[..., :8]), dim=-1) * sin
+            out.append(torch.softmax(h.transpose(1, 2), -1) * scale)
+        return out
+
+    def operands(seed, rows):
+        return _operands(torch, seed, rows), [torch.rand(1, rows, 16), torch.rand(1, rows, 16)]
+
+    with torch.no_grad():
+        for rows in (1, 5):
+            o, angles = operands(1, rows)
+            torch._C._capture_begin(o + angles, in_place=True)
+            trace = torch._C._capture_end(heads(o, angles))
+            report = trace.fusion()
+            assert report["float_runs"] == 2 and report["fused_rope"] == 2 and report["same"] >= 2, report
+            o, angles = operands(2, rows)
+            have, counters = _replayed(torch, trace, o + angles)
+            _same(torch, have, heads(o, angles), f"{rows} rows")
+            assert counters["float_runs"] == 2 and counters["fused_rope"] == 2, counters
+            assert counters["same"] >= 2 and counters["fused_fallbacks"] == 0, counters
+
+
 def test_operands_a_run_does_not_take_go_to_its_steps():
     """A strided input, and grad mode; then the same trace runs whole again."""
     torch = _torch()
@@ -154,6 +190,7 @@ def _main():
     tests = [
         test_a_run_answers_as_its_steps,
         test_what_is_read_after_a_run_is_handed_out,
+        test_heads_and_their_rotation_join_a_run,
         test_operands_a_run_does_not_take_go_to_its_steps,
     ]
     return _skip.run_tests([(t.__name__, t) for t in tests], suite="test_float_run")

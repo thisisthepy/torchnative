@@ -12030,7 +12030,6 @@ pub(crate) fn view_chain(
     source: &PyTensorBase,
     steps: &[crate::capture::ViewStep],
 ) -> PyResult<Option<Py<PyAny>>> {
-    use crate::capture::ViewStep;
     if crate::tensor::grad_enabled_flag() || source.tag() != TorchDType::Float32 {
         return Ok(None);
     }
@@ -12039,18 +12038,23 @@ pub(crate) fn view_chain(
         return Ok(None);
     }
     for step in steps {
-        const OP: &str = "aten.view.default (chain)";
-        let next = match step {
-            ViewStep::Transpose(a, b) => at.transpose(*a, *b).ok(),
-            // A copy where the layout gives no view, as in `view_only_fast`.
-            ViewStep::View(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::CopyInReplay).ok(),
-            ViewStep::Reshape(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::Copy).ok(),
-            ViewStep::Contiguous => contiguous_blocked(&at).ok(),
-        };
-        let Some(next) = next else { return Ok(None) };
+        let Some(next) = view_step(&at, step) else { return Ok(None) };
         at = next;
     }
     Ok(Some(crate::tensor::promote(py, finish(py, at, TorchDType::Float32)?)?))
+}
+
+/// One step of [`view_chain`], `None` where the operator would raise.
+pub(crate) fn view_step(at: &Tensor, step: &crate::capture::ViewStep) -> Option<Tensor> {
+    use crate::capture::ViewStep;
+    const OP: &str = "aten.view.default (chain)";
+    match step {
+        ViewStep::Transpose(a, b) => at.transpose(*a, *b).ok(),
+        // A copy where the layout gives no view, as in `view_only_fast`.
+        ViewStep::View(shape) => dense_view(OP, at, &[], shape.clone(), Unviewable::CopyInReplay).ok(),
+        ViewStep::Reshape(shape) => dense_view(OP, at, &[], shape.clone(), Unviewable::Copy).ok(),
+        ViewStep::Contiguous => contiguous_blocked(at).ok(),
+    }
 }
 
 /// Attention's additive mask from the boolean one, as wide as it keeps

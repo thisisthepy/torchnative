@@ -2426,6 +2426,7 @@ pub(crate) struct ViewChain {
     pub(crate) steps: Vec<ViewStep>,
 }
 
+#[derive(Clone)]
 pub(crate) enum ViewStep {
     Transpose(usize, usize),
     /// To the shape the record has there.
@@ -3298,28 +3299,11 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
             .filter(|&i| is_mutating(&nodes[i].op) || MUTATES_WITHOUT_UNDERSCORE.contains(&nodes[i].op.as_str()))
             .collect();
         let step_of = |i: usize| -> Option<(Ref, ViewStep)> {
-            let node = &nodes[i];
-            let contiguous = node.op == "aten.contiguous.default";
+            let contiguous = nodes[i].op == "aten.contiguous.default";
             if written[i] || returned[i] || !matches!((&kinds[i], contiguous), (Kind::ViewOnly, false) | (Kind::Plain, true)) {
                 return None;
             }
-            let source = value_of(arg_at(node, 0, "self"))?;
-            let (from, to) = (trace.meta_of(source)?, trace.meta_of(Ref::Node { node: i, output: 0 })?);
-            if from.dtype != TorchDType::Float32 || !from.device.starts_with("cpu") {
-                return None;
-            }
-            let dim = |index: usize, name: &str| -> Option<usize> {
-                let (d, rank) = (int_arg(py, arg_at(node, index, name))?, from.shape.len() as i64);
-                usize::try_from(if d < 0 { d + rank } else { d }).ok().filter(|&d| d < rank as usize)
-            };
-            let step = match node.op.as_str() {
-                "aten.transpose.int" => ViewStep::Transpose(dim(1, "dim0")?, dim(2, "dim1")?),
-                "aten.view.default" | "aten._unsafe_view.default" => ViewStep::View(to.shape.clone()),
-                "aten.reshape.default" => ViewStep::Reshape(to.shape.clone()),
-                "aten.contiguous.default" if arity(node) == 1 => ViewStep::Contiguous,
-                _ => return None,
-            };
-            Some((source, step))
+            view_of(py, trace, i)
         };
         let mut taken = vec![false; n];
         let mut chains = Vec::new();
@@ -3372,7 +3356,7 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
             Err(reason) => layer_refusals.push(format!("decoder layer at node {start}: {reason}")),
         }
     }
-    let runs = if off { 0 } else { join_runs(py, trace, &consumers, &returned, &mut kinds) };
+    let runs = if off { 0 } else { join_runs(py, trace, &consumers, &returned, &mut kinds, &|r| root_written(r)) };
     // The mask of a static cache: as wide as its room, `-inf` past what it holds.
     let mut narrow_masks = 0usize;
     for at in 0..n {
@@ -3413,6 +3397,28 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
     Plan { folded, layers, runs, layer_refusals, kinds, refusals, fused, fused_silu_mul, fused_rope, fused_kv_append, folded_views, gqa_sdpa, narrow_masks, view_only, same, blhd, fast_adds, maybe_noop_to }
 }
 
+/// The view node `i` makes of a `float32` host tensor, and of which.
+fn view_of(py: Python<'_>, trace: &PyCaptureTrace, i: usize) -> Option<(Ref, ViewStep)> {
+    let node = &trace.nodes[i];
+    let source = value_of(arg_at(node, 0, "self"))?;
+    let (from, to) = (trace.meta_of(source)?, trace.meta_of(Ref::Node { node: i, output: 0 })?);
+    if from.dtype != TorchDType::Float32 || !from.device.starts_with("cpu") {
+        return None;
+    }
+    let dim = |index: usize, name: &str| -> Option<usize> {
+        let (d, rank) = (int_arg(py, arg_at(node, index, name))?, from.shape.len() as i64);
+        usize::try_from(if d < 0 { d + rank } else { d }).ok().filter(|&d| d < rank as usize)
+    };
+    let step = match node.op.as_str() {
+        "aten.transpose.int" => ViewStep::Transpose(dim(1, "dim0")?, dim(2, "dim1")?),
+        "aten.view.default" | "aten._unsafe_view.default" => ViewStep::View(to.shape.clone()),
+        "aten.reshape.default" => ViewStep::Reshape(to.shape.clone()),
+        "aten.contiguous.default" if arity(node) == 1 => ViewStep::Contiguous,
+        _ => return None,
+    };
+    Some((source, step))
+}
+
 /// The step node `at` is in a run, with where it reads from, or `None` for a node no
 /// run takes. `made` gives the step of a node of the run so far.
 fn run_step(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], returned: &[bool], kind: &Kind, at: usize, made: &dyn Fn(Ref) -> Option<usize>) -> Option<Op> {
@@ -3425,6 +3431,11 @@ fn run_step(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], re
     match kind {
         Kind::RmsNorm(norm) => return Some(Op::RmsNorm(from(norm.x)?, from(norm.weight)?, norm.eps, norm.power)),
         Kind::ResidualAdd(a, b) => return Some(Op::Add(from(*a)?, from(*b)?)),
+        Kind::Rope(rope) => return Some(Op::Rope(from(rope.x)?, from(rope.cos)?, from(rope.sin)?)),
+        Kind::ViewChain(chain) => return Some(Op::Views(from(chain.source)?, chain.steps.clone())),
+        Kind::ViewOnly if !returned[at] => return view_of(py, trace, at).and_then(|(source, step)| Some(Op::Views(from(source)?, vec![step]))),
+        // In the run itself, its first is not there yet for `env`.
+        Kind::Same(first) => return Some(Ref::Node { node: *first, output: 0 }).filter(|r| made(*r).is_none() && shape(*r).is_some()).map(Op::Same),
         Kind::Plain => {}
         _ => return None,
     }
@@ -3468,7 +3479,7 @@ fn run_step(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], re
 
 /// Makes one [`Kind::Run`] of every three or more neighbouring nodes that
 /// [`run_step`] knows, and returns how many there are.
-fn join_runs(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], returned: &[bool], kinds: &mut [Kind]) -> usize {
+fn join_runs(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], returned: &[bool], kinds: &mut [Kind], root_written: &dyn Fn(Ref) -> bool) -> usize {
     let mut runs = 0;
     // Nodes whose result another node hands on in place of its own.
     let handed: Vec<usize> = kinds
@@ -3498,7 +3509,13 @@ fn join_runs(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], r
                 };
                 run_step(py, trace, consumers, returned, &kinds[runs_at], runs_at, &made)
             };
-            let Some(step) = step else { break };
+            // A view is handed on as the values it shows: none of something written to.
+            let shown = match &step {
+                Some(Op::Views(Operand::Outside(r), _)) => root_written(*r) || root_written(Ref::Node { node: runs_at, output: 0 }),
+                Some(Op::Same(r)) => root_written(*r),
+                _ => false,
+            };
+            let Some(step) = step.filter(|_| !shown) else { break };
             steps.push((runs_at, step));
             at = runs_at + 1;
         }
@@ -3509,11 +3526,13 @@ fn join_runs(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], r
         }
         let last = at - 1;
         let reads = |op: &Op| -> Vec<usize> {
-            let (a, b) = match op {
-                Op::RmsNorm(a, b, ..) | Op::Linear(a, b) | Op::Add(a, b) | Op::Mul(a, b) => (a, Some(b)),
-                Op::Srq(a, _) | Op::Gelu(a) => (a, None),
+            let read = match op {
+                Op::RmsNorm(a, b, ..) | Op::Linear(a, b) | Op::Add(a, b) | Op::Mul(a, b) => [Some(a), Some(b), None],
+                Op::Srq(a, _) | Op::Gelu(a) | Op::Views(a, _) => [Some(a), None, None],
+                Op::Rope(a, b, c) => [Some(a), Some(b), Some(c)],
+                Op::Same(_) => [None, None, None],
             };
-            [Some(a), b].into_iter().flatten().filter_map(|from| if let Operand::Step(k) = from { Some(*k) } else { None }).collect()
+            read.into_iter().flatten().filter_map(|from| if let Operand::Step(k) = from { Some(*k) } else { None }).collect()
         };
         let mut done: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
         for k in 0..steps.len() {
@@ -4418,12 +4437,15 @@ fn note_fallback(reason: &str) {
 
 /// A run's steps are counted where they are counted when they run apart.
 fn count_step(step: &Step) {
-    let counter = match &step.op {
-        Op::RmsNorm(..) => &REPLAY_FUSED_RMS_NORM,
-        Op::Linear(..) => &REPLAY_QUANTIZED_LINEAR,
+    let (counter, by) = match &step.op {
+        Op::RmsNorm(..) => (&REPLAY_FUSED_RMS_NORM, 1),
+        Op::Linear(..) => (&REPLAY_QUANTIZED_LINEAR, 1),
+        Op::Rope(..) => (&REPLAY_FUSED_ROPE, 1),
+        Op::Views(_, views) => (&REPLAY_VIEW_ONLY, views.len() as u64),
+        Op::Same(_) => (&REPLAY_SAME, 1),
         _ => return,
     };
-    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    counter.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The steps inside one kernel in the replay's profile
@@ -4914,6 +4936,13 @@ impl PyCaptureTrace {
                 // A merged node hands on its first's results at its own place.
                 if let Kind::Same(first) = plan.kinds[index] {
                     last[first] = last[first].max(index);
+                }
+                if let Kind::Run(run) = &plan.kinds[index] {
+                    for step in &run.steps {
+                        if let Op::Same(Ref::Node { node: first, .. }) = step.op {
+                            last[first] = last[first].max(index);
+                        }
+                    }
                 }
                 if let Kind::Alias(Ref::Node { node: src, .. }) = plan.kinds[index] {
                     last[src] = last[src].max(index);
