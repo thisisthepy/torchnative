@@ -143,7 +143,7 @@ def test_a_file_that_does_not_hold_ends_in_a_compile():
             "code in a condition": lambda: _rewrite(
                 path, lambda d: d["graphs"][0]["conditions"].append("__import__('os').getpid() > 0")),
             "a class that is no answer": lambda: _rewrite(
-                path, lambda d: d["graphs"][0].update(answer=["model output", "subprocess", "Popen", {}])),
+                path, lambda d: d["graphs"][0].update(answer=["class", "subprocess", "Popen", {}])),
         }
         for what, change in changes.items():
             change()

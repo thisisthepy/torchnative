@@ -319,19 +319,30 @@ def _pack_answer(value, cache, args, outs):
     kind = type(value)
     if kind in (tuple, list):
         return [kind.__name__, *map(pack, value)]
-    if isinstance(value, ModelOutput) and kind.__module__.startswith("transformers."):
-        if getattr(importlib.import_module(kind.__module__), kind.__qualname__, None) is not kind:
+    if kind is dict and all(type(k) is str for k in value):
+        return ["dict", {k: pack(v) for k, v in value.items()}]
+    if isinstance(value, ModelOutput) or (
+            isinstance(value, collections.UserDict) and vars(value).keys() == {"data"} and all(type(k) is str for k in value)):
+        if _class(kind.__module__, kind.__qualname__) is not kind:
             raise NotKept(f"no class {kind.__qualname__} in {kind.__module__}")
-        return ["model output", kind.__module__, kind.__qualname__, {k: pack(v) for k, v in value.items()}]
-    if kind in (dict, collections.UserDict) and all(type(k) is str for k in value):
-        return ["dict" if kind is dict else "user dict", {k: pack(v) for k, v in value.items()}]
+        return ["class", kind.__module__, kind.__qualname__, {k: pack(v) for k, v in value.items()}]
     raise NotKept(f"the answer holds a {kind.__qualname__}")
+
+
+def _class(module, name):
+    """A class by name that may be an answer or a part of one: transformers' outputs, and dicts that are `UserDict`s."""
+    from transformers.utils import ModelOutput
+
+    kind = None
+    if module == "collections" or module.startswith("transformers."):
+        kind = getattr(importlib.import_module(module), name, None)
+    if not (isinstance(kind, type) and issubclass(kind, (ModelOutput, collections.UserDict))):
+        raise NotKept(f"{module}.{name} is no answer of a model")
+    return kind
 
 
 def _read_answer(data):
     """The other way: a function of the cache, the inputs and the outputs."""
-    from transformers.utils import ModelOutput
-
     word, *rest = data
     if word == "cache":
         return lambda cache, args, outs: cache
@@ -344,16 +355,14 @@ def _read_answer(data):
     if word in ("tuple", "list"):
         kind, parts = {"tuple": tuple, "list": list}[word], [_read_answer(d) for d in rest]
         return lambda cache, args, outs: kind([p(cache, args, outs) for p in parts])
-    if word not in ("dict", "user dict", "model output"):
+    if word not in ("dict", "class"):
         raise NotKept(f"an answer of {word!r}")
     parts = {k: _read_answer(d) for k, d in rest[-1].items()}
-    if word != "model output":
-        holds = dict if word == "dict" else collections.UserDict
-        return lambda cache, args, outs: holds({k: p(cache, args, outs) for k, p in parts.items()})
-    module, name, _ = rest
-    kind = getattr(importlib.import_module(module), name) if module.startswith("transformers.") else None
-    if not (isinstance(kind, type) and issubclass(kind, ModelOutput)):
-        raise NotKept(f"{module}.{name} is no answer of a model")
+    if word == "dict":
+        return lambda cache, args, outs: {k: p(cache, args, outs) for k, p in parts.items()}
+    kind = _class(*rest[:2])
+    if issubclass(kind, collections.UserDict):
+        return lambda cache, args, outs: kind({k: p(cache, args, outs) for k, p in parts.items()})
     return lambda cache, args, outs: kind(**{k: p(cache, args, outs) for k, p in parts.items()})
 
 
