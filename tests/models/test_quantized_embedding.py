@@ -72,10 +72,11 @@ def test_a_table_left_in_its_file_answers_like_one_in_memory():
             for ids in (torch.tensor([[258, 0, 5], [5, 2, 7]]), torch.arange(259), torch.tensor(3)):
                 assert torch.equal(torch._C._quantized_embedding(ids, mapped), torch._C._quantized_embedding(ids, blocks)), fmt
             assert torch.equal(torch._C._dequantize(mapped), torch._C._dequantize(blocks))
-            x = torch.randn(3, 256)
-            # In memory the blocks lie in groups of four rows, whose kernel adds in another order.
-            got, want = (torch._C._quantized_linear(x, q, None) for q in (mapped, blocks))
-            assert torch.allclose(got, want, rtol=0, atol=1e-6 * want.abs().max().item()), fmt
+            for rows in (1, 3, 4, 13, 40):
+                x = torch.randn(rows, 256)
+                for x in (x, (x * 40).clamp(-128, 127).to(torch.int8)):
+                    got, want = (torch._C._quantized_linear(x, q, None) for q in (mapped, blocks))
+                    assert torch.equal(got, want), (fmt, rows, x.dtype)
             assert mapped.shape == blocks.shape and torch._C._quantized_nbytes(mapped) == torch._C._quantized_nbytes(blocks)
         _raises(ValueError, lambda: torch._C._quantized_mapped(path, 8192, (259, 256), "q6_k"), "past the end")
         _raises(ValueError, lambda: torch._C._quantized_mapped(path, 0, (4, 100), "q6_k"), "per block")
