@@ -3310,7 +3310,7 @@ index b5dd582..a60cf84 100644
  #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
  pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
 diff --git a/src/quantized/mod.rs b/src/quantized/mod.rs
-index dc1cea8..b106312 100644
+index dc1cea8..5f1a296 100644
 --- a/src/quantized/mod.rs
 +++ b/src/quantized/mod.rs
 @@ -11,6 +11,9 @@ mod dummy_metal;
@@ -3347,10 +3347,18 @@ index dc1cea8..b106312 100644
  
  fn as_t_slice<T>(data: &[u8]) -> &[T] {
      let size = std::mem::size_of::<T>();
-@@ -56,6 +76,23 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
+@@ -56,6 +76,31 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
      unsafe { std::slice::from_raw_parts(ptr as *const T, data.len() / size) }
  }
  
++/// The switch of `neon::WAY`, for measuring: the value until now.
++pub fn ask_ahead(_way: usize) -> usize {
++    #[cfg(target_arch = "aarch64")]
++    return neon::WAY.swap(_way, std::sync::atomic::Ordering::Relaxed);
++    #[cfg(not(target_arch = "aarch64"))]
++    0
++}
++
 +/// What multiplies several activation rows by a Q4_0 or Q8_0 CPU weight:
 +/// `smmla`, `sdot`, or `ggml` for the one-row kernels below (torchnative,
 +/// issue #541). For a test to say which one it tested.
@@ -3371,7 +3379,7 @@ index dc1cea8..b106312 100644
  pub struct QTensor {
      storage: QStorage,
      shape: Shape,
-@@ -240,12 +277,7 @@ impl QStorage {
+@@ -240,12 +285,7 @@ impl QStorage {
  
      fn data(&self) -> Result<Cow<'_, [u8]>> {
          match self {
@@ -3385,7 +3393,7 @@ index dc1cea8..b106312 100644
              QStorage::Cuda(storage) => Ok(Cow::from(storage.data()?)),
              QStorage::Metal(storage) => Ok(Cow::from(storage.data()?)),
          }
-@@ -426,10 +458,29 @@ pub trait QuantizedType: Send + Sync {
+@@ -426,10 +466,29 @@ pub trait QuantizedType: Send + Sync {
      fn dtype(&self) -> GgmlDType;
      fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()>;
      fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()>;
@@ -3416,7 +3424,7 @@ index dc1cea8..b106312 100644
      fn block_size(&self) -> usize;
      #[allow(clippy::wrong_self_convention)]
      fn from_float(&mut self, xs: &[f32]);
-@@ -445,6 +496,12 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
+@@ -445,6 +504,12 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
      fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()> {
          k_quants::matmul_f16(mkn, lhs, self.as_slice(), dst)
      }
@@ -3429,7 +3437,7 @@ index dc1cea8..b106312 100644
  
      fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage> {
          if !hidden.is_multiple_of(T::BLCK_SIZE) {
-@@ -504,8 +561,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
+@@ -504,8 +569,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
          self.len() * std::mem::size_of::<T>()
      }
  
@@ -3449,7 +3457,7 @@ index dc1cea8..b106312 100644
      }
  }
  
-@@ -534,7 +600,7 @@ impl QTensor {
+@@ -534,7 +608,7 @@ impl QTensor {
          let shape = shape.into();
          check_shape(&shape, storage.block_size())?;
          Ok(Self {
@@ -3458,7 +3466,7 @@ index dc1cea8..b106312 100644
              shape,
              repacked_qs: OnceLock::new(),
          })
-@@ -555,7 +621,7 @@ impl QTensor {
+@@ -555,7 +629,7 @@ impl QTensor {
          let mut storage = src.device().qzeros(elem_count, dtype)?;
          storage.quantize(&src.storage())?;
          Ok(Self {
@@ -3467,7 +3475,7 @@ index dc1cea8..b106312 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -591,7 +657,7 @@ impl QTensor {
+@@ -591,7 +665,7 @@ impl QTensor {
          let mut storage = src.device().qzeros(elem_count, dtype)?;
          storage.quantize_imatrix(&src.storage(), imatrix_weights, n_per_row)?;
          Ok(Self {
@@ -3476,7 +3484,7 @@ index dc1cea8..b106312 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -635,7 +701,7 @@ impl QTensor {
+@@ -635,7 +709,7 @@ impl QTensor {
          let mut storage = dev.qzeros(elem_count, dtype)?;
          storage.quantize_imatrix_onto(&src.storage(), imatrix_weights, n_per_row)?;
          Ok(Self {
@@ -3485,7 +3493,7 @@ index dc1cea8..b106312 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -664,7 +730,7 @@ impl QTensor {
+@@ -664,7 +738,7 @@ impl QTensor {
          let mut storage = dev.qzeros(elem_count, dtype)?;
          storage.quantize_onto(&src.storage())?;
          Ok(Self {
@@ -3494,7 +3502,7 @@ index dc1cea8..b106312 100644
              shape: shape.clone(),
              repacked_qs: OnceLock::new(),
          })
-@@ -692,6 +758,41 @@ impl QTensor {
+@@ -692,6 +766,41 @@ impl QTensor {
          crate::tensor::from_storage(storage, self.shape.clone(), none, false).to_device(device)
      }
  
@@ -3536,7 +3544,7 @@ index dc1cea8..b106312 100644
      pub fn dequantize_f16(&self, device: &Device) -> Result<Tensor> {
          // In the CUDA case, we have a specialized kernel as this can be useful for volta
          // architectures. https://github.com/huggingface/candle/issues/2136
-@@ -896,6 +997,67 @@ impl QMatMul {
+@@ -896,6 +1005,67 @@ impl QMatMul {
      }
  }
  
@@ -3604,7 +3612,7 @@ index dc1cea8..b106312 100644
  impl crate::CustomOp1 for QTensor {
      fn name(&self) -> &'static str {
          "qmatmul"
-@@ -944,7 +1106,7 @@ impl crate::CustomOp1 for QTensor {
+@@ -944,7 +1114,7 @@ impl crate::CustomOp1 for QTensor {
                      let repacked = self.repacked_qs.get_or_init(|| {
                          let blocks = unsafe {
                              std::slice::from_raw_parts(
@@ -3614,7 +3622,7 @@ index dc1cea8..b106312 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..1b5a512 100644
+index 0756103..649624b 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
 @@ -1,3 +1,5 @@
@@ -3623,7 +3631,7 @@ index 0756103..1b5a512 100644
  #[cfg(target_feature = "dotprod")]
  use super::k_quants::BlockQ4Kx8;
  use super::k_quants::{
-@@ -196,6 +198,814 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
+@@ -196,6 +198,832 @@ pub(crate) fn vec_dot_q8_0_q8_0(n: usize, xs: &[BlockQ8_0], ys: &[BlockQ8_0]) ->
      }
  }
  
@@ -4218,6 +4226,15 @@ index 0756103..1b5a512 100644
 +/// a file prefetch. Such a kernel reads four short rows side by side and then
 +/// jumps to the next four, where a core's own prefetching starts anew.
 +const GROUPS_AHEAD: usize = 1;
++/// For measuring: 0 a few blocks on in each row only; and the next four rows too,
++/// 1 at each block, 2 once for each line, 3 once for each line and into the second
++/// cache only; 4 as 2 without the few blocks on.
++pub static WAY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++#[inline(always)]
++unsafe fn prefetch2(x: *const u8) {
++    core::arch::asm!("prfm pldl2keep, [{x}]", x = in(reg) x, options(nostack, readonly, preserves_flags));
++}
 +
 +/// One activation row against four rows of GGML blocks (issue #608): each weight
 +/// row's own `sdot`, joined at the end of a block. The block sums and the float
@@ -4232,12 +4249,14 @@ index 0756103..1b5a512 100644
 +    let bytes = group_bytes::<NIBBLES>();
 +    assert_eq!(group.len() * COPIES, ys.len() * bytes);
 +    let stride = group.len() / 4;
++    let way = WAY.load(std::sync::atomic::Ordering::Relaxed);
 +    let mut out = [0f32; 4];
 +    // SAFETY: as in `pack_group`; prefetches may leave the group.
 +    unsafe {
 +        let mut sum = vdupq_n_f32(0.0);
 +        for (b, y) in ys.chunks_exact(COPIES).enumerate() {
 +            let x = group.as_ptr().add(b * bytes / 4);
++            let line = b % if NIBBLES { 3 } else { 2 } == 0;
 +            let (x0, x1, x2, x3) = (x, x.add(stride), x.add(2 * stride), x.add(3 * stride));
 +            let (yl, yh) = if COPIES == 2 {
 +                let at = |i: usize| {
@@ -4254,8 +4273,15 @@ index 0756103..1b5a512 100644
 +                )
 +            };
 +            let dot = |x: *const u8| {
-+                prefetch(x.wrapping_add(256));
-+                prefetch(x.wrapping_add(4 * GROUPS_AHEAD * stride));
++                if way != 4 {
++                    prefetch(x.wrapping_add(256));
++                }
++                let next = x.wrapping_add(4 * GROUPS_AHEAD * stride);
++                if way == 1 || (line && (way == 2 || way == 4)) {
++                    prefetch(next);
++                } else if line && way == 3 {
++                    prefetch2(next);
++                }
 +                let (low, high) = if NIBBLES {
 +                    // The stored `v + 8` becomes `16 v`, as `load_words` leaves it.
 +                    let v = veorq_s8(vld1q_s8(x.add(2) as *const i8), vdupq_n_s8(0x88u8 as i8));
@@ -4438,7 +4464,15 @@ index 0756103..1b5a512 100644
  #[inline(always)]
  pub(crate) fn vec_dot_4_q8_0_q8_0(
      n: usize,
-@@ -430,6 +1240,13 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+@@ -413,6 +1241,7 @@ pub(crate) fn vec_dot_4_q6k_q8k(
+         "vec_dot_4_q6k_q8k: {n} is not divisible by {QK_K}"
+     );
+ 
++    let way = WAY.load(std::sync::atomic::Ordering::Relaxed);
+     let mut sum0 = 0f32;
+     let mut sum1 = 0f32;
+     let mut sum2 = 0f32;
+@@ -430,6 +1259,17 @@ pub(crate) fn vec_dot_4_q6k_q8k(
              .zip(ys.iter())
          {
              let yd = y.d;
@@ -4446,7 +4480,11 @@ index 0756103..1b5a512 100644
 +                // All 210 bytes of the block at the same place of the next rows.
 +                let next = (x as *const BlockQ6K).wrapping_add(4 * GROUPS_AHEAD * xs0.len()) as *const u8;
 +                for line in 0..4 {
-+                    prefetch(next.wrapping_add(64 * line));
++                    match way {
++                        0 => {}
++                        3 => prefetch2(next.wrapping_add(64 * line)),
++                        _ => prefetch(next.wrapping_add(64 * line)),
++                    }
 +                }
 +            }
  
