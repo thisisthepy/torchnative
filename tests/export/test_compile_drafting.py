@@ -158,6 +158,21 @@ def test_a_drafter_that_reads_the_models_keys():
     assert seen and all(seen), "the drafter saw a key of a token that was not accepted"
 
 
+def test_each_graph_is_compiled_once():
+    """Plain calls take three graphs (`test_background_compile`), and a drafter four: a prompt, a prompt that
+    goes on in a cache, one token, and the tokens of a check. It was up to eleven, and a call that Dynamo
+    could not take whole (#611). The masks of Gemma 4 are one for each kind of layer."""
+    pair = _gemma()
+    model, drafter = pair if pair else (_llama(0), _llama(1, layers=1))
+    fast, engine = _compiled(model, _drafting(drafter, 3))
+    assert engine.stats["translate"] == 7 and engine.stats["resume_wrapped"] == 0, engine.stats
+    assert not engine.dynamic_refusals and engine.stats.get("missed", 0) == 0, engine.stats
+    want = _ask(model, _ids())
+    assert torch.equal(_ask(fast, _ids(), assistant_model=_drafting(drafter, 3), past_key_values=static_cache(model.config, 512)), want)
+    assert engine.stats["translate"] == 7 and engine.stats.get("missed", 0) == 0, engine.stats
+    fast.torchnative_compile["background"].stop()
+
+
 def test_a_cache_that_holds_a_part_of_the_prompt_is_read_on():
     model, drafter = _llama(0), _drafting(_llama(1, layers=1), 3)
     ids = _ids()

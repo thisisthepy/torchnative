@@ -382,8 +382,9 @@ def replay_stats(reset=False):
 _REPLAY_INT_RECORDS = 16
 
 #: Records made from the blend of two (`CaptureTrace.blend`) one graph keeps,
-#: the oldest dropped first: each is a few milliseconds to make again.
-_REPLAY_BLENDED = 64
+#: the oldest dropped first: each is a few milliseconds to make again, and about
+#: 2 MB for a model of 42 layers. In a chat nearly every prompt has a new length.
+_REPLAY_BLENDED = 16
 
 
 def _fit(a, b, n_a, n_b, n):
@@ -409,7 +410,23 @@ class _Record:
         return tuple(out) if self.many else out[0]
 
 
-def _replay_backend(gm, example_inputs):
+#: While `seen` is a list, each graph that runs in this thread adds its state, the places its
+#: inputs come from, its inputs and its outputs (`kept.Keeping`).
+_runs = threading.local()
+
+
+def _places(gm):
+    """Where Dynamo takes each input of a graph from, in its own words; None for one it does not say."""
+    found = []
+    for node in gm.graph.nodes if hasattr(gm, "graph") else ():
+        if node.op == "placeholder":
+            source = getattr(node.meta.get("grapharg"), "source", None)
+            name = getattr(source, "name", None)
+            found.append(name() if callable(name) else name)
+    return found
+
+
+def _replay_backend(gm, example_inputs, state=None):
     """Run the captured graph from Rust, with no Python between its operators.
 
     The first call runs the graph as `backend="eager"` does, with the shim's
@@ -442,14 +459,18 @@ def _replay_backend(gm, example_inputs):
     new combination replays a blend and records nothing. Any difference the
     blend cannot fit leaves the graph on one record per combination, and the
     reason is kept.
+
+    With `state`, the records are there already and `gm` is None: only `held` of the
+    result is of use then, which finds the record for a combination of integers.
     """
     import torch
 
     C = torch._C
+    places = _places(gm)
     # One record per combination of integer graph inputs: `()` for a graph whose
     # inputs are all tensors, which is the only key such a graph ever has.
-    state = {"records": {}, "refused": None, "plain": None, "full": False,
-             "blend": None, "blend_refused": None, "blended": {}, "edges": {}}
+    state = state or {"records": {}, "refused": None, "plain": None, "full": False,
+                      "blend": None, "blend_refused": None, "blended": {}, "edges": {}}
 
     def parts(held):
         return (held.trace, held.many, held.numbers, held.width) if type(held) is _Record else (held[0], held[1], {}, None)
@@ -558,6 +579,20 @@ def _replay_backend(gm, example_inputs):
         _REPLAY_STATS["refused"] += 1
         _REPLAY_STATS["reasons"].append(reason)
 
+    def held_for(key):
+        """The record for a combination of integers: made at it, or from the blend. None without either."""
+        held = state["records"].get(key)
+        if held is None and state["blend"] is not None:
+            held = state["blended"].get(key)
+            if held is None:
+                held = from_blend(key)
+                if held is not None:
+                    if len(state["blended"]) >= _REPLAY_BLENDED:
+                        state["blended"].pop(next(iter(state["blended"])))
+                    state["blended"][key] = held
+                    _REPLAY_STATS["blended"] += 1
+        return held
+
     def run(*args):
         plain = state["plain"]
         if plain is not None:
@@ -581,28 +616,13 @@ def _replay_backend(gm, example_inputs):
             key = tuple((i, a) for i, a in enumerate(args) if type(a) is int)
             tensors = tuple(a for a in args if type(a) is not int)
         if key or state["records"]:
-            held = state["records"].get(key)
+            held = held_for(key)
             if held is not None:
                 _REPLAY_STATS["replayed"] += 1
                 if type(held) is _Record:
                     return held.replay(tensors)
                 out = held[0].replay(tensors)
                 return tuple(out) if held[1] else out[0]
-            if state["blend"] is not None:
-                held = state["blended"].get(key)
-                if held is None:
-                    held = from_blend(key)
-                    if held is not None:
-                        if len(state["blended"]) >= _REPLAY_BLENDED:
-                            state["blended"].pop(next(iter(state["blended"])))
-                        state["blended"][key] = held
-                        _REPLAY_STATS["blended"] += 1
-                if held is not None:
-                    _REPLAY_STATS["replayed"] += 1
-                    if type(held) is _Record:
-                        return held.replay(tensors)
-                    out = held[0].replay(tensors)
-                    return tuple(out) if held[1] else out[0]
             if len(state["records"]) >= _REPLAY_INT_RECORDS:
                 if not state["full"]:
                     state["full"] = True
@@ -652,7 +672,15 @@ def _replay_backend(gm, example_inputs):
         _REPLAY_STATS["captured"] += 1
         return out
 
-    return run
+    def watched(*args):
+        out = run(*args)
+        seen = getattr(_runs, "seen", None)
+        if seen is not None:
+            seen.append((state, places, args, tuple(out) if isinstance(out, (tuple, list)) else (out,)))
+        return out
+
+    watched.held = held_for
+    return watched
 
 
 #: Backend names that torchnative cannot honour, with the reason (#274). Each
@@ -873,6 +901,11 @@ class Engine:
         # as it is (`in_background`). None: every thread translates.
         self.translator = None
         self.gate = None  # `background._GiveWay` while a thread compiles
+        # While set, frames of the translating thread run as they are and only show it
+        # their code, closure and locals (`background._note_sizes`).
+        self.watching = None
+        # Graphs read from a file, which are asked first, and what writes them (`kept`).
+        self.kept = self.keeping = None
         self.debug = False
 
         _all_engines.append(self)
@@ -984,6 +1017,11 @@ class Engine:
 
         self.known.add(code)  # entered through the engine: never trampoline it
         loc = self._locals(fn, args, kwargs)
+        if self.kept is not None:
+            answer = self.kept(fn, loc)
+            if answer is not None:
+                self.stats["hit"] += 1
+                return answer[0]
         ents = self.entries.get(code, ())
 
         for at, entry in enumerate(tuple(ents)):  # another thread may add one or change the order
@@ -1002,10 +1040,16 @@ class Engine:
                         if entry in ents:
                             ents.remove(entry)
                             ents.insert(0, entry)
+                if self.keeping is not None:
+                    return self.keeping(gm, newfn, args, kwargs, loc)
                 return newfn(*args, **kwargs)
 
         if self.translator is not None and self.translator != threading.get_ident():
             self.stats["missed"] = self.stats.get("missed", 0) + 1
+            return fn(*args, **kwargs)
+
+        if self.watching is not None:
+            self.watching(code, fn.__closure__, loc)
             return fn(*args, **kwargs)
 
         if code in self.skip_codes:
