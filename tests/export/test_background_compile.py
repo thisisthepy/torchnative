@@ -8,12 +8,15 @@ not foresee.
 import contextlib
 import gc
 import os
+import pathlib
 import sys
 import threading
 import time
 import weakref
 
 os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+_REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "tests" / "_support")]
 
 import torch
 

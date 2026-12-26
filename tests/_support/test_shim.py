@@ -26784,7 +26784,7 @@ def test_mps_is_refused_by_name_where_it_is_not_compiled_in():
 
 _MPS_READBACK_MARKERS = re.compile(r"\.to_vec[0-3]|\.to_scalar|\.to_cpu\(")
 
-# Six helpers that move a dispatched tensor's bytes to the host.
+# Seven helpers that move a dispatched tensor's bytes to the host.
 #
 # **This is no longer what the derivation follows** -- it follows the call
 # graph (`_ops_that_reach_the_host`), because a fixed set of names could only
@@ -26792,9 +26792,10 @@ _MPS_READBACK_MARKERS = re.compile(r"\.to_vec[0-3]|\.to_scalar|\.to_cpu\(")
 # cells were sitting in the ones nobody had. It is kept because
 # `test_mpsattn.py` and `test_mpsfwd.py` use it as a *named* spot-check on the
 # four kernels they moved onto the device: a readback reappearing in one of
-# those by any of these six names is worth a message that says which name.
+# those by any of these names is worth a message that says which name.
 _MPS_READBACK_HELPERS = (
     "read_flat",
+    "read_stored",  # `read_flat` without the widening, for `sort`, `topk` and `scatter` (#505)
     "side_from_tensor",
     "mask_to_indices",
     "nan_along_dim",
@@ -27263,7 +27264,7 @@ def test_every_host_readback_in_aten_is_classified():
 
     So this asserts the stronger thing: every function in `aten.rs` that moves
     device bytes to the host is one of three known kinds -- a kernel already
-    refused, one of the six readback helpers, or a named exemption with a
+    refused, one of the readback helpers, or a named exemption with a
     reason. A new one is none of those and fails here, which forces it to be
     classified by a person before the suite goes green.
     """

@@ -10,6 +10,7 @@ settled nothing and walks everything.
 import gc
 import json
 import os
+import pathlib
 import random
 import subprocess
 import sys
@@ -18,6 +19,9 @@ import weakref
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "_support"))
+# The vendored tree, whatever torch the interpreter has beside it.
+_REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+sys.path.insert(0, str(_REPO_ROOT / "torchnative" / "python"))
 
 # The operation codes of `_dynamo_guards._plan_ops`.
 TYPE, IS, IS_NONE, IS_TRUE, SAME, HAS, DISTINCT, LEAF = 0, 1, 2, 4, 6, 7, 10, 11
