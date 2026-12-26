@@ -18,7 +18,7 @@ sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "te
 import torch
 import _skip
 from _memory import charged
-from torchnative.compile import attach_to_module
+from torchnative.compile import attach_to_module, in_background, static_cache
 from torchnative.quant import QuantizedEmbedding, QuantizedLinear, quantize_, storage_bytes
 from transformers import LlamaConfig, LlamaForCausalLM
 from transformers.cache_utils import StaticCache
@@ -168,6 +168,44 @@ def test_a_checkpoint_with_a_tied_head_loads_as_one_table():
         # Without the empty list the output layer is left alone, as before.
         default = LlamaForCausalLM.from_pretrained(home, dtype=torch.float32, quantization_config=TorchnativeConfig(format="q8_0")).eval()
         assert default.lm_head.weight is default.get_input_embeddings().weight
+
+
+def test_a_buffer_beside_the_table_is_still_initialised():
+    """Gemma's `embed_scale` is in no checkpoint: transformers sets it, and left at 0 it makes every row 0."""
+    from safetensors.torch import save_file
+    from torchnative.quant import TorchnativeConfig
+    try:
+        from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+    except ImportError:
+        _skip.skip("this transformers has no Gemma 4")
+        return
+    config = Gemma4TextConfig(
+        vocab_size=96, vocab_size_per_layer_input=96, hidden_size=64, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=32, hidden_size_per_layer_input=32,
+        layer_types=["sliding_attention", "full_attention"], pad_token_id=0, tie_word_embeddings=True,
+    )
+    ids = torch.tensor([[1, 2, 95, 7]])
+    with tempfile.TemporaryDirectory() as home, torch.no_grad():
+        torch.manual_seed(5)
+        made = Gemma4ForCausalLM(config).eval()
+        made.config.save_pretrained(home)
+        save_file({k: v.contiguous() for k, v in made.state_dict().items() if k != "lm_head.weight"},
+                  os.path.join(home, "model.safetensors"), metadata={"format": "pt"})
+        got = Gemma4ForCausalLM.from_pretrained(
+            home, dtype=torch.float32, quantization_config=TorchnativeConfig(format="q8_0", modules_to_not_convert=[])).eval()
+        table = got.get_input_embeddings()
+        assert isinstance(table, QuantizedEmbedding) and table.embed_scale.item() == made.get_input_embeddings().embed_scale.item() == 8
+        assert torch.equal(table(ids), torch._C._dequantize(table.qweight)[ids] * 8)
+        # Its forward asks the table for its dtype, which must not break the graph.
+        quick = in_background(got)
+        background = quick.torchnative_compile["background"]
+        assert background.wait(120), background.error
+        stats = background.engine.stats
+        made, missed = stats["translate"], stats.get("missed", 0)
+        ask = lambda m, cache: m.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=6,
+                                          min_new_tokens=6, do_sample=False, pad_token_id=0)
+        assert torch.equal(ask(quick, static_cache(got.config, 64)), ask(got, static_cache(got.config, 64)))
+        assert (stats["translate"], stats.get("missed", 0), stats["resume_wrapped"]) == (made, missed, 0), stats
 
 
 def test_a_moved_model_reads_its_rows_on_the_cpu():

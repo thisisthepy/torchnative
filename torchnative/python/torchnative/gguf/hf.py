@@ -223,6 +223,27 @@ def _llama_permute_heads(gguf_name, config):
     return None
 
 
+# What the file says of a model and upstream's config mapping (transformers 5.23)
+# leaves at its default. Without the first, Gemma 4's layers that use the keys and
+# values of an earlier one get random projections of their own.
+_CONFIG_FROM_METADATA = {
+    "gemma4": {
+        "attention.shared_kv_layers": "num_kv_shared_layers",
+        "final_logit_softcapping": "final_logit_softcapping",
+        "embedding_length_per_layer_input": "hidden_size_per_layer_input",
+    },
+}
+
+
+def _complete_config(config, metadata, given=()):
+    """Set on `config` what `_CONFIG_FROM_METADATA` names, except what the caller has `given`."""
+    arch = metadata.get("general.architecture")
+    for key, name in _CONFIG_FROM_METADATA.get(arch, {}).items():
+        value = metadata.get(f"{arch}.{key}")
+        if value is not None and name not in given:
+            setattr(config, name, value)
+
+
 def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_to_not_convert=None):
     """`({hf name: float32 tensor or _GGUFBlockCarrier}, GGUFLoadReport)` for `model_class(config)`.
 
@@ -276,7 +297,10 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
     state_dict = {}
     hf_to_gguf = {}
     for gguf_name, info in f.tensors.items():
-        hf_name = mapping.get(gguf_name)
+        # Upstream's table repeats the suffix of the transformers name, and a bare
+        # buffer has none: Gemma 4's `layer_scalar` is stored as
+        # `blk.0.layer_output_scale.weight`, and would silently stay 1.
+        hf_name = mapping.get(gguf_name, mapping.get(gguf_name.removesuffix(".weight")))
         if hf_name is None:
             # Upstream drops these too (`if name not in tensor_key_mapping:
             # continue`); recording them is the difference.
@@ -333,7 +357,9 @@ def from_pretrained(auto_cls, pretrained_model_name_or_path, *model_args, **kwar
     source, gguf_name, path = _resolve(pretrained_model_name_or_path, gguf_file, hub_kwargs)
 
     config = kwargs.pop("config", None)
-    if not isinstance(config, PreTrainedConfig):
+    from_file = not isinstance(config, PreTrainedConfig)
+    given = set(kwargs)
+    if from_file:
         # Mirrors auto_factory.py: `dtype="auto"` is meaningless to a config,
         # and the remaining kwargs are offered to the config first, exactly as
         # upstream offers them, so `num_hidden_layers=2` and friends still work.
@@ -358,6 +384,8 @@ def from_pretrained(auto_cls, pretrained_model_name_or_path, *model_args, **kwar
     # gives the reasons) and still applies when that config is passed.
     not_convert = qcfg.modules_to_not_convert if _is_torchnative_quant_config(qcfg) else []
     with GGUFFile(path) as f:
+        if from_file:
+            _complete_config(config, f.metadata, given)
         state_dict, report = state_dict_from_gguf(
             f, model_class, config, keep_blocks=keep_blocks, modules_to_not_convert=not_convert
         )
