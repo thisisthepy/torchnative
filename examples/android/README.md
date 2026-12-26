@@ -9,7 +9,7 @@ checked against upstream torch's, recorded on a host in
 Status: the APK builds from source and agrees with upstream on the Galaxy Z Flip4, on `cpu` and on
 `npu` (2026-12-12, below). `npu` is ExecuTorch's XNNPACK delegate there, which runs on the CPU; the
 Hexagon NPU through QNN has not been run in this example, and neither has the Galaxy Tab S9 Ultra.
-python-multiplatform 3.15.0 and the toolchain plugin 1.0.0 come from mavenLocal only, since nothing
+python-multiplatform 3.15.0-1 and the toolchain plugin 1.0.1 come from mavenLocal only, since nothing
 is published to Maven Central (owner, 2026-12-11; #437).
 
 ## Hardware

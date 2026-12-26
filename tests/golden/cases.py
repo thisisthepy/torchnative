@@ -28706,6 +28706,37 @@ def bitwise_xor_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
     return cases
 
 
+def rshift_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
+    """`aten.__rshift__.Scalar` -- how transformers' Gemma quantizer unpacks 4 and 2-bit weights from `uint8`."""
+    op = "aten.__rshift__.Scalar"
+    cases: list[Case] = []
+    for dtype_name in _BITWISE_INT_DTYPES:
+        values = [200, 255, 7, 0] if dtype_name == "uint8" else [100, -100, -1, 0]
+        for shift in (0, 1, 4, 7, 8, 63, 64, -1):
+            t_t, t_c = pair_from_flat(torch_module, c_module, values, (2, 2), dtype_name)
+            cases.append(
+                Case(
+                    name=f"__rshift__.Scalar(dtype={dtype_name}, other={shift})",
+                    op=op,
+                    run_torch=lambda t_t=t_t, shift=shift: torch_call(t_t, shift),
+                    run_c=lambda t_c=t_c, shift=shift: c_module._aten_dispatch(op, t_c, shift),
+                    note="keeps the dtype and the sign; too large a shift leaves 0 or -1",
+                )
+            )
+    f_t, f_c = pair_from_flat(torch_module, c_module, [1.0, 2.0], (2,), "float32")
+    cases.append(
+        Case(
+            name="__rshift__.Scalar(float32 refused by both)",
+            op=op,
+            run_torch=lambda: torch_call(f_t, 1),
+            run_c=lambda: c_module._aten_dispatch(op, f_c, 1),
+            expect="both_error",
+            note='"rshift_cpu" not implemented for \'Float\'',
+        )
+    )
+    return cases
+
+
 def erfinv_default_cases(torch_module, c_module, torch_call) -> list[Case]:
     """`aten.erfinv.default` -- `gemma3n_text`'s wall, reached through the
     VENDORED `torch/distributions/normal.py::icdf`, not through a model file.
@@ -31853,6 +31884,7 @@ CASE_BUILDERS: dict[str, Callable[[Any, Any, Callable], list[Case]]] = {
     # three bindings over bodies that already existed.
     "aten.bitwise_xor.Tensor": bitwise_xor_tensor_cases,
     "aten.bitwise_xor.Scalar": bitwise_xor_scalar_cases,
+    "aten.__rshift__.Scalar": rshift_scalar_cases,
     "aten.erfinv.default": erfinv_default_cases,
     "aten.index_add.default": index_add_default_cases,
     "aten.scatter_reduce.two": scatter_reduce_two_cases,

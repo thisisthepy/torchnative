@@ -153,6 +153,7 @@ def lstm_args():
 
 # packet -> [(label, () -> (args, kwargs))]. Each call is valid upstream.
 CALLS = {
+    "__rshift__": [("number", lambda: ((i(), 1), {}))],
     "_unsafe_index": [("list", lambda: ((t(), [i()]), {})),
                       ("none_first", lambda: ((t(), [None, i()]), {}))],
     "add_": [("tensor", lambda: ((t(), t()), {})), ("alpha", lambda: ((t(), t()), {"alpha": 2})),

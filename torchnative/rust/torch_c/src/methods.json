@@ -297,6 +297,10 @@
     "aten::bitwise_xor.Tensor(Tensor self, Tensor other) -> Tensor",
     "aten::bitwise_xor.Scalar(Tensor self, Scalar other) -> Tensor"
   ],
+  "__rshift__": [
+    "aten::__rshift__.Scalar(Tensor self, Scalar other) -> Tensor",
+    "aten::__rshift__.Tensor(Tensor self, Tensor other) -> Tensor"
+  ],
   "__xor__": [
     "aten::bitwise_xor.Tensor(Tensor self, Tensor other) -> Tensor",
     "aten::bitwise_xor.Scalar(Tensor self, Scalar other) -> Tensor"
