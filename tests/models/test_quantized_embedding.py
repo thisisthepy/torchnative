@@ -7,10 +7,13 @@ scales them, and loaded from a GGUF file.
 import copy
 import gc
 import os
+import pathlib
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_support"))
+os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+_REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "tests" / "_support")]
 
 import torch
 import _skip
