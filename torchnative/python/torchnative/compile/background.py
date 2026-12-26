@@ -36,6 +36,52 @@ _PATIENCE = 60.0
 _resting = {}  # thread id -> the `_GiveWay` of the compile that thread runs
 
 
+class _TraceLock:
+    """Dynamo's `compile_lock`, which also knows who waits for it.
+
+    A compiling thread rests with this lock held: another trace must not start in the
+    middle of its own. So it does not rest while a foreground compile waits. That may be
+    part of the very call it rests for."""
+
+    def __init__(self, lock):
+        self._lock, self._count, self.waiting = lock, threading.Lock(), 0
+
+    def acquire(self, blocking=True, timeout=-1):
+        if self._lock.acquire(blocking=False):
+            return True
+        if not blocking:
+            return False
+        if threading.get_ident() in _resting:  # it can wait as long as the other rests
+            return self._lock.acquire(timeout=timeout)
+        self._add(1)
+        try:
+            for gate in list(_resting.values()):
+                gate.wake()
+            return self._lock.acquire(timeout=timeout)
+        finally:
+            self._add(-1)
+
+    def _add(self, n):
+        with self._count:
+            self.waiting += n
+
+    def release(self):
+        self._lock.release()
+
+    __enter__ = acquire
+
+    def __exit__(self, *_):
+        self.release()
+
+
+@functools.cache
+def _trace_lock():
+    from torch._dynamo import convert_frame
+
+    convert_frame.compile_lock = lock = _TraceLock(convert_frame.compile_lock)
+    return lock
+
+
 class _GiveWay:
     """Counts the calls that are running, and holds the compiling thread while there are any."""
 
@@ -59,13 +105,18 @@ class _GiveWay:
         if not self._running and time.monotonic() - self._ended >= _LINGER:
             return
         with self._idle:
-            while not self._over and self._left > 0:
+            while not self._over and self._left > 0 and not _trace_lock().waiting:
                 now = time.monotonic()
                 wait = None if self._running else _LINGER - (now - self._ended)
                 if wait is not None and wait <= 0:
                     return
                 self._idle.wait(self._left if wait is None else wait)
                 self._left -= time.monotonic() - now
+
+    def wake(self):
+        """Look again whether to rest."""
+        with self._idle:
+            self._idle.notify_all()
 
     def end(self):
         """Rest no more."""
@@ -197,6 +248,7 @@ def in_background(model, *, backend="replay"):
     """
     from . import attach_to_module
 
+    _trace_lock()
     twin = attach_to_module(_twin(model), backend=backend)
     engine = twin.torchnative_compile["engine"]
     engine.translator = -1

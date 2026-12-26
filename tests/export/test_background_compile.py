@@ -22,7 +22,7 @@ import torch
 
 import _skip
 from _memory import charged
-from torchnative.compile import _all_engines, in_background, replay_stats
+from torchnative.compile import _all_engines, attach_to_module, in_background, replay_stats
 from transformers import LlamaConfig, LlamaForCausalLM
 from transformers.cache_utils import DynamicCache, StaticCache
 
@@ -231,6 +231,32 @@ def test_two_compiles_trace_one_after_the_other():
     assert background.wait(240), background.error
     assert not early, "a trace went on beside another"
     assert traced.is_set()
+    background.stop()
+
+
+def test_a_resting_compile_does_not_hold_up_a_compile_in_the_foreground():
+    """The thread rests with the one lock of all traces in its hand. An answer that has to
+    compile something else would wait for it, and it for the answer, a whole patience long."""
+    from torch._dynamo.convert_frame import compile_lock
+
+    fast = in_background(_model())
+    background, _ = _state(fast)
+    with background.busy():  # an answer is running
+        limit = time.monotonic() + 60
+        while compile_lock.acquire(blocking=False):  # until the thread rests inside a trace
+            compile_lock.release()
+            assert time.monotonic() < limit and not background._done.is_set()
+            time.sleep(0.001)
+        time.sleep(0.2)
+        assert not compile_lock.acquire(blocking=False), "the thread did not rest inside a trace"
+        started = time.monotonic()
+        other = attach_to_module(_model())
+        _ask(other, _prompts()[0], new=2)
+        took = time.monotonic() - started
+        assert other.torchnative_compile["engine"].stats["translate"], "nothing was compiled"
+        assert not background._done.is_set() and background._gate._left > 0
+    assert took < 30, f"a foreground compile waited: {took:.0f} s"
+    assert background.wait(240), background.error
     background.stop()
 
 
