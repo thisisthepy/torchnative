@@ -30,6 +30,7 @@ import random
 import struct
 import subprocess
 import sys
+import tempfile
 
 # This file's claims are about QMatMul. From 32 rows `_quantized_linear` takes
 # the dense route instead (issue #541, tests/numerics/test_qprefill.py), so the
@@ -122,6 +123,35 @@ def test_two_and_three_rows_go_through_the_kernel_of_this_cpu():
             got = _C._quantized_few_rows_kernel()
             want = expected if m % 4 in (2, 3) else "none"
             assert got == want, f"{fmt}, {m} rows: {got} ran, not {want}"
+
+
+def test_two_and_three_rows_by_a_weight_in_its_file():
+    """A weight that stays in its file is not packed (#608). Two and three rows go through a kernel of their own (#623),
+    with the bits of one-row calls and of the packed weight."""
+    _no_dequantize_all()
+    rnd = random.Random(608)
+    rows, cols = 12, 512
+    ggml = _C._quantized_rows_kernel() == "ggml"
+    for fmt in ("q4_0", "q8_0"):
+        qw = _C._quantize(_dense([rnd.gauss(0.0, 0.05) for _ in range(rows * cols)], [rows, cols]), fmt)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "blocks")
+            with open(path, "wb") as file:
+                file.write(bytes(64) + bytes(_C._quantized_blob(qw)))
+            mapped = _C._quantized_mapped(path, 64, (rows, cols), fmt)
+            for m in (1, 2, 3, 4, 6, 7):
+                x = [rnd.gauss(0.0, 1.3) for _ in range(m * cols)]
+                _C._quantized_few_rows_kernel()  # what ran before is not what is asked
+                got = _flat(_C._quantized_linear(_dense(x, [m, cols]), mapped, None))
+                kernel = _C._quantized_few_rows_kernel()
+                if m < 4:
+                    assert kernel == ("in the file" if m > 1 and not ggml else "none"), f"{fmt}, {m} rows: {kernel} ran"
+                single = []
+                for i in range(m):
+                    single += _flat(_C._quantized_linear(_dense(x[i * cols:(i + 1) * cols], [1, cols]), mapped, None))
+                assert _bits(got) == _bits(single), f"{fmt}, {m} rows are not {m} one-row calls"
+                assert _bits(got) == _bits(_flat(_C._quantized_linear(_dense(x, [m, cols]), qw, None))), (fmt, m)
+            del mapped
 
 
 def _check_rows(fmt, rows=_ROWS, cols=_COLS):

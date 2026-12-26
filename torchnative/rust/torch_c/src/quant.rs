@@ -119,7 +119,7 @@ fn _quantized_rows_kernel() -> &'static str {
 }
 
 /// `_C._quantized_few_rows_kernel()` -- what multiplied two or three rows left over after
-/// the fours since this was last asked (issue #623): `"smmla"`, `"sdot"`, or `"none"`.
+/// the fours since this was last asked (issue #623): `"smmla"`, `"sdot"`, `"in the file"` (weights that are not packed, issue #608) or `"none"`.
 /// The kernel that ran says so itself, for a test to know which one did.
 #[pyfunction]
 fn _quantized_few_rows_kernel() -> &'static str {
