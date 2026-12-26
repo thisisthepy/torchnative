@@ -18927,12 +18927,12 @@ if MODE == "refuse":
         out["q4_k"] = "ACCEPTED"
     except ValueError as exc:
         out["q4_k"] = str(exc)
-    # Asking for the tied head: there is no tensor for it in the checkpoint.
-    try:
-        load(CKPT_TIED, quantization_config=TorchnativeConfig("q8_0", modules_to_not_convert=[]))
-        out["tied"] = "ACCEPTED"
-    except ValueError as exc:
-        out["tied"] = str(exc)
+    # Asking for the tied head: the checkpoint has the table's tensor only, and
+    # both read the blocks made of it (#584; refused before).
+    t = load(CKPT_TIED, quantization_config=TorchnativeConfig("q8_0", modules_to_not_convert=[]))
+    out["tied_one_table"] = t.lm_head.qweight is t.get_input_embeddings().qweight
+    out["tied_dense_left"] = [n for n, p in t.named_parameters() if p.shape == t.lm_head.qweight.shape]
+    del t
     try:
         TorchnativeConfig("q9_9")
         out["bad_format"] = "ACCEPTED"
@@ -19200,10 +19200,10 @@ def test_the_quantizer_plugin_and_quantize_produce_the_same_model():
 
 
 def test_the_quantizer_plugin_refuses_the_combinations_that_cannot_work():
-    """A format that fits nothing, and a head that has no tensor to quantise.
+    """A format that fits nothing; and a tied head, which works since #584.
 
-    Both refusals are the shape docs/graph/QUANT2.md §5.2 and §5.4 describe, and
-    both fire on SmolLM2-135M, which is 576 wide and ties its head. The
+    The refusal is the shape docs/graph/QUANT2.md §5.2 describes, and it fires
+    on SmolLM2-135M, which is 576 wide. The
     difference from `quantize_` is deliberate and is about the channel:
     `quantize_` returns a report that groups skips by reason, so a caller who
     reads it sees the wall. `from_pretrained` returns a model and nothing
@@ -19219,9 +19219,7 @@ def test_the_quantizer_plugin_refuses_the_combinations_that_cannot_work():
     assert "not a multiple of 256" in r["q4_k"], r["q4_k"]
     assert "modules_to_not_convert" in r["q4_k"], r["q4_k"]
 
-    assert r["tied"] != "ACCEPTED", "a tied lm_head was accepted with no tensor to quantise"
-    assert "tied" in r["tied"] and "lm_head" in r["tied"], r["tied"]
-    assert "quantize_" in r["tied"], "the refusal should name the way round it"
+    assert r["tied_one_table"] and not r["tied_dense_left"], r
 
     assert r["bad_format"] != "ACCEPTED"
     assert "unknown quantisation format" in r["bad_format"], r["bad_format"]
