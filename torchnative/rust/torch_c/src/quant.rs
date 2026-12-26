@@ -523,6 +523,68 @@ fn quantized_linear(
     crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
 }
 
+/// The node name a capture records `_C._quantized_embedding` under.
+pub(crate) const QUANTIZED_EMBEDDING_OP: &str = "torchnative.quantized_embedding";
+
+/// `_C._quantized_embedding(ids, weight)` -- the rows of `weight` that `ids`
+/// name, dequantised: `embedding(dequantize(weight), ids)` bit for bit, without
+/// the dense table. The table of a tied model is otherwise its largest tensor
+/// (622 MB of `float32` for Qwen3-0.6B next to 88 MB of `q4_0` blocks). The
+/// blocks are on the CPU; the rows go to the device of `ids`.
+#[pyfunction]
+#[pyo3(name = "_quantized_embedding")]
+fn quantized_embedding_py(py: Python<'_>, ids: Bound<'_, PyAny>, weight: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    let out = quantized_embedding(py, ids.extract()?, weight.extract()?)?;
+    if crate::capture::is_active() {
+        let args = pyo3::types::PyTuple::new(py, [ids, weight])?;
+        crate::capture::record(py, QUANTIZED_EMBEDDING_OP, &args, None, &out);
+    }
+    Ok(out)
+}
+
+/// A recorded [`QUANTIZED_EMBEDDING_OP`] node run again from its arguments.
+pub(crate) fn quantized_embedding_call(py: Python<'_>, args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Py<PyAny>> {
+    quantized_embedding(py, args.get_item(0)?.extract()?, args.get_item(1)?.extract()?)
+}
+
+fn quantized_embedding(py: Python<'_>, ids: PyTensorBase, weight: PyTensorBase) -> PyResult<Py<PyAny>> {
+    const OP: &str = "torch._C._quantized_embedding";
+    let q = weight.qtensor(OP)?;
+    if !matches!(ids.tag(), TorchDType::Int64 | TorchDType::Int32) {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "{OP}: Expected tensor for argument #1 'indices' to have one of the following scalar types: \
+             Long, Int; but got torch.{} instead",
+            ids.tag().name()
+        )));
+    }
+    let (rows, cols) = q.shape().dims2().map_err(|e| candle_err(OP, e))?;
+    let ids = ids.tensor()?;
+    let list = ids
+        .flatten_all()
+        .and_then(|t| t.to_dtype(candle_core::DType::I64))
+        .and_then(|t| t.to_vec1::<i64>())
+        .map_err(|e| candle_err(OP, e))?;
+    if list.iter().any(|&id| id < 0 || id as usize >= rows) {
+        return Err(pyo3::exceptions::PyIndexError::new_err("index out of range in self"));
+    }
+    let mut out = vec![0f32; list.len() * cols];
+    if !q.device().is_cpu() {
+        return Err(not_implemented(format!(
+            "{OP}: the blocks are on {}, and rows are read from blocks on the CPU only. \
+             QuantizedEmbedding keeps its own there.",
+            crate::device::PyDevice::from_candle(&q.device()).__str__()
+        )));
+    }
+    for (&id, row) in list.iter().zip(out.chunks_exact_mut(cols.max(1))) {
+        q.dequantize_rows(id as usize, row).map_err(|e| candle_err(OP, e))?;
+    }
+    let mut dims = ids.dims().to_vec();
+    dims.push(cols);
+    let out = candle_core::Tensor::from_vec(out, dims, ids.device()).map_err(|e| candle_err(OP, e))?;
+    let wrapped = PyTensorBase::new(out)?;
+    crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
+}
+
 /// `_C._quantized_to(t, device)` -- the same blocks, on another device.
 ///
 /// **Byte for byte, never re-quantised.** The blob is read off the source
@@ -570,6 +632,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_blob, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_from_blob, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_linear_py, m)?)?;
+    m.add_function(wrap_pyfunction!(quantized_embedding_py, m)?)?;
     Ok(())
 }
 

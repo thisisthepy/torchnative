@@ -482,7 +482,13 @@ class GGUFFile:
             raise refusal(info.ggml_type, name) or UnsupportedGGUF(
                 f"tensor {name!r}: {info.type_name} has no known byte size"
             )
-        return self._mm[info.offset : info.offset + info.nbytes]
+        data = self._mm[info.offset : info.offset + info.nbytes]
+        if hasattr(mmap, "MADV_DONTNEED"):
+            # The copy is the caller's; the pages behind it would stay resident
+            # until the file is closed, a second model's worth during a load.
+            start = info.offset - info.offset % mmap.PAGESIZE
+            self._mm.madvise(mmap.MADV_DONTNEED, start, info.offset + info.nbytes - start)
+        return data
 
     def __repr__(self):
         return (
