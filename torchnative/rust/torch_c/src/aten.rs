@@ -3752,6 +3752,14 @@ fn meta_stride_rule(op: &str) -> MetaStrideRule {
         | "aten.normal_.default"
         | "aten.zero_.default"
         | "aten.fill_.Scalar"
+        | "aten.add_.Scalar"
+        | "aten.add_.Tensor"
+        | "aten.sub_.Scalar"
+        | "aten.sub_.Tensor"
+        | "aten.mul_.Scalar"
+        | "aten.mul_.Tensor"
+        | "aten.div_.Scalar"
+        | "aten.div_.Tensor"
         | "aten.tril_.default"
         | "aten.triu_.default"
         | "aten.copy_.default"
@@ -4421,10 +4429,8 @@ fn meta_table(
         // out, so nothing here lets a caller mistake an uninitialised meta
         // parameter for an initialised one.
         //
-        // `add_`/`mul_` are deliberately *not* here even though they are also
-        // in-place: they broadcast, so their meta kernel has a shape rule to
-        // get right, and a no-op would silently accept a shape upstream
-        // rejects.
+        // `add_`/`mul_` are not here even though they are also in-place: they
+        // broadcast and promote, so they have the arm of their own below.
         "aten.uniform_.default"
         | "aten.normal_.default"
         | "aten.zero_.default"
@@ -4677,6 +4683,46 @@ fn meta_table(
             alpha_arg(op, args, kwargs)?;
             let shape = broadcast_shape(op, lhs.dims(), rhs.dims())?;
             meta_result(py, shape, tag)
+        }
+        // The in-place forms. transformers' Gemma 4 scales its rotary
+        // frequencies with `inv_freq /= factor` while `from_pretrained` builds
+        // the model on meta. The receiver is the answer, unchanged; what there is to compute is
+        // the refusals: a dtype that cannot be written back into the receiver, and
+        // an operand that would make it larger. The dtype rules are the dense
+        // kernels' (`arith_inplace_scalar`, `arith_inplace_tensor`).
+        "aten.add_.Scalar" | "aten.sub_.Scalar" | "aten.mul_.Scalar" | "aten.div_.Scalar"
+        | "aten.add_.Tensor" | "aten.sub_.Tensor" | "aten.mul_.Tensor" | "aten.div_.Tensor" => {
+            let kind = match &op[5..8] {
+                "add" => Arith::Add,
+                "sub" => Arith::Sub,
+                "mul" => Arith::Mul,
+                _ => Arith::Div,
+            };
+            let receiver = tensor_receiver(op, args, kwargs)?;
+            alpha_arg(op, args, kwargs)?;
+            {
+                let own = receiver.borrow();
+                // Upstream's `mul_` on meta looks at no dtype: `int.mul_(2.0)` is
+                // accepted there, and refused only once there are values.
+                let any = kind == Arith::Mul;
+                let result = if op.ends_with(".Scalar") {
+                    let other =
+                        scalar_arg(op, args, kwargs, 1, "other")?.ok_or_else(|| missing(op, "other"))?;
+                    if any { own.tag() } else { arith_tag(op, kind, own.tag(), Some(!other.is_int()))? }
+                } else {
+                    let other = tensor_arg(op, args, kwargs, 1, "other")?;
+                    let shape = broadcast_shape(op, own.dims(), other.dims())?;
+                    if shape != own.dims() {
+                        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                            "output with shape {:?} doesn't match the broadcast shape {shape:?}",
+                            own.dims()
+                        )));
+                    }
+                    if any { own.tag() } else { arith_tag(op, kind, promote_operands(op, &own, &other)?, None)? }
+                };
+                inplace_cast_check(op, result, own.tag())?;
+            }
+            Ok(receiver.into_any().unbind())
         }
         // `aten::rsub.Scalar` -- `other - alpha * self`. Reversed operands,
         // but the shape is still the tensor's and the dtype is still
