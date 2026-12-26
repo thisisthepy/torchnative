@@ -557,9 +557,6 @@ pub fn all_implemented() -> Vec<&'static str> {
 /// remembered as an answer.
 static TORCH_C_MODULE: std::sync::OnceLock<Py<PyAny>> = std::sync::OnceLock::new();
 
-/// `torch.utils._python_dispatch`, resolved once, for the gate below.
-static PYTHON_DISPATCH_MODULE: std::sync::OnceLock<Py<PyAny>> = std::sync::OnceLock::new();
-
 /// Fill a module cache without remembering a failure.
 ///
 /// `OnceLock::get_or_init` cannot express "do not cache an error", and an
@@ -584,41 +581,21 @@ fn torch_c_module(py: Python<'_>) -> PyResult<&'static Py<PyAny>> {
     cached_module(&TORCH_C_MODULE, py, "torch._C")
 }
 
-/// Is *any* torch-dispatch mode entered anywhere in this process?
+/// Is a torch-dispatch mode entered on this thread?
 ///
-/// **This is the whole of what the ordinary path pays.** One module attribute
-/// read and a truth test -- no Python call, no stack walk, no allocation. The
-/// authoritative lookup below runs only when this says yes, so with no mode on
-/// the stack `_aten_dispatch` reaches `aten_dispatch` having done a dict
-/// lookup, which is why golden is unmoved in result *and* in shape.
+/// **This is the whole of what the ordinary path pays.** Two thread-local
+/// reads: no Python call, no stack walk, no allocation. The authoritative
+/// lookup below runs only when this says yes.
 ///
-/// The flag is `torch/utils/_python_dispatch.py`'s own module global, set in
-/// `TorchDispatchMode.__enter__` and restored in `__exit__`. Reading torch's
-/// bookkeeping rather than keeping a second copy means the two cannot drift;
-/// the cost is that a mode installed by calling
-/// `torch._C._push_on_torch_dispatch_stack` directly, without the context
-/// manager, is not seen. Upstream's C++ does not use this flag for dispatch,
-/// so that is a difference and it is recorded here rather than in a comment
-/// that says "should be fine".
+/// The answer is this thread's own (`functional::modes_active`): the length of
+/// its mode stack, and whether it holds the pre-dispatch stack. It used to be
+/// `torch/utils/_python_dispatch.py`'s `_is_in_torch_dispatch_mode`, a module
+/// global that a mode sets on entry and puts back on exit. With two threads
+/// that was wrong both ways (#586): while one traced, every op of the other
+/// looked observed, so a graph recorded there was recorded decomposed; and a
+/// mode that ended in one thread switched off the other thread's.
 #[inline]
 fn any_dispatch_mode_active(py: Python<'_>) -> bool {
-    let module = match cached_module(
-        &PYTHON_DISPATCH_MODULE,
-        py,
-        "torch.utils._python_dispatch",
-    ) {
-        Ok(m) => m,
-        // Not importable yet -- this is a dispatch from inside `import torch`.
-        // Nothing can have entered a mode, and the failure is not cached.
-        Err(_) => return false,
-    };
-    let entered = match module
-        .bind(py)
-        .getattr(intern!(py, "_is_in_torch_dispatch_mode"))
-    {
-        Ok(flag) => flag.is_truthy().unwrap_or(false),
-        Err(_) => false,
-    };
     // `no_dispatch()` -- and it is checked only when a mode is actually
     // entered, so the ordinary path (no mode anywhere) pays nothing for it.
     //
@@ -633,7 +610,7 @@ fn any_dispatch_mode_active(py: Python<'_>) -> bool {
     // suppress and the guard was a bare counter (docs/graph/EXPORT.md §2.4 says so in
     // as many words). Now there is, and this is the read half of that counter.
     // docs/graph/EXPORT4.md §5.
-    if !entered {
+    if !crate::functional::modes_active() {
         return false;
     }
     !dispatch_suppressed(py)
@@ -722,7 +699,7 @@ fn pre_dispatch_mode<'py>(py: Python<'py>) -> Option<Bound<'py, PyAny>> {
 }
 
 fn innermost_dispatch_mode<'py>(py: Python<'py>) -> PyResult<Option<ActiveMode<'py>>> {
-    if let Some(mode) = pre_dispatch_mode(py) {
+    if let Some(mode) = crate::functional::tls().pre_dispatch().then(|| pre_dispatch_mode(py)).flatten() {
         return Ok(Some(ActiveMode {
             mode,
             pre_dispatch: true,
@@ -1476,6 +1453,7 @@ fn dispatch_through_mode(
         }
     }
     let result = (|| -> PyResult<Py<PyAny>> {
+        let _handling = crate::functional::Handling::begin();
         let func = op_overload(py, op)?;
         let (args, kwargs) = seat_positionally(py, &func, args, kwargs)?;
         let types = overriding_types(py, &args, kwargs.as_ref())?;
@@ -1825,7 +1803,7 @@ fn linear_unobserved(
         return Ok(None);
     }
     let observable = any_dispatch_mode_active(py)
-        || crate::functional::any_live()
+        || crate::functional::reaches(args, kwargs)
         || crate::functional::tls().active()
         || !subclass_dispatch_targets(py, args, kwargs).is_empty();
     if observable {
@@ -1903,7 +1881,7 @@ fn call_cia_body(
         }
     };
     let observable = any_dispatch_mode_active(py)
-        || crate::functional::any_live()
+        || crate::functional::reaches(args, kwargs)
         || crate::functional::tls().active()
         || !subclass_dispatch_targets(py, args, kwargs).is_empty();
     // The hook's own answers for an op with a native kernel, given here
@@ -11868,7 +11846,8 @@ pub(crate) fn view_chain(
         const OP: &str = "aten.view.default (chain)";
         let next = match step {
             ViewStep::Transpose(a, b) => at.transpose(*a, *b).ok(),
-            ViewStep::View(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::Refuse).ok(),
+            // A copy where the layout gives no view, as in `view_only_fast`.
+            ViewStep::View(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::CopyInReplay).ok(),
             ViewStep::Reshape(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::Copy).ok(),
             ViewStep::Contiguous => contiguous_blocked(&at).ok(),
         };
@@ -12142,12 +12121,17 @@ pub(crate) fn view_only_fast(
         "aten.select.int" => select_int(py, args, kwargs)?,
         "aten.t.default" => t_default(py, args, kwargs)?,
         "aten.view.default" => {
-            reshape_like(py, args, kwargs, "aten.view.default", "size", Unviewable::Refuse)?
+            // The view existed when it was recorded. Here its source may come from
+            // a fused kernel, with the same values in another layout (the rotary
+            // embedding's is row-major, and attention lays its result out as its
+            // query is), and nothing writes through this node or returns it: where
+            // the layout gives no view, a copy is the same tensor (#586).
+            reshape_like(py, args, kwargs, "aten.view.default", "size", Unviewable::CopyInReplay)?
         }
         "aten.reshape.default" => {
             reshape_like(py, args, kwargs, "aten.reshape.default", "shape", Unviewable::Copy)?
         }
-        _ => reshape_like(py, args, kwargs, "aten._unsafe_view.default", "size", Unviewable::Refuse)?,
+        _ => reshape_like(py, args, kwargs, "aten._unsafe_view.default", "size", Unviewable::CopyInReplay)?,
     };
     Ok(Some(crate::tensor::promote(py, out)?))
 }
@@ -20783,6 +20767,9 @@ enum Unviewable {
     Refuse,
     /// `reshape`, `reshape_as`, `unflatten`: upstream copies.
     Copy,
+    /// A `view` in a replay whose source has another layout than the recorded one
+    /// had (`view_only_fast`): copies and counts it (`view_copies`).
+    CopyInReplay,
 }
 
 /// Upstream's refusal for a `view` `computeStride` cannot express, word for
@@ -20836,10 +20823,12 @@ fn dense_view(
             .map_err(|e| candle_err(op, e)),
         None => match unviewable {
             Unviewable::Refuse => Err(pyo3::exceptions::PyRuntimeError::new_err(VIEW_NOT_COMPATIBLE)),
-            Unviewable::Copy => input
-                .contiguous()
-                .and_then(|t| t.reshape(target))
-                .map_err(|e| candle_err(op, e)),
+            Unviewable::Copy | Unviewable::CopyInReplay => {
+                if unviewable == Unviewable::CopyInReplay {
+                    crate::capture::note_view_copy();
+                }
+                input.contiguous().and_then(|t| t.reshape(target)).map_err(|e| candle_err(op, e))
+            }
         },
     }
 }

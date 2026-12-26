@@ -14239,7 +14239,10 @@ def _install_cia(module, dispatch) -> None:
         `pre_dispatch_mode` reads the same stack for the same reason."""
         ops = sys.modules.get("torch._ops")
         current = getattr(ops, "_get_current_dispatch_mode_pre_dispatch", None)
-        return current is not None and current() is not None
+        # The stack is one for the process, the key is the pushing thread's (#586).
+        return (current is not None
+                and module._dispatch_tls_is_dispatch_key_included(module.DispatchKey.PreDispatch)
+                and current() is not None)
 
     def preserved(op_key):
         """`ExportedProgram.run_decompositions`'s
@@ -19091,7 +19094,7 @@ class _Tls(threading.local):
         _sync_functionalize_tls(self)
 
 
-#: `(torch._C._shim_functionalize_tls, DispatchKey.Functionalize)`, set by
+#: `(torch._C._shim_functionalize_tls, DispatchKey.Functionalize, DispatchKey.PreDispatch)`, set by
 #: `_install_functionalization`. Before that nothing can include the key.
 _FUNCTIONALIZE_TLS_SINK = None
 
@@ -19101,11 +19104,12 @@ def _sync_functionalize_tls(tls) -> None:
     sink = _FUNCTIONALIZE_TLS_SINK
     if sink is None:
         return
-    push, key = sink
+    push, key, pre_dispatch = sink
     included, excluded = tls._included, tls._excluded
     push(included is not None and included.has(key),
          excluded is not None and excluded.has(key),
-         tls._reapply_views)
+         tls._reapply_views,
+         included is not None and included.has(pre_dispatch))
 
 
 _TLS = _Tls()
@@ -19373,6 +19377,7 @@ def _install_mode_stack(C, put) -> None:
                 f"trying to set the current {_key_name(key)}, but one already exists"
             )
         _TLS.infra_modes[key] = mode
+        _note_depth()
 
     def _infra_in_order():
         return [
@@ -19387,8 +19392,19 @@ def _install_mode_stack(C, put) -> None:
             _set_infra(mode, _checked_key(key))
         else:
             _TLS.mode_stack.append(mode)
+            _note_depth()
+
+    def _note_depth():
+        # The door (aten.rs) reads this thread's depth as a thread-local number,
+        # so that no thread sees another one's modes (#586).
+        C._shim_dispatch_modes_tls(_len_torch_dispatch_stack())
 
     def _pop_torch_dispatch_stack(mode_key=None):
+        popped = _popped(mode_key)
+        _note_depth()
+        return popped
+
+    def _popped(mode_key):
         # Upstream's binding takes exactly one argument; the default is kept
         # because `aten.rs::dispatch_through_mode` calls this with none, and a
         # missing argument means `None` there.
@@ -19440,7 +19456,9 @@ def _install_mode_stack(C, put) -> None:
         return _TLS.infra_modes.get(_checked_key(mode_key))
 
     def _unset_dispatch_mode(mode_key):
-        return _TLS.infra_modes.pop(_checked_key(mode_key), None)
+        mode = _TLS.infra_modes.pop(_checked_key(mode_key), None)
+        _note_depth()
+        return mode
 
     def _only_lift_cpu_tensors():
         return _TLS.only_lift_cpu_tensors
@@ -19867,13 +19885,14 @@ def _install_dynamo_bool(C, put) -> None:
         _attach_module_catchall(guards)
         sys.modules[f"{prefix}._dynamo.guards"] = guards
     setattr(C._dynamo, "guards", guards)
-    state = {"value": False}
+    # Per thread, as the modes are (#586).
+    state = threading.local()
 
     def set_is_in_mode_without_ignore_compile_internals(value):
-        state["value"] = bool(value)
+        state.value = bool(value)
 
     def is_in_mode_without_ignore_compile_internals():
-        return state["value"]
+        return getattr(state, "value", False)
 
     put(guards, "set_is_in_mode_without_ignore_compile_internals",
         set_is_in_mode_without_ignore_compile_internals,
@@ -21453,7 +21472,8 @@ def _install_functionalization(module, varfns) -> None:
     module._shim_set_functionalize_hooks(lambda op: _functionalize_plan(C, op),
                                          _functionalize_redispatch, _functionalize_meta_check)
     global _FUNCTIONALIZE_TLS_SINK
-    _FUNCTIONALIZE_TLS_SINK = (module._shim_functionalize_tls, functionalize_key)
+    _FUNCTIONALIZE_TLS_SINK = (module._shim_functionalize_tls, functionalize_key,
+                               module.DispatchKey.PreDispatch)
     _sync_functionalize_tls(_TLS)
 
 

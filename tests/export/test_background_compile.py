@@ -21,13 +21,13 @@ sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "te
 import torch
 
 import _skip
-from torchnative.compile import _all_engines, in_background
+from _memory import charged
+from torchnative.compile import _all_engines, in_background, replay_stats
 from transformers import LlamaConfig, LlamaForCausalLM
 from transformers.cache_utils import DynamicCache, StaticCache
 
 
 def _model(fmt=None):
-    torch._dynamo.pgo.reset_code_state()
     torch.manual_seed(0)
     model = LlamaForCausalLM(LlamaConfig(
         vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
@@ -75,6 +75,37 @@ def test_answers_before_during_and_after_are_those_of_the_plain_model():
         assert engine.stats["translate"] == made and engine.stats.get("missed", 0) == missed, engine.stats
         assert engine.stats["hit"] == hits + 8 * len(prompts), "a step did not use a graph"
         background.stop()
+
+
+def test_a_large_room_costs_nothing_and_no_size_is_recorded_for_a_caller():
+    # A session without a token limit has room for the whole context. When such a call
+    # was recorded, it took a copy of the room for every layer: 18 GB in Qwen3-0.6B (#586).
+    if sys.platform not in ("darwin", "linux", "android"):
+        _skip.skip(f"no reading of the process's own memory on {sys.platform}")
+        return
+    mb = 1024 * 1024
+    plain = _model("q4_0")
+    prompts = _prompts()[:2]  # short ones: the mask is prompt times room, once for all layers
+    want = {ids.shape[1]: _ask(plain, ids) for ids in prompts}
+    fast = in_background(plain)
+    assert _state(fast)[0].wait(300), _state(fast)[0].error
+    before = replay_stats()
+    # Two layers of 24 MB; the second room fits in the memory of the first. The first may
+    # leave the C library with the freed masks, 40 MB; with records it was 165.
+    for room, most in ((200_000, 100), (190_000, 24), (333, 24), (200_000, 24)):
+        for ids in prompts:
+            start = charged()
+            cache = StaticCache(config=plain.config, max_cache_len=room)
+            answer = _ask(fast, ids, cache=cache)
+            assert torch.equal(answer, want[ids.shape[1]]), f"another answer in a room of {room}"
+            more = torch.cat([answer, ids], dim=1)
+            _ask(fast, more, cache=cache)
+            grown = charged() - start
+            assert grown < most * mb, f"{grown / mb:.0f} MB more in a room of {room}"
+            del cache
+    after = replay_stats()
+    assert after["captured"] == before["captured"] and after["eager"] == before["eager"], (before, after)
+    assert after["blended"] > before["blended"] and not after["reasons"], after["reasons"]
 
 
 def test_the_given_model_is_not_changed_and_shares_the_weights():
@@ -148,6 +179,38 @@ def test_the_compile_rests_while_a_call_runs_and_finishes_under_calls_that_never
             assert background.wait(120), background.error  # the patience is over: it goes on
         assert engine.gate is None and thread not in B._resting
         background.stop()
+
+
+def test_models_of_one_class_compiled_after_and_beside_each_other_do_not_disturb_each_other():
+    """Issue #586: what Dynamo had seen change was kept per code object, so a model compiled
+    after one of the same class with another head size had its `scaling` for a changing float,
+    and every graph of it was refused and ran eagerly for good."""
+    def model(hidden, heads):
+        torch.manual_seed(hidden)
+        return LlamaForCausalLM(LlamaConfig(
+            vocab_size=64, hidden_size=hidden, intermediate_size=64, num_hidden_layers=2,
+            num_attention_heads=heads, num_key_value_heads=2, max_position_embeddings=512)).eval()
+
+    before = replay_stats()
+    first, *both = (model(*shape) for shape in ((64, 4), (48, 4), (80, 4)))
+    ready = []
+    for models in ([first], both):
+        made = [in_background(m) for m in models]
+        for m, fast in zip(models, made):
+            assert _state(fast)[0].wait(240), _state(fast)[0].error
+            ready.append((m, fast))
+    ids = torch.arange(1, 12)[None]
+    for m, fast in ready:
+        room = lambda: StaticCache(config=m.config, max_cache_len=40)  # noqa: E731
+        torch._C._capture_replay_counters(reset=True)
+        assert torch.equal(_ask(fast, ids, cache=room()), _ask(m, ids))
+        counts = torch._C._capture_replay_counters()
+        assert counts["fused_rope"] and not counts["view_copies"], f"a view is copied for each token: {counts}"
+    after = replay_stats()
+    assert after["refused"] == before["refused"], after["reasons"]
+    assert after["eager"] == before["eager"], "a graph ran without its record"
+    for _, fast in ready:
+        _state(fast)[0].stop()
 
 
 def test_stopping_frees_the_weights():

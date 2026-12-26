@@ -1517,15 +1517,15 @@ def profile_guard_manager(gm, f_locals, n):
     return (time.perf_counter() - t) / n
 
 
-_mode_state = {"value": False}
+_mode_state = threading.local()  # per thread, as the modes are (#586)
 
 
 def set_is_in_mode_without_ignore_compile_internals(v):
-    _mode_state["value"] = bool(v)
+    _mode_state.value = bool(v)
 
 
 def is_in_mode_without_ignore_compile_internals():
-    return _mode_state["value"]
+    return getattr(_mode_state, "value", False)
 
 
 class TensorGuards:

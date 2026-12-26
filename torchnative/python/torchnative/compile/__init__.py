@@ -11,6 +11,7 @@ Runs Dynamo frame conversion and bytecode tracing without PEP 523 set_eval_frame
 """
 
 import builtins
+import collections
 import contextlib
 import functools
 import gc
@@ -33,7 +34,17 @@ __all__ = [
 ]
 
 _shim_initialized = False
-_active_engines = []
+
+
+class _Translating(threading.local):
+    """The engines that are translating a frame on this thread, innermost last. Two
+    models may be compiled at once on two threads (`in_background`)."""
+
+    def __init__(self):
+        self.engines = []
+
+
+_translating = _Translating()
 _all_engines = []
 _orig_install_resume_function_global = None
 _eval_frame_wired = False
@@ -211,7 +222,8 @@ def _ensure_resume_patch():
     def patched(self_og, name, code, f_globals):
         _orig_install_resume_function_global(self_og, name, code, f_globals)
         val = self_og.global_scope[name]
-        eng = _active_engines[-1] if _active_engines else (_all_engines[-1] if _all_engines else None)
+        active = _translating.engines
+        eng = active[-1] if active else (_all_engines[-1] if _all_engines else None)
         if eng is not None:
             if code.co_freevars:
                 factory = val
@@ -225,6 +237,26 @@ def _ensure_resume_patch():
             eng.stats["resume_wrapped"] += 1
 
     og.OutputGraph.install_resume_function_global = patched
+
+    # What changed between two calls, and so becomes an input of the graph, is kept
+    # by Dynamo per code object for the whole process. Two models of one class share
+    # their code: compiled after one with another head size, a model had its constant
+    # `scaling` for a changing float, the record refused the read of it, and every
+    # graph of that model ran eagerly for good (#586). So each engine keeps its own.
+    # A saved profile (`TORCH_COMPILE_JOB_ID`) is still read as upstream reads it.
+    import torch._dynamo.pgo as pgo
+
+    shared = pgo.get_code_state
+
+    def get_code_state():
+        active = _translating.engines
+        if not active or pgo.get_cache_key() is not None:
+            return shared()
+        if active[-1].seen is None:
+            active[-1].seen = collections.defaultdict(pgo.CodeState)
+        return active[-1].seen
+
+    pgo.get_code_state = get_code_state
 
 
 def _ensure_eval_frame_wired():
@@ -246,8 +278,8 @@ def _ensure_eval_frame_wired():
         # `test_compile_skip.py`, `{'translate': 1, 'skip': 3, 'fail': 3}`).
         # Outside a translation (a caller inspecting the cache) the newest
         # engine that holds the code answers, as before.
-        if _active_engines:
-            return _active_engines[-1].entries.get(code, ())
+        if _translating.engines:
+            return _translating.engines[-1].entries.get(code, ())
         for eng in reversed(_all_engines):
             if code in eng.entries:
                 return eng.entries.get(code, ())
@@ -399,14 +431,15 @@ def _replay_backend(gm, example_inputs):
     eagerly and say so).
 
     Recording costs about what the eager graph costs, so a record per prompt
-    length put that cost into every new prompt's first token (#536). When the
-    graph's integer inputs are all `p * n + q` of one of them, its records at
-    two lengths are blended
-    (`CaptureTrace.blend`: every integer that differs is fitted as `p * n + q`)
-    once a third length's real record agrees with the blend at that length;
-    from then on a new length replays a blend, recording nothing. Any
-    difference the blend cannot fit leaves the graph on one record per length,
-    and the reason is kept.
+    length put that cost into every new prompt's first token (#536). So records
+    are blended (`CaptureTrace.blend`: every integer that differs between two
+    records is fitted as `p * n + q`). When the integer inputs follow one size,
+    two records make the third; when they follow two, the length of a prompt and
+    the room of its cache, four records at the corners of a rectangle make a
+    fifth (#586). Once a real record agrees with the blend at its own sizes, a
+    new combination replays a blend and records nothing. Any difference the
+    blend cannot fit leaves the graph on one record per combination, and the
+    reason is kept.
     """
     import torch
 
@@ -414,69 +447,104 @@ def _replay_backend(gm, example_inputs):
     # One record per combination of integer graph inputs: `()` for a graph whose
     # inputs are all tensors, which is the only key such a graph ever has.
     state = {"records": {}, "refused": None, "plain": None, "full": False,
-             "blend": None, "blend_refused": None, "blended": {}}
+             "blend": None, "blend_refused": None, "blended": {}, "edges": {}}
 
     def parts(held):
         return (held.trace, held.many, held.numbers, held.width) if type(held) is _Record else (held[0], held[1], {}, None)
 
-    def from_blend(key):
-        """A record at `key` made from the blend, or None when `key` is not on its line."""
-        (keys_a, n_a, rec_a), (keys_b, n_b, rec_b), drive = state["blend"]
-        if tuple(i for i, _ in key) != tuple(i for i, _ in keys_a):
-            return None
-        n = key[drive][1]
-        # Every other integer input must be the same p * n + q of the driving one.
-        for (_, va), (_, vb), (_, v) in zip(keys_a, keys_b, key):
-            if _fit(va, vb, n_a, n_b, n) != v:
-                return None
+    def mix(a, b, j, n):
+        """The integers and the record between (or beyond) `a` and `b`, where integer `j` is `n`.
+
+        Raises `ValueError` with the reason when they are not one program with sizes in it."""
+        (vals_a, rec_a), (vals_b, rec_b) = a, b
+        n_a, n_b = vals_a[j], vals_b[j]
         ta, many, nums_a, width = parts(rec_a)
-        tb, _, nums_b, _ = parts(rec_b)
-        numbers = {}
-        for i, v in nums_a.items():
-            numbers[i] = _fit(v, nums_b[i], n_a, n_b, n)
-            if numbers[i] is None:
-                return None
+        tb, many_b, nums_b, _ = parts(rec_b)
+        if many != many_b or set(nums_a) != set(nums_b):
+            raise ValueError("the records return different kinds of values")
+        numbers = {i: _fit(v, nums_b[i], n_a, n_b, n) for i, v in nums_a.items()}
+        if None in numbers.values():
+            raise ValueError("an integer output is not p * n + q of the integer input")
+        trace = ta.blend(tb, n_a, n_b, n)
+        vals = tuple(_fit(x, y, n_a, n_b, n) for x, y in zip(vals_a, vals_b))
+        return vals, (_Record(trace, many, numbers, width) if numbers else (trace, many))
+
+    def between(blend, vals):
+        """The record at `vals` made from `blend`, or None when `vals` is not in its line or plane."""
+        corners, x, y = blend
+        if y is None:
+            low, high = corners
+        else:
+            edges = state["edges"].get(vals[y])
+            if edges is None:
+                edges = mix(corners[0], corners[2], y, vals[y]), mix(corners[1], corners[3], y, vals[y])
+                if len(state["edges"]) >= 4:
+                    state["edges"].pop(next(iter(state["edges"])))
+                state["edges"][vals[y]] = edges
+            low, high = edges
+        got, record = mix(low, high, x, vals[x])
+        return record if got == vals else None
+
+    def from_blend(key):
+        """A record at `key` made from the blend, or None when `key` is not in it."""
+        where, blend = state["blend"]
+        if tuple(i for i, _ in key) != where:
+            return None
         try:
-            trace = ta.blend(tb, n_a, n_b, n)
+            return between(blend, tuple(v for _, v in key))
         except ValueError:
             return None
-        return _Record(trace, many, numbers, width) if numbers else (trace, many)
+
+    def shapes_of_blends(others, vals):
+        """The lines and rectangles of records in `others` whose integers foretell `vals`."""
+        def differ(a, b):
+            return [j for j, (p, q) in enumerate(zip(a, b)) if p != q]
+
+        def fits(a, b, j, n):
+            return tuple(_fit(p, q, a[j], b[j], n) for p, q in zip(a, b))
+
+        by_vals = dict(others)
+        for i, (a, rec_a) in enumerate(others):
+            for b, rec_b in others[i + 1:]:
+                x = differ(a, b)[0]
+                if fits(a, b, x, vals[x]) == vals:
+                    yield ((a, rec_a), (b, rec_b)), x, None
+        for a, rec_a in others:
+            for b, rec_b in others:
+                for c, rec_c in others:
+                    along, across = differ(a, b), differ(a, c)
+                    if not along or not across or set(along) & set(across):
+                        continue
+                    d = tuple(q + r - p for p, q, r in zip(a, b, c))
+                    if d not in by_vals:
+                        continue
+                    x, y = along[0], across[0]
+                    low, high = fits(a, c, y, vals[y]), fits(b, d, y, vals[y])
+                    if None not in low + high and fits(low, high, x, vals[x]) == vals:
+                        yield ((a, rec_a), (b, rec_b), (c, rec_c), (d, by_vals[d])), x, y
 
     def try_blend(key):
-        """After a new integer record: blend the first two of its kind, check the newest."""
-        if state["blend"] is not None or state["blend_refused"] is not None or not key:
+        """After a new integer record: one that others foretell is what checks their blend."""
+        if state["blend_refused"] is not None or not key:
             return
-        where = tuple(i for i, _ in key)
-        same = [(k, r) for k, r in state["records"].items() if tuple(i for i, _ in k) == where]
-        if len(same) < 3:
+        where, vals = tuple(i for i, _ in key), tuple(v for _, v in key)
+        same = [(tuple(v for _, v in k), r) for k, r in state["records"].items() if tuple(i for i, _ in k) == where]
+        found = next(shapes_of_blends(same[:-1][:8], vals), None)
+        if found is None:
             return
-        (k_a, rec_a), (k_b, rec_b), (k_c, rec_c) = same[0], same[1], same[-1]
-        # The integer that drives the others: the first the two records differ in.
-        drive = next((j for j, ((_, x), (_, y)) in enumerate(zip(k_a, k_b)) if x != y), None)
-        if drive is None:
-            return
-        n_a, n_b, n_c = k_a[drive][1], k_b[drive][1], k_c[drive][1]
-        why = None
-        if any(_fit(x, y, n_a, n_b, n_c) != z for (_, x), (_, y), (_, z) in zip(k_a, k_b, k_c)):
-            why = "the integer inputs are not p * n + q of one of them"
-        ta, many, nums_a, _ = parts(rec_a)
-        tb, _, nums_b, _ = parts(rec_b)
-        tc, many_c, nums_c, _ = parts(rec_c)
-        if why is not None:
-            pass
-        elif many != many_c or set(nums_a) != set(nums_b) or set(nums_a) != set(nums_c):
-            why = "the records return different kinds of values"
-        elif any(_fit(nums_a[i], nums_b[i], n_a, n_b, n_c) != nums_c[i] for i in nums_a):
-            why = "an integer output is not p * n + q of the integer input"
-        else:
-            try:
-                why = tc.agrees(ta.blend(tb, n_a, n_b, n_c))
-            except ValueError as exc:
-                why = str(exc)
+        state["edges"].clear()
+        trace, many, numbers, _ = parts(same[-1][1])
+        try:
+            made = parts(between(found, vals))
+            why = trace.agrees(made[0])
+            if why is None and (many, numbers) != (made[1], made[2]):
+                why = "the records return different values"
+        except ValueError as exc:
+            why = str(exc)
         if why is None:
-            state["blend"] = ((k_a, n_a, rec_a), (k_b, n_b, rec_b), drive)
+            state["blend"] = where, found
         else:
-            state["blend_refused"] = why
+            state["blend"], state["blend_refused"] = None, why
             _REPLAY_STATS["reasons"].append(f"records at different lengths are not one program with sizes in it: {why}")
 
     def refuse(reason):
@@ -768,6 +836,7 @@ class Engine:
         self._last_cause = None
         self.entries = {}  # code -> [(guard_manager, newfn)]
         self.frame_state = {}  # code -> frame_state dict
+        self.seen = None  # the values Dynamo saw change, per code (`_ensure_resume_patch`)
         # Codes Dynamo answered with SKIP or RUN_ONLY for all future frames
         # (`ConvertFrameReturn.apply_to_code`), as upstream's eval_frame keeps them:
         # a cached graph still serves its guards, anything else runs eagerly.
@@ -947,7 +1016,8 @@ class Engine:
         fs = self.frame_state.setdefault(code, {})
         self.stats["translate"] += 1
 
-        _active_engines.append(self)
+        active = _translating.engines
+        active.append(self)
         try:
             try:
                 ret = self._translate(frame, fs, static=code in self.static_codes)
@@ -964,8 +1034,7 @@ class Engine:
                 self.static_codes.add(code)
                 ret = self._translate(frame, fs, static=True)
         finally:
-            if _active_engines and _active_engines[-1] is self:
-                _active_engines.pop()
+            active.pop()
 
         cause, self._last_cause = self._last_cause, None
         gc_res = getattr(ret, "guarded_code", None)

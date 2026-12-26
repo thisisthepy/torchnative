@@ -82,6 +82,9 @@ enum Buffer {
     Owned(Vec<u8>),
     /// A private mapping: a write copies the page and never reaches the file.
     Mapped(memmap2::MmapMut),
+    /// A CPU tensor's own memory, `len` bytes at `at`, which the tensor keeps
+    /// alive (issue #586). Read only: every write door refuses such a storage.
+    Lent { at: usize, len: usize, _of: candle_core::Tensor },
 }
 
 impl std::ops::Deref for Buffer {
@@ -91,6 +94,10 @@ impl std::ops::Deref for Buffer {
         match self {
             Buffer::Owned(bytes) => bytes,
             Buffer::Mapped(map) => map,
+            // SAFETY: `at` is the first byte of the `Vec` in the tensor's candle
+            // storage, `len` its size in bytes, and `_of` keeps it. As upstream,
+            // a thread that writes to the tensor meanwhile races with this.
+            Buffer::Lent { at, len, .. } => unsafe { std::slice::from_raw_parts(*at as *const u8, *len) },
         }
     }
 }
@@ -100,6 +107,7 @@ impl std::ops::DerefMut for Buffer {
         match self {
             Buffer::Owned(bytes) => bytes,
             Buffer::Mapped(map) => map,
+            Buffer::Lent { .. } => unreachable!("a storage lent by a tensor refuses every write by name"),
         }
     }
 }
@@ -130,9 +138,9 @@ pub struct PyStorageBase {
     /// **Identity, for a storage that is a snapshot of somebody else's bytes.**
     /// Zero when this storage owns what it holds.
     ///
-    /// `TensorBase.untyped_storage()` cannot lend candle's buffer out as a
-    /// `StorageBase` -- candle owns it -- so it copies (`snapshot` below, and
-    /// docs/models/SAVE.md §3). A copy alone would lose the one thing `torch.save`
+    /// `TensorBase.untyped_storage()` makes a new handle to candle's buffer at
+    /// every call (`snapshot` below, and docs/models/SAVE.md §3). A handle alone
+    /// would lose the one thing `torch.save`
     /// reads a storage's address *for*: `torch/serialization.py:1235` keys the
     /// record table on `storage._cdata`, so two tensors that are views of one
     /// buffer must answer with one value or the file loses that they were
@@ -278,10 +286,9 @@ impl PyStorageBase {
         if self.origin != 0 {
             not_implemented(format!(
                 "torch._C shim: {op} on a storage returned by \
-                 TensorBase.untyped_storage(). That storage is a *snapshot* of \
-                 the tensor's bytes, not a window onto them -- candle owns its \
-                 buffer and cannot lend it out -- so a write here would be \
-                 invisible to the tensor it came from. Refused rather than \
+                 TensorBase.untyped_storage(). That storage is a read-only \
+                 *snapshot* of the tensor: candle owns the buffer and does \
+                 not take writes from outside. Refused rather than \
                  accepted silently: write to the tensor instead \
                  (docs/models/SAVE.md §3, storage.rs)"
             ))
@@ -312,14 +319,14 @@ pub fn set_storage_class(cls: Py<PyAny>) {
     let _ = STORAGE_CLASS.set(cls);
 }
 
-/// A storage holding `bytes`, identified as a copy of the buffer at `origin`.
+/// The `nbytes` bytes a tensor lends, identified as the buffer at `origin`.
 ///
 /// `TensorBase.untyped_storage()`'s other half. `filled` is set because bytes
-/// really did arrive -- the module docstring's invariant is "only something
-/// that actually delivered bytes may set this", and a snapshot delivers them.
+/// really are there -- the module docstring's invariant is "only something
+/// that actually delivered bytes may set this", and the tensor's are.
 pub fn snapshot(
     py: Python<'_>,
-    bytes: Vec<u8>,
+    nbytes: usize,
     origin: usize,
     lent: Option<(usize, candle_core::Tensor)>,
 ) -> PyResult<Py<PyAny>> {
@@ -343,9 +350,12 @@ pub fn snapshot(
     };
     {
         let mut me = obj.cast::<PyStorageBase>()?.borrow_mut();
-        me.len = bytes.len();
+        me.len = nbytes;
         me.off = 0;
-        me.buf = Arc::new(Buffer::Owned(bytes));
+        me.buf = Arc::new(match &lent {
+            Some((at, of)) => Buffer::Lent { at: *at, len: nbytes, _of: of.clone() },
+            None => Buffer::Owned(Vec::new()), // a tensor of no elements
+        });
         me.origin = origin;
         me.filled = true;
         me.lent = lent;

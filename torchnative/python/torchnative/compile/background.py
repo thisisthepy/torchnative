@@ -20,9 +20,12 @@ import time
 
 logger = logging.getLogger(__name__)
 
-# Two sizes of everything: a size seen to change becomes symbolic, and one graph
-# then serves every prompt and cache length.
-_PROMPTS = ((5, 64), (9, 96))
+# Prompt lengths and rooms of the cache. A size seen to change becomes symbolic, and
+# one graph then serves every length and room: the first two pairs. The graph is
+# recorded once for each pair it runs with, and from the four corners of a rectangle
+# and one more record off their diagonals to check them, the replay makes all others (issue #586). So a
+# caller's own sizes are never recorded, which in a room of 40,960 took gigabytes.
+_PROMPTS = ((5, 64), (9, 96), (13, 96), (9, 128), (13, 128), (20, 160))
 
 
 # How long after a call the thread still waits: the next token's call follows at once.
@@ -156,8 +159,8 @@ class BackgroundCompile:
             _rest_between_steps()
             _resting[me] = self._gate
             with torch.no_grad():
-                for length, room in _PROMPTS:
-                    self._converse(torch, length, room)
+                for at, (length, room) in enumerate(_PROMPTS):
+                    self._converse(torch, length, room, 3 if at < 2 else 2)
         except Exception as error:  # the model goes on uncompiled
             self.error = error
             logger.warning("compiling in the background failed; the model runs uncompiled: %s", error)
@@ -169,7 +172,7 @@ class BackgroundCompile:
             if self._stop.is_set():
                 self._drop()
 
-    def _converse(self, torch, length, room):
+    def _converse(self, torch, length, room, steps):
         """A prompt, steps, and a second turn on the same cache."""
         from transformers.cache_utils import StaticCache
 
@@ -180,8 +183,8 @@ class BackgroundCompile:
                 return
             ids = torch.cat([ids, ids[:, :1].expand(1, more)], dim=-1)
             ids = self.model.generate(
-                ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=3,
-                min_new_tokens=3, do_sample=False, pad_token_id=0,
+                ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=steps,
+                min_new_tokens=steps, do_sample=False, pad_token_id=0,
             )
 
 

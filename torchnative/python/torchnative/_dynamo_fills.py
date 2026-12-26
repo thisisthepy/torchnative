@@ -27,6 +27,7 @@ torch at module import time).
 import contextlib
 import os
 import sys
+import threading
 import types
 
 
@@ -585,6 +586,7 @@ def _guard_backward(C, state) -> None:
     engine.run_backward = run_backward
 
 
+_relaxation_lock = threading.Lock()  # two models may be compiled at once (#586)
 _relaxation_depth = 0
 _orig_assert_metadata_eq = None
 
@@ -598,22 +600,24 @@ def compile_leaf_relaxation():
     global _relaxation_depth, _orig_assert_metadata_eq
     import torch._subclasses.meta_utils as mu
 
-    if _relaxation_depth == 0:
-        _orig_assert_metadata_eq = mu.assert_metadata_eq
-        orig = _orig_assert_metadata_eq
+    with _relaxation_lock:
+        if _relaxation_depth == 0:
+            _orig_assert_metadata_eq = mu.assert_metadata_eq
+            orig = _orig_assert_metadata_eq
 
-        def _relaxed_assert_metadata_eq(assert_eq, m1, m2, *args, **kwargs):
-            kwargs["skip_leaf"] = True
-            return orig(assert_eq, m1, m2, *args, **kwargs)
+            def _relaxed_assert_metadata_eq(assert_eq, m1, m2, *args, **kwargs):
+                kwargs["skip_leaf"] = True
+                return orig(assert_eq, m1, m2, *args, **kwargs)
 
-        mu.assert_metadata_eq = _relaxed_assert_metadata_eq
+            mu.assert_metadata_eq = _relaxed_assert_metadata_eq
 
-    _relaxation_depth += 1
+        _relaxation_depth += 1
     try:
         yield
     finally:
-        _relaxation_depth -= 1
-        if _relaxation_depth == 0:
-            if _orig_assert_metadata_eq is not None:
-                mu.assert_metadata_eq = _orig_assert_metadata_eq
-                _orig_assert_metadata_eq = None
+        with _relaxation_lock:
+            _relaxation_depth -= 1
+            if _relaxation_depth == 0:
+                if _orig_assert_metadata_eq is not None:
+                    mu.assert_metadata_eq = _orig_assert_metadata_eq
+                    _orig_assert_metadata_eq = None

@@ -4107,7 +4107,13 @@ static REPLAY_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static REPLAY_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_QUANTIZED_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_VIEW_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A recorded `view` that had to copy (`aten::Unviewable::CopyInReplay`).
+pub(crate) fn note_view_copy() {
+    REPLAY_VIEW_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn note_fallback(reason: &str) {
     REPLAY_FUSED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4170,6 +4176,7 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("fused_kv_append", take(&REPLAY_FUSED_KV_APPEND))?;
     out.set_item("gqa_sdpa", take(&REPLAY_GQA_SDPA))?;
     out.set_item("same", take(&REPLAY_SAME))?;
+    out.set_item("view_copies", take(&REPLAY_VIEW_COPIES))?;
     out.set_item("quantized_linear", take(&REPLAY_QUANTIZED_LINEAR))?;
     // Whole layers; their parts are in the counts above too.
     out.set_item("decoder_layers", take(&REPLAY_LAYERS))?;
@@ -4891,7 +4898,7 @@ impl PyCaptureTrace {
             if blhd {
                 crate::sdpa_metal::OUT_BLHD.with(|c| c.set(true));
             }
-            self.issue(py, &mut env, index, kind)?;
+            self.issue(py, &mut env, index, kind).inspect_err(|err| self.note_where(py, &env, index, err))?;
             // Not taken (an ineligible call): nothing may inherit the request.
             // A stale flag would still give the right values, transposed strides.
             #[cfg(target_vendor = "apple")]
@@ -4912,6 +4919,26 @@ impl PyCaptureTrace {
         }
 
         Ok(env)
+    }
+
+    /// Adds to `err`, as a note, the node it came from and its operands' layouts:
+    /// an operator's own message says neither, and a replay has no Python frame.
+    fn note_where(&self, py: Python<'_>, env: &Env, index: usize, err: &PyErr) {
+        let node = &self.nodes[index];
+        let mut operands = Vec::new();
+        for arg in &node.args {
+            for_each_ref(arg, &mut |r| {
+                let Ok(value) = env.get(py, r) else { return };
+                let of = |name: &str| value.call_method0(name).map(|v| v.to_string()).unwrap_or_default();
+                let shape = value.getattr("shape").map(|v| v.to_string()).unwrap_or_default();
+                operands.push(format!("{shape} with strides {}", of("stride")));
+            });
+        }
+        let note = format!(
+            "torch._C capture: in the replay, at node {index} of {} ({}), whose operands are [{}]",
+            self.nodes.len(), node.op, operands.join("; ")
+        );
+        let _ = err.value(py).call_method1("add_note", (note,));
     }
 
     /// One recorded node, issued: its operands read out of `env`, the kernel
