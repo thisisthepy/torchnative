@@ -54,7 +54,7 @@ importance matrix. This module adds a door, not a method.
 
 import torch
 
-from . import FORMATS, QuantizedLinear
+from . import FORMATS, QuantizedEmbedding, QuantizedLinear
 
 # transformers is imported at module scope on purpose. `torchnative.quant`
 # reaches this module only through its PEP 562 `__getattr__`, so a machine
@@ -82,16 +82,13 @@ _MISSING_SHIM = (
 
 
 _TIED = (
-    "{name}.weight is tied to another parameter, so the checkpoint does not contain "
-    "it -- no tensor arrives for this layer, and there is nothing to quantise before "
-    "the load. Quantising it afterwards would also break the tie and *cost* memory: "
-    "the dense copy stays alive inside the embedding and the quantised head is an "
-    "additional one (2.10x all-in against 2.38x leaving it dense, docs/graph/QUANT2.md §5.4)."
+    "{name}.weight is tied to a parameter that is not an nn.Embedding's table, so the "
+    "checkpoint has no tensor for this layer and there is nothing to quantise before the load."
 )
 
 _TIED_WAY_OUT = (
     "Leave it in modules_to_not_convert -- that is what the default does -- or call "
-    "torchnative.quant.quantize_ on the loaded model and take both costs knowingly."
+    "torchnative.quant.quantize_ on the loaded model."
 )
 
 # Integer dtypes a caller may reasonably put in `dtype=` meaning "quantise the
@@ -159,9 +156,8 @@ class TorchnativeConfig(QuantizationConfigMixin):
             last parameter, and every tied weight. On SmolLM2-135M that is
             `lm_head`, and the choice is not arbitrary in either direction:
             `lm_head` is 63% of the parameters and the layer whose error lands
-            straight on the logits, and because the model ties it to the
-            embedding, replacing it *breaks the tie and costs memory* -- 2.10x
-            all-in against 2.38x with it left dense (docs/graph/QUANT2.md §5.4).
+            straight on the logits. Converted, a head tied to the embedding stays
+            tied: both read the same blocks (`QuantizedEmbedding`).
             Pass `[]` to convert everything including it, or a list of names to
             choose exactly. The resolved list is recorded on the quantizer and
             reported by `model.torchnative_quantization`, so which behaviour
@@ -346,17 +342,22 @@ class TorchnativeHfQuantizer(HfQuantizer):
         self.modules_to_not_convert = sorted(skip)
 
         tied_keys = getattr(model, "all_tied_weights_keys", None) or {}
-        tied = set()
+        tied = {}
         for a, b in tied_keys.items():
-            tied.add(a.removesuffix(".weight"))
-            tied.add(b.removesuffix(".weight"))
+            a, b = a.removesuffix(".weight"), b.removesuffix(".weight")
+            tied[a], tied[b] = b, a
+        modules = dict(model.named_modules())
 
         refused = []
         for parent_name, parent in list(model.named_modules()):
             for child_name, child in list(parent.named_children()):
+                full = f"{parent_name}.{child_name}" if parent_name else child_name
+                if gguf_formats and f"{full}.weight" in gguf_formats and QuantizedEmbedding.takes(child):
+                    QuantizedEmbedding.pending(child)
+                    self.converted.append(full)
+                    continue
                 if not isinstance(child, torch.nn.Linear):
                     continue
-                full = f"{parent_name}.{child_name}" if parent_name else child_name
                 if not should_convert_module(full, skip):
                     self.skipped.append((full, "modules_to_not_convert"))
                     continue
@@ -366,13 +367,24 @@ class TorchnativeHfQuantizer(HfQuantizer):
                         self.skipped.append((full, "dense in GGUF"))
                         continue
                 else:
-                    if full in tied:
-                        refused.append((full, _TIED.format(name=full), _TIED_WAY_OUT))
-                        continue
                     layer_fmt = fmt
                     why = _probe_shape(layer_fmt, child.in_features)
                     if why is not None:
                         refused.append((full, why, _SHAPE_WAY_OUT))
+                        continue
+                    if full in tied:
+                        table = modules.get(tied[full])
+                        if not QuantizedEmbedding.takes(table):
+                            refused.append((full, _TIED.format(name=full), _TIED_WAY_OUT))
+                            continue
+                        # One tensor arrives, for the table; the head gets its blocks.
+                        head = QuantizedLinear(child.in_features, child.out_features, None, child.bias, fmt)
+                        setattr(parent, child_name, head)
+                        QuantizedEmbedding.pending(table, fmt, [head])
+                        model.all_tied_weights_keys = {
+                            k: v for k, v in tied_keys.items() if f"{full}.weight" not in (k, v)
+                        }
+                        self.converted += [full, tied[full]]
                         continue
                 if child.weight.device.type != "meta":
                     self.swapped_before_weights = False
@@ -424,7 +436,7 @@ class TorchnativeHfQuantizer(HfQuantizer):
 
     def param_needs_quantization(self, model, param_name, **kwargs):
         module, tensor_name = get_module_from_name(model, param_name)
-        return tensor_name == "weight" and isinstance(module, QuantizedLinear)
+        return tensor_name == "weight" and isinstance(module, (QuantizedLinear, QuantizedEmbedding))
 
     def get_quantize_ops(self):
         return _QuantizeOnLoad(self)
@@ -435,7 +447,7 @@ class TorchnativeHfQuantizer(HfQuantizer):
         unfilled = [
             name
             for name, module in model.named_modules()
-            if isinstance(module, QuantizedLinear) and module.qweight is None
+            if isinstance(module, (QuantizedLinear, QuantizedEmbedding)) and module.qweight is None
         ]
         if unfilled:
             raise RuntimeError(

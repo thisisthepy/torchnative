@@ -4975,6 +4975,9 @@ impl PyCaptureTrace {
                 REPLAY_QUANTIZED_LINEAR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::quant::quantized_linear_call(py, &args)?.into_bound(py)
             }
+            None if node.op == crate::quant::QUANTIZED_EMBEDDING_OP => {
+                crate::quant::quantized_embedding_call(py, &args)?.into_bound(py)
+            }
             None => {
                 REPLAY_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::aten::aten_dispatch(py, &node.op, &args, kwargs.as_ref())?.into_bound(py)

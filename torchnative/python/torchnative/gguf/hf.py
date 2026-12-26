@@ -254,10 +254,12 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
     if keep_blocks:
         from transformers.quantizers.base import HfQuantizer
         from transformers.quantizers.quantizers_utils import should_convert_module
+        from torchnative.quant import QuantizedEmbedding
 
         skip = HfQuantizer.get_modules_to_not_convert(skeleton, modules_to_not_convert)
         for mod_name, mod in skeleton.named_modules():
-            if isinstance(mod, torch.nn.Linear) and should_convert_module(mod_name, skip):
+            table = QuantizedEmbedding.takes(mod)
+            if (table or isinstance(mod, torch.nn.Linear)) and should_convert_module(mod_name, skip):
                 prefix = f"{mod_name}." if mod_name else ""
                 linear_weights.add(f"{prefix}weight")
         for dst_key, src_key in (getattr(skeleton, "all_tied_weights_keys", None) or {}).items():
@@ -300,7 +302,11 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
         # blocks of `token_embd.weight` so `lm_head` becomes a `QuantizedLinear`
         # instead of falling back to a 4x larger float32 dense `nn.Linear` (#186).
         for dst_key, src_key in tied_weights.items():
-            if dst_key in linear_weights and dst_key not in state_dict and src_key in hf_to_gguf:
+            if dst_key in linear_weights and isinstance(state_dict.get(src_key), _GGUFBlockCarrier):
+                # The embedding reads its rows from the same blocks (`QuantizedEmbedding`).
+                state_dict.setdefault(dst_key, state_dict[src_key])
+                report.kept_blocks.append(dst_key)
+            elif dst_key in linear_weights and dst_key not in state_dict and src_key in hf_to_gguf:
                 src_gguf_name, src_info = hf_to_gguf[src_key]
                 if src_info.kind == "block" and len(src_info.shape) == 2:
                     perm_heads = _llama_permute_heads(src_gguf_name, config) if is_llama else None
