@@ -7,8 +7,10 @@ use candle_core::{Device, Result, Tensor};
 use half::f16;
 
 /// Activation rows from which the weight is widened a part at a time and given
-/// to the dense product, which then uses each widened value many times.
-const DENSE_ROWS: usize = 5;
+/// to the dense product, which then uses each widened value many times. Below it a
+/// row has the bits it has alone, as with the integer kernels: the check of drafted
+/// tokens has to choose the tokens that decoding would.
+const DENSE_ROWS: usize = 32;
 
 /// Weight rows widened at a time there.
 const PART: usize = 512;
@@ -18,17 +20,32 @@ const PART: usize = 512;
 pub(crate) fn multiply(weight: &[f16], out: usize, cols: usize, x: &Tensor) -> Result<Vec<f32>> {
     let rows = x.elem_count() / cols.max(1);
     let mut product = vec![0f32; rows * out];
-    if cfg!(target_arch = "aarch64") && rows < DENSE_ROWS {
+    if cfg!(target_arch = "aarch64") && (1..DENSE_ROWS).contains(&rows) {
         let x = x.flatten_all()?.to_vec1::<f32>()?;
-        for (x, product) in x.chunks_exact(cols).zip(product.chunks_exact_mut(out)) {
-            // Groups of four rows, whose part of the output is a cache line or more.
-            crate::host_rows::split_out(product, 16, 256, |first, part| {
-                let mut row = first * 16;
-                for four in part.chunks_mut(4) {
-                    dot(&weight[row * cols..(row + four.len()) * cols], x, four);
-                    row += four.len();
+        // Four rows of the weight meet every row of `x` while the cache holds them, so
+        // the output is made the other way round: 16 rows of the weight, whose part is
+        // a cache line or more, by all of `x`.
+        let mut turned = if rows == 1 { Vec::new() } else { vec![0f32; rows * out] };
+        let to = if rows == 1 { &mut product } else { &mut turned };
+        crate::host_rows::split_out(to, 16 * rows, 256, |first, part| {
+            let mut row = first * 16;
+            for part in part.chunks_mut(4 * rows) {
+                let n = part.len() / rows;
+                let four = &weight[row * cols..(row + n) * cols];
+                let mut made = [0f32; 4];
+                for (at, x) in x.chunks_exact(cols).enumerate() {
+                    dot(four, x, &mut made[..n]);
+                    for (r, made) in made[..n].iter().enumerate() {
+                        part[r * rows + at] = *made;
+                    }
                 }
-            });
+                row += n;
+            }
+        });
+        for (at, product) in product.chunks_exact_mut(out).enumerate().take(if rows == 1 { 0 } else { rows }) {
+            for (product, turned) in product.iter_mut().zip(turned.chunks_exact(rows)) {
+                *product = turned[at];
+            }
         }
         return Ok(product);
     }

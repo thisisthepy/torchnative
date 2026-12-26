@@ -84,25 +84,36 @@ pub fn try_index(source: &Tensor, dim: usize, max: bool) -> Option<candle_core::
 
 /// Each slice of `n` elements in turn: the first NaN's index, else the first
 /// index no later element beats.
+///
+/// The value first, sixteen elements side by side, then its place: greedy decoding asks
+/// for one of 150,000 per token (#609).
 fn scan<T: Copy + PartialOrd>(data: &[T], n: usize, max: bool) -> Vec<i64> {
+    const LANES: usize = 16;
+    fn best_of<T: Copy + PartialOrd>(row: &[T], better: impl Fn(T, T) -> bool) -> (T, bool) {
+        let mut best = [row[0]; LANES];
+        let mut nan = [false; LANES];
+        let blocks = row.chunks_exact(LANES);
+        let rest = blocks.remainder();
+        let mut take = |k: usize, s: T| {
+            nan[k] |= s != s;
+            best[k] = if better(s, best[k]) { s } else { best[k] };
+        };
+        for block in blocks {
+            for k in 0..LANES {
+                take(k, block[k]);
+            }
+        }
+        for (k, &s) in rest.iter().enumerate() {
+            take(k, s);
+        }
+        let all = best.iter().copied().reduce(|a, b| if better(b, a) { b } else { a });
+        (all.expect("LANES is not zero"), nan.contains(&true))
+    }
     data.chunks_exact(n)
         .map(|row| {
-            let mut best = row[0];
-            if best != best {
-                return 0;
-            }
-            let mut at = 0usize;
-            for (i, &s) in row.iter().enumerate().skip(1) {
-                if s != s {
-                    return i as i64;
-                }
-                let better = if max { s > best } else { s < best };
-                if better {
-                    best = s;
-                    at = i;
-                }
-            }
-            at as i64
+            let (best, nan) = if max { best_of(row, |a, b| a > b) } else { best_of(row, |a, b| a < b) };
+            let at = if nan { row.iter().position(|s| s != s) } else { row.iter().position(|s| *s == best) };
+            at.expect("the best element or the NaN is in the row") as i64
         })
         .collect()
 }
