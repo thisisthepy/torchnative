@@ -260,7 +260,7 @@ impl PackedIntegers {
 
     /// `multiply` of floats: they are not rounded to 8 bits, but to steps of a 16256th
     /// of the largest value of their row, `128 * high + low` with 8 bits in each.
-    pub(crate) fn multiply_floats(&self, x: &[f32]) -> Vec<f32> {
+    pub(crate) fn multiply_floats(&self, x: &[f32], finish: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
         const LARGEST: f32 = 127.0 * 128.0;
         let mut halves = vec![0i8; 2 * x.len()];
         let mut steps = Vec::with_capacity(x.len() / self.cols);
@@ -278,10 +278,17 @@ impl PackedIntegers {
             steps.push(step);
         }
         let sums = self.multiply(&halves, |_, _| ());
-        let mut out = Vec::with_capacity(sums.len() / 2);
-        for (sums, step) in sums.chunks_exact(2 * self.rows).zip(steps) {
+        const PART: usize = 1 << 10;
+        let mut out = vec![0f32; sums.len() / 2];
+        for ((out, sums), step) in out.chunks_exact_mut(self.rows).zip(sums.chunks_exact(2 * self.rows)).zip(steps) {
             let (high, low) = sums.split_at(self.rows);
-            out.extend(high.iter().zip(low).map(|(high, low)| (128.0 * high + low) * step));
+            crate::host_rows::split_out(out, PART, 1 << 14, |part, out| {
+                let at = part * PART;
+                for ((out, high), low) in out.iter_mut().zip(&high[at..]).zip(&low[at..]) {
+                    *out = (128.0 * high + low) * step;
+                }
+                finish(at, out);
+            });
         }
         out
     }
