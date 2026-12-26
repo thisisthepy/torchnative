@@ -4826,7 +4826,9 @@ impl PyCaptureTrace {
         inputs: &Bound<'py, PyAny>,
         release: bool,
     ) -> PyResult<Env> {
-        if is_active() {
+        // This thread's recording: one made on another thread sees none of these
+        // operations, and a request must not fail because of it (#582).
+        if is_active() && RECORDER.with(|r| r.try_borrow().map_or(true, |r| r.is_some())) {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "torch._C capture: cannot replay a trace while recording -- the replay's \
                  ops would be recorded as if the program had issued them",

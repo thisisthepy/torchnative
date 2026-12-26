@@ -1,0 +1,138 @@
+"""`torchnative.compile.in_background`: answers at once, faster when the graphs are ready (issue #582).
+
+A request must never wait for a compile and must never get another answer because
+of one: not while the thread is tracing, not with its graphs, not for a call it did
+not foresee.
+"""
+
+import gc
+import os
+import sys
+import threading
+import time
+import weakref
+
+os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+
+import torch
+
+import _skip
+from torchnative.compile import _all_engines, in_background
+from transformers import LlamaConfig, LlamaForCausalLM
+from transformers.cache_utils import DynamicCache, StaticCache
+
+
+def _model(fmt=None):
+    torch._dynamo.pgo.reset_code_state()
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(LlamaConfig(
+        vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, max_position_embeddings=512)).eval()
+    if fmt:
+        from torchnative.quant import quantize_
+
+        quantize_(model, fmt)
+    return model
+
+
+def _ask(model, ids, new=8, cache=None, **kw):
+    cache = cache if cache is not None else StaticCache(config=model.config, max_cache_len=ids.shape[1] + new)
+    return model.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=new,
+                          do_sample=False, eos_token_id=None, pad_token_id=0, **kw)
+
+
+def _state(model):
+    background = model.torchnative_compile["background"]
+    return background, background.engine
+
+
+def _prompts():
+    torch.manual_seed(3)
+    return [torch.randint(0, 128, (1, n)) for n in (3, 8, 21, 40)]
+
+
+def test_answers_before_during_and_after_are_those_of_the_plain_model():
+    for fmt in (None, "q4_0"):
+        plain = _model(fmt)
+        prompts = _prompts()
+        want = [_ask(plain, ids) for ids in prompts]
+        fast = in_background(plain)
+        background, engine = _state(fast)
+        asked = 0
+        while not background._done.is_set() or not asked:
+            assert torch.equal(_ask(fast, prompts[asked % 4]), want[asked % 4]), f"{fmt}: another answer during the compile"
+            asked += 1
+        assert background.ready, background.error
+        made, hits = engine.stats["translate"], engine.stats["hit"]
+        missed = engine.stats.get("missed", 0)
+        for ids, answer in zip(prompts, want):
+            assert torch.equal(_ask(fast, ids), answer), f"{fmt}: another answer with the graphs"
+        assert engine.stats["translate"] == made and engine.stats.get("missed", 0) == missed, engine.stats
+        assert engine.stats["hit"] == hits + 8 * len(prompts), "a step did not use a graph"
+        background.stop()
+
+
+def test_the_given_model_is_not_changed_and_shares_the_weights():
+    plain = _model()
+    before = {name: id(p) for name, p in plain.named_parameters()}
+    fast = in_background(plain)
+    background, engine = _state(fast)
+    assert "forward" not in vars(plain) and "generate" not in vars(plain) and not hasattr(plain, "torchnative_compile")
+    assert {name: id(p) for name, p in fast.named_parameters()} == before
+    # Another user of the model switches its attention meanwhile.
+    plain.config._attn_implementation = "eager"
+    assert background.wait(120), background.error
+    assert fast.config._attn_implementation == "sdpa"
+    background.stop()
+
+
+def test_a_call_nobody_foresaw_runs_uncompiled_and_compiles_nothing():
+    plain = _model()
+    fast = in_background(plain)
+    background, engine = _state(fast)
+    assert background.wait(120), background.error
+    made = engine.stats["translate"]
+    ids = _prompts()[1]
+    assert torch.equal(_ask(fast, ids, cache=DynamicCache(config=plain.config)), _ask(plain, ids, cache=DynamicCache(config=plain.config)))
+    pair = torch.cat([ids, ids.flip(1)])
+    assert torch.equal(_ask(fast, pair), _ask(plain, pair))
+    assert engine.stats["translate"] == made
+    assert engine.stats["missed"] > 0
+    background.stop()
+
+
+def test_a_failed_compile_leaves_a_model_that_answers():
+    plain = _model()
+
+    def refuse(gm, example_inputs):
+        raise RuntimeError("no such back end")
+
+    fast = in_background(plain, backend=refuse)
+    background, engine = _state(fast)
+    assert not background.wait(120) and background.error is not None
+    ids = _prompts()[0]
+    assert torch.equal(_ask(fast, ids), _ask(plain, ids))
+
+
+def test_stopping_frees_the_weights():
+    plain = _model()
+    weight = weakref.ref(plain.model.layers[0].mlp.up_proj)
+    fast = in_background(plain)
+    background, engine = _state(fast)
+    background.stop()
+    assert not background.ready
+    background._done.wait(120)
+    ids = _prompts()[0]
+    _ask(fast, ids)  # still answers
+    background._thread.join(10)
+    assert engine not in _all_engines
+    held = weakref.ref(fast)
+    del plain, fast, background, engine
+    gc.collect()
+    assert weight() is None and held() is None, "a stopped model is still held"
+
+
+if __name__ == "__main__":
+    only = sys.argv[1:]
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and (not only or any(o in n for o in only))]
+    raise SystemExit(1 if _skip.run_tests(tests, suite="test_background_compile") else 0)

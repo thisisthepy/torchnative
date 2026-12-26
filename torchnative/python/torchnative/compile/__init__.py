@@ -16,6 +16,7 @@ import functools
 import gc
 import inspect
 import sys
+import threading
 import types
 
 __all__ = [
@@ -788,6 +789,9 @@ class Engine:
         self.known = set()
         self.swaps = []  # (fn, orig_code, tramp_code)
         self.translating = 0
+        # The one thread that may translate; in any other a frame without a graph runs
+        # as it is (`in_background`). None: every thread translates.
+        self.translator = None
         self.debug = False
 
         _all_engines.append(self)
@@ -903,6 +907,10 @@ class Engine:
             if ok:
                 self.stats["hit"] += 1
                 return newfn(*args, **kwargs)
+
+        if self.translator is not None and self.translator != threading.get_ident():
+            self.stats["missed"] = self.stats.get("missed", 0) + 1
+            return fn(*args, **kwargs)
 
         if code in self.skip_codes:
             self.stats["skip"] += 1
@@ -1374,6 +1382,9 @@ def attach_to_module(model, *, backend=None, resolution=None, graph_runs_on=None
     }
     model.forward = compiled_forward
     return model
+
+
+from .background import in_background  # noqa: E402
 
 
 def compile(model_or_fn=None, *, backend="eager", monitor_roots=None, **options):
