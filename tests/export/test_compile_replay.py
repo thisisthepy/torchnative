@@ -1287,6 +1287,35 @@ def test_a_cat_of_one_tensor_and_empties_hands_the_tensor_on_without_the_copy():
     print("ok   compile_replay: cat([empty, k]) hands k on when nothing can tell, and copies when k is returned")
 
 
+def test_a_recording_lets_go_of_what_the_program_let_go_of():
+    """A prompt of 256 tokens recorded with every intermediate took 2.8 GB for Gemma 4 E4B."""
+    import weakref
+
+    import torch
+    C = torch._C
+
+    x = torch.randn(4, 8)
+    C._capture_begin([x], in_place=True)
+    first = x * 2
+    kept = first + 1
+    seen = weakref.ref(first)
+    del first
+    twice = kept.add_(1).mul_(2)  # one object three times
+    assert seen() is None, "the recording holds a result nobody else does"
+    many = [weakref.ref(t) for t in (twice.exp(), twice.sin(), twice.cos())]
+    out = twice.view(8, 4) * twice.sum()
+    assert [r() for r in many] == [None] * 3
+    seen = weakref.ref(kept)
+    del kept, twice
+    out = out - 1
+    out = out * 3
+    assert seen() is None, "an object that in-place operators returned is held"
+    trace = C._capture_end([out])
+    for given in (x, torch.randn(4, 8)):
+        want = (given * 2 + 1 + 1) * 2
+        assert torch.equal(trace.replay([given])[0], (want.view(8, 4) * want.sum() - 1) * 3)
+
+
 def test_a_graph_the_recorder_refuses_runs_eagerly_and_says_why():
     """The back end itself, handed a graph whose shape depends on data (`nonzero`):
     the recorder refuses it by name, every call runs the graph as it is, and the
