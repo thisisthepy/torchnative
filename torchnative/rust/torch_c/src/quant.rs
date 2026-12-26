@@ -27,7 +27,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor, QuantizedType};
+use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
 use candle_core::{Device, Module};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
@@ -321,12 +321,10 @@ fn quantized_linear_py(
 
 /// Rows from which `_quantized_linear` dequantises the weight and runs the
 /// dense GEMM instead of QMatMul (issue #541). `TORCHNATIVE_QPREFILL_ROWS`
-/// overrides it; `0` turns the dense route off.
-fn prefill_rows() -> usize {
-    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| {
-        std::env::var("TORCHNATIVE_QPREFILL_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(32)
-    })
+/// overrides `default`; `0` turns the dense route off.
+fn prefill_rows(default: usize) -> usize {
+    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| std::env::var("TORCHNATIVE_QPREFILL_ROWS").ok().and_then(|v| v.parse().ok())).unwrap_or(default)
 }
 
 /// `q.dequantize(cpu)` split by rows across the barrier pool: the same
@@ -357,27 +355,94 @@ fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Re
     }
 }
 
+/// The dense route on Apple (issue #610): each thread takes a tile of the weight
+/// at a time, dequantises it into a buffer that stays in the cache, and adds the
+/// tile's product to the output. The whole weight as floats is several times
+/// the cache, and writing and reading it cost more than multiplying a prompt of
+/// 128 rows. The tiles depend on the shapes only, not on the threads.
+#[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Result<Vec<f32>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    extern "C" {
+        // Accelerate's, which candle links: the BLAS symbol, by reference and by columns.
+        fn sgemm_(
+            transa: *const u8, transb: *const u8, m: *const i32, n: *const i32, k: *const i32, alpha: *const f32,
+            a: *const f32, lda: *const i32, b: *const f32, ldb: *const i32, beta: *const f32, c: *mut f32, ldc: *const i32,
+        );
+    }
+    /// Columns of a tile: whole blocks of every format.
+    const WIDTH: usize = 768;
+    thread_local! {
+        static TILE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let rows = x.len() / k;
+    // A longer prompt pays for a larger tile: the GEMM packs `x` once for each.
+    let height = if rows < 256 { 128 } else { 256 };
+    let mut out = vec![0f32; rows * n];
+    let (next, failed) = (AtomicUsize::new(0), std::sync::Mutex::new(None));
+    let out_ptr = out.as_mut_ptr() as usize;
+    candle_core::utils::barrier_pool().execute(|_| {
+        TILE.with_borrow_mut(|tile| {
+            tile.resize(height * WIDTH, 0.0);
+            loop {
+                let start = next.fetch_add(height, Ordering::Relaxed);
+                if start >= n {
+                    return;
+                }
+                let high = height.min(n - start);
+                for from in (0..k).step_by(WIDTH) {
+                    let width = WIDTH.min(k - from);
+                    let tile = &mut tile[..high * width];
+                    if let Err(e) = q.dequantize_tile(start, from, width, tile) {
+                        *failed.lock().unwrap() = Some(e);
+                        return;
+                    }
+                    let beta = if from == 0 { 0f32 } else { 1f32 };
+                    // SAFETY: by columns, the tile is `width x high`, `x` from `from` on
+                    // `k x rows`, and the output from `start` on `n x rows`, all inside
+                    // their buffers. No other thread has these `high` columns of the
+                    // output, which outlives `execute`.
+                    unsafe {
+                        sgemm_(
+                            &b'T', &b'N', &(high as i32), &(rows as i32), &(width as i32), &1f32,
+                            tile.as_ptr(), &(width as i32), x.as_ptr().add(from), &(k as i32),
+                            &beta, (out_ptr as *mut f32).add(start), &(n as i32),
+                        );
+                    }
+                }
+            }
+        })
+    });
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
+}
+
 /// Which prefill route an interleaved Q4_0/Q8_0 weight takes: `int` (QMatMul's
 /// four-row `sdot`/`smmla` tiles, the decode path's own bits) or `dense`
-/// (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL` picks one; the
-/// default is `dense` on Apple, whose float GEMM runs on the AMX unit, and
-/// `int` elsewhere, where the float GEMM is candle's own NEON one.
-fn prefill_kernel_is_int() -> bool {
-    static INT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *INT.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
-        Ok("dense") => false,
-        Ok("int") => true,
-        _ => !cfg!(target_vendor = "apple"),
+/// (dequantise and float GEMM). `TORCHNATIVE_QPREFILL_KERNEL` picks one, `dense`
+/// from 32 rows. The default is `int`, but on Apple, whose float GEMM runs on the
+/// AMX unit, `dense` from `INTERLEAVED_ROWS`. `None` where it is `int` for any
+/// number of rows, else the rows from which it is `dense`.
+fn interleaved_dense_rows() -> Option<usize> {
+    /// Issue #610, whole prompts on an M1: the two take the same time at about 80
+    /// tokens with Gemma 4 E4B (q4_0) and 130 to 190 with Qwen3-0.6B (q4_0, q8_0).
+    const INTERLEAVED_ROWS: usize = 96;
+    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
+        Ok("dense") => Some(prefill_rows(32)),
+        Ok("int") => None,
+        _ => cfg!(target_vendor = "apple").then(|| prefill_rows(INTERLEAVED_ROWS)),
     })
 }
 
 fn prefill_dense(rows: usize, q: &QTensor) -> bool {
-    let threshold = prefill_rows();
+    let threshold = if q.is_interleaved() { interleaved_dense_rows().unwrap_or(0) } else { prefill_rows(32) };
     threshold != 0
         && rows >= threshold
         && q.device().is_cpu()
         && !matches!(q.dtype(), GgmlDType::F32 | GgmlDType::F16 | GgmlDType::BF16)
-        && !(q.is_interleaved() && prefill_kernel_is_int())
 }
 
 /// The node name a capture records `_C._quantized_linear` under.
@@ -395,22 +460,43 @@ pub(crate) fn quantized_linear_call(py: Python<'_>, args: &Bound<'_, pyo3::types
 pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core::Result<candle_core::Tensor> {
     // Rebuilt per call, and that is cheap on purpose: `from_arc` is an `Arc`
     // clone and a match for every quantised format. It is *not* cheap for
-    // F32/F16/BF16, where it dequantises -- but those are the control path,
-    // not the shipping one.
+    // F32/BF16, where it dequantises -- but those are the control path, not the
+    // shipping one.
     let (out_features, in_features) = q.shape().dims2()?;
     let rows: usize = x.dims()[..x.dims().len() - 1].iter().product();
+    if q.dtype() == GgmlDType::F16 && q.device().is_cpu() {
+        let bytes = q.data()?;
+        // SAFETY: any two bytes are an `f16`; what is not aligned is left out.
+        let (head, weight, tail) = unsafe { bytes.align_to::<half::f16>() };
+        if head.is_empty() && tail.is_empty() {
+            let out = crate::half_linear::multiply(weight, out_features, in_features, x)?;
+            let mut dims = x.dims().to_vec();
+            *dims.last_mut().unwrap() = out_features;
+            return candle_core::Tensor::from_vec(out, dims, &Device::Cpu);
+        }
+    }
     if prefill_dense(rows, q) {
         // Issue #541: a prefill multiplies many activation rows by the same
         // weight, and there a fast dense GEMM (Accelerate's on Apple) beats
         // the integer kernels even with the weight dequantised first, so from
-        // `prefill_rows()` rows the weight is dequantised once and the
+        // `prefill_dense`'s rows the weight is dequantised once and the
         // activation is not quantised at all. The result is not the decode
         // path's bits (no activation rounding), which is the trade the issue
         // asked for; tokens are checked by the bench.
-        let w = dequantize_parallel(q, out_features, in_features)?;
-        let x2 = x.reshape((rows, in_features))?;
         let mut dims = x.dims().to_vec();
         *dims.last_mut().unwrap() = out_features;
+        #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+        {
+            let (guard, layout) = x.storage_and_layout();
+            if let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) =
+                (&*guard, layout.contiguous_offsets())
+            {
+                let out = multiply_tiles(q, &data[from..to], out_features, in_features)?;
+                return candle_core::Tensor::from_vec(out, dims, &Device::Cpu);
+            }
+        }
+        let w = dequantize_parallel(q, out_features, in_features)?;
+        let x2 = x.reshape((rows, in_features))?;
         x2.matmul(&w.t()?)?.reshape(dims)
     } else {
         let mm = QMatMul::from_arc(Arc::clone(q))?;
@@ -660,82 +746,26 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
     crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
 }
 
-/// GGML blocks left in the file they came from: a private, read-only mapping.
-///
-/// For a table of which a step reads a row or two. Gemma 4 E4B's per-layer
-/// embeddings are 2.3 GB of `q6_K`, more than a phone has to spare, and a token
-/// needs 9 kB of them. A row costs a page fault the first time, and its pages
-/// can be dropped by the system at any time.
-struct MappedBlocks {
-    map: memmap2::Mmap,
-    dtype: GgmlDType,
-}
-
-impl MappedBlocks {
-    /// The blocks in memory, for the uses that read all of them.
-    fn owned(&self) -> Box<dyn QuantizedType> {
-        self.dtype.from_data(Cow::Borrowed(&self.map))
-    }
-}
-
-impl QuantizedType for MappedBlocks {
-    fn dtype(&self) -> GgmlDType {
-        self.dtype
-    }
-    fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> candle_core::Result<()> {
-        self.owned().matmul_t(mkn, lhs, dst)
-    }
-    fn matmul_t_f16(
-        &self,
-        mkn: (usize, usize, usize),
-        lhs: &[half::f16],
-        dst: &mut [half::f16],
-    ) -> candle_core::Result<()> {
-        self.owned().matmul_t_f16(mkn, lhs, dst)
-    }
-    fn matmul_t_i8(&self, mkn: (usize, usize, usize), lhs: &[i8], dst: &mut [f32]) -> candle_core::Result<()> {
-        self.owned().matmul_t_i8(mkn, lhs, dst)
-    }
-    fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> candle_core::Result<candle_core::CpuStorage> {
-        self.owned().embedding(ids, rows, hidden)
-    }
-    fn dequantize(&self, elem_count: usize) -> candle_core::Result<candle_core::CpuStorage> {
-        self.owned().dequantize(elem_count)
-    }
-    fn storage_size_in_bytes(&self) -> usize {
-        self.map.len()
-    }
-    fn data(&self) -> Cow<'_, [u8]> {
-        Cow::Borrowed(&self.map)
-    }
-    fn dequantize_rows(&self, cols: usize, start: usize, out: &mut [f32]) {
-        let row = cols / self.dtype.block_size() * self.dtype.type_size();
-        for (i, out) in out.chunks_exact_mut(cols).enumerate() {
-            let blocks = &self.map[(start + i) * row..][..row];
-            self.dtype.from_data(Cow::Borrowed(blocks)).dequantize_rows(cols, 0, out);
-        }
-    }
-    fn block_size(&self) -> usize {
-        self.dtype.block_size()
-    }
-    fn from_float(&mut self, _: &[f32]) {
-        unreachable!("mapped blocks are only read")
-    }
-    fn from_float_imatrix(&mut self, _: &[f32], _: &[f32], _: usize) {
-        unreachable!("mapped blocks are only read")
-    }
-    /// Not the weight's size: candle interleaves a storage of that size when it
-    /// makes a `QTensor`, which would read the whole table into memory.
-    fn size(&self) -> usize {
-        0
-    }
-}
-
-/// `_C._quantized_mapped(path, offset, shape, format)` -- `_quantized_from_blob`
-/// of a part of a file, which stays there (`MappedBlocks`).
+/// `_C._quantized_packed(t)` -- the bytes of a weight in the order this CPU's
+/// kernels read, or None for a weight they read as GGML has it. Written to a
+/// file, `_quantized_mapped(..., packed=True)` multiplies from there.
 #[pyfunction]
-#[pyo3(name = "_quantized_mapped")]
-fn quantized_mapped(py: Python<'_>, path: std::path::PathBuf, offset: u64, shape: (usize, usize), format: &str) -> PyResult<Py<PyAny>> {
+#[pyo3(name = "_quantized_packed")]
+fn quantized_packed<'py>(py: Python<'py>, tensor: PyTensorBase) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    let q = tensor.qtensor("torch._C._quantized_packed")?;
+    Ok(q.packed().map(|packed| PyBytes::new(py, packed)))
+}
+
+/// `_C._quantized_mapped(path, offset, shape, format, by_row)`: `_quantized_from_blob`
+/// of a part of a file, which stays there: a private, read-only mapping whose
+/// pages the system reads at the first use and may drop at any time. Gemma 4 E4B
+/// is 4.8 GB of blocks, more than a phone has to spare, and a token reads 9 kB
+/// of the 2.2 GB of its per-layer embeddings. `by_row` is for such a table; a
+/// layer's weight is read from end to end. `packed` is for the bytes of
+/// `_quantized_packed`, written by a CPU of this kind.
+#[pyfunction]
+#[pyo3(name = "_quantized_mapped", signature = (path, offset, shape, format, by_row=true, packed=false))]
+fn quantized_mapped(py: Python<'_>, path: std::path::PathBuf, offset: u64, shape: (usize, usize), format: &str, by_row: bool, packed: bool) -> PyResult<Py<PyAny>> {
     const OP: &str = "torch._C._quantized_mapped";
     let dtype = format_from_name(OP, format)?;
     let (rows, cols) = shape;
@@ -758,8 +788,17 @@ fn quantized_mapped(py: Python<'_>, path: std::path::PathBuf, offset: u64, shape
     let map = unsafe { memmap2::MmapOptions::new().offset(offset).len(len).map(&file) }?;
     // Neighbouring rows have nothing to do with each other.
     #[cfg(unix)]
-    let _ = map.advise(memmap2::Advice::Random);
-    let storage = QStorage::Cpu(Box::new(MappedBlocks { map, dtype }));
+    if by_row {
+        let _ = map.advise(memmap2::Advice::Random);
+    }
+    #[cfg(not(unix))]
+    let _ = by_row;
+    let storage = if packed {
+        candle_core::quantized::shared_packed(dtype, rows, map)
+    } else {
+        candle_core::quantized::shared(dtype, map)
+    };
+    let storage = QStorage::Cpu(storage.map_err(|e| candle_err(OP, e))?);
     let q = QTensor::new(storage, shape).map_err(|e| candle_err(OP, e))?;
     let wrapped = PyTensorBase::quantized(Arc::new(q), TorchDType::Float32);
     crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
@@ -877,6 +916,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_embedding_py, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_linear_srq_py, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_mapped, m)?)?;
+    m.add_function(wrap_pyfunction!(quantized_packed, m)?)?;
+    m.add_function(wrap_pyfunction!(crate::available::memory_available, m)?)?;
     Ok(())
 }
 

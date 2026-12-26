@@ -72,14 +72,43 @@ def test_a_table_left_in_its_file_answers_like_one_in_memory():
             for ids in (torch.tensor([[258, 0, 5], [5, 2, 7]]), torch.arange(259), torch.tensor(3)):
                 assert torch.equal(torch._C._quantized_embedding(ids, mapped), torch._C._quantized_embedding(ids, blocks)), fmt
             assert torch.equal(torch._C._dequantize(mapped), torch._C._dequantize(blocks))
-            x = torch.randn(3, 256)
-            # In memory the blocks lie in groups of four rows, whose kernel adds in another order.
-            got, want = (torch._C._quantized_linear(x, q, None) for q in (mapped, blocks))
-            assert torch.allclose(got, want, rtol=0, atol=1e-6 * want.abs().max().item()), fmt
+            for rows in (1, 3, 4, 13, 40):
+                x = torch.randn(rows, 256)
+                for x in (x, (x * 40).clamp(-128, 127).to(torch.int8)):
+                    got, want = (torch._C._quantized_linear(x, q, None) for q in (mapped, blocks))
+                    assert torch.equal(got, want), (fmt, rows, x.dtype)
             assert mapped.shape == blocks.shape and torch._C._quantized_nbytes(mapped) == torch._C._quantized_nbytes(blocks)
         _raises(ValueError, lambda: torch._C._quantized_mapped(path, 8192, (259, 256), "q6_k"), "past the end")
         _raises(ValueError, lambda: torch._C._quantized_mapped(path, 0, (4, 100), "q6_k"), "per block")
         del mapped
+
+
+def test_a_weight_multiplies_from_a_file_of_its_packed_bytes():
+    if torch._C._quantized_rows_kernel() == "ggml":
+        _skip.skip("this CPU has no packed order")
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "packed.bin")
+        for fmt in ("q4_0", "q8_0"):
+            weight = torch._C._quantize(torch.randn(64, 256), fmt)
+            packed = torch._C._quantized_packed(weight)
+            with open(path, "wb") as f:
+                f.write(b"x" * 64 + packed)
+            mapped = torch._C._quantized_mapped(path, 64, (64, 256), fmt, False, True)
+            assert torch._C._quantized_blob(mapped) == torch._C._quantized_blob(weight), fmt
+            for rows in (1, 7):
+                x = torch.randn(rows, 256)
+                assert torch.equal(torch._C._quantized_linear(x, mapped, None), torch._C._quantized_linear(x, weight, None)), (fmt, rows)
+            del mapped
+        assert torch._C._quantized_packed(torch._C._quantize(torch.randn(64, 256), "q6_k")) is None
+
+
+def test_the_memory_available_is_a_part_of_all_there_is():
+    free = torch._C._memory_available()
+    if sys.platform in ("darwin", "linux", "android", "win32"):
+        assert 2**24 < free < 2**44, free
+    if sys.platform == "darwin":
+        assert free < os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"), free
 
 
 def test_a_table_left_in_its_file_takes_no_memory():
@@ -100,6 +129,13 @@ def test_a_table_left_in_its_file_takes_no_memory():
         grown = (charged() - start) / 2**20
         assert grown < 16, f"{grown:.0f} MB for rows of a table in a file"
         del table
+        if torch._C._quantized_rows_kernel() != "ggml":
+            start = charged()
+            weight = torch._C._quantized_mapped(path, 0, (rows, cols), "q8_0", False, True)
+            assert torch._C._quantized_linear(torch.ones(1, cols), weight, None).shape == (1, rows)
+            grown = (charged() - start) / 2**20
+            assert grown < 16, f"{grown:.0f} MB for a weight in the kernels' order in a file"
+            del weight
 
 
 def test_quantising_a_tied_head_leaves_one_table():
@@ -253,6 +289,33 @@ def test_a_subclass_keeps_what_it_does_to_the_rows():
     with torch.no_grad():
         assert torch.equal(net(ids), want)
     assert net.torchnative_compile["engine"].stats["translate"] == 1
+
+
+def test_a_half_precision_weight_multiplies_like_the_widened_one():
+    """Issue #613. The weight is widened in registers: only the order of the sums differs."""
+    for out, cols in ((1, 5), (6, 32), (39, 31), (1100, 257)):
+        wide = (torch.randn(out, cols) * 0.05).to(torch.float16).to(torch.float32)
+        half = torch._C._quantize(wide, "f16")
+        for shape in ((1, cols), (1, 1, cols), (4, cols), (2, 3, cols), (40, cols)):
+            x = torch.randn(shape)
+            got, want = torch._C._quantized_linear(x, half), torch.nn.functional.linear(x, wide)
+            assert got.shape == want.shape == (*shape[:-1], out)
+            # 1.2e-7 for each of the sums, whose terms add up to no more than this.
+            bound = 1.2e-7 * cols * torch.nn.functional.linear(x.abs(), wide.abs())
+            assert ((got - want).abs() <= bound).all(), (out, cols, shape, (got - want).abs().max())
+    x = torch.zeros(1, 32)
+    x[0, 3] = 1.0001  # float16 would make it 1
+    half = torch._C._quantize(torch.ones(6, 32), "f16")
+    assert torch.equal(torch._C._quantized_linear(x, half), torch.full((1, 6), 1.0001))
+
+
+def test_rows_taken_four_together_have_the_bits_of_rows_taken_alone():
+    """Issue #613: the `q6_k` kernel for four rows adds its sums in another order, as integers."""
+    weight = torch.randn(7, 2560) * (10.0 ** torch.arange(-3.0, 4.0))[:, None]
+    whole = torch._C._quantize(weight, "q6_k")
+    for x in (torch.randn(1, 2560), torch.randn(3, 2560) * 100, torch.ones(1, 2560)):
+        alone = [torch._C._quantized_linear(x, torch._C._quantize(row[None], "q6_k")) for row in weight]
+        assert torch.equal(torch._C._quantized_linear(x, whole), torch.cat(alone, -1))
 
 
 def test_refusals():

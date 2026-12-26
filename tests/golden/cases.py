@@ -1930,7 +1930,9 @@ def _arg_extremum_cases(torch_module, c_module, torch_call, word: str) -> list[C
 
 
 def argmax_cases(torch_module, c_module, torch_call) -> list[Case]:
-    return _arg_extremum_cases(torch_module, c_module, torch_call, "argmax")
+    return _arg_extremum_cases(torch_module, c_module, torch_call, "argmax") + _vocabulary_row_cases(
+        torch_module, c_module, torch_call, "aten.argmax.default"
+    )
 
 
 def argmin_cases(torch_module, c_module, torch_call) -> list[Case]:
@@ -2306,6 +2308,18 @@ _ISIN_DTYPES = ["float64", "float32", "int64", "int32", "uint8"]
 def isin_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.isin.Tensor_Tensor"
     cases: list[Case] = []
+    for shape in ((4, 25), (100,)):
+        for invert in (False, True):
+            for ends in ([7], [98, 0, 98], [200]):
+                run = [_pair(torch_module, c_module, list(range(100)), shape, "int64"),
+                       _pair(torch_module, c_module, ends, (len(ends),), "int64")]
+                cases.append(Case(
+                    name=f"isin(the vocabulary {shape} for the end tokens {ends}, invert={invert})",
+                    op=op,
+                    run_torch=lambda run=run, i=invert: torch_call(run[0][0], run[1][0], invert=i),
+                    run_c=lambda run=run, i=invert: c_module._aten_dispatch(op, run[0][1], run[1][1], invert=i),
+                    note="what `min_new_tokens` asks (#609)",
+                ))
     cases.extend(_promotion_cases(torch_module, c_module, op, torch_call))
 
     for dtype_name in _ISIN_DTYPES:
@@ -6669,9 +6683,66 @@ def eq_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
     return cases
 
 
+def _vocabulary_row_cases(torch_module, c_module, torch_call, op) -> list[Case]:
+    """What sampling asks of one row of logits (#609): long enough for the paths that
+    a five-element case never enters, before and after top-k has made most of it equal."""
+    import random
+
+    draw = random.Random(609)
+    inf, nan = float("inf"), float("nan")
+    logits = [draw.gauss(0.0, 4.0) for _ in range(3001)]
+    kept = sorted(logits)[-20]
+    after_top_k = [v if v >= kept else -inf for v in logits]
+    after_top_k[7] = after_top_k[1500]
+    few = [float(draw.randrange(3)) for _ in range(3001)]
+    signed_zeros = [-0.0 if i % 3 else 0.0 for i in range(100)]
+    with_nan = logits[:1000] + [nan] + logits[1000:2000] + [nan]
+    rows = {"logits": logits, "after top-k": after_top_k, "three values": few,
+            "zeros of both signs": signed_zeros, "all -inf": [-inf] * 50, "NaN twice": with_nan}
+    if op == "aten.multinomial.default":
+        rows = {"after top-k": [2.0 ** v if v > -inf else 0.0 for v in after_top_k],
+                "three values": few, "all but one zero": [0.0] * 40 + [0.25] + [0.0] * 40}
+
+    def arguments(name, side):
+        flat = rows[name]
+        def tensor(values, shape, dtype="float32"):
+            return _pair(torch_module, c_module, values, shape, dtype)[side]
+        if op == "aten.sort.default":
+            return [(tensor(flat, (1, len(flat))), -1, False), (tensor(flat, (len(flat),)), -1, True)]
+        if op == "aten.argmax.default":
+            return [(tensor(flat, (1, len(flat))), -1), (tensor(flat + flat, (2, len(flat))), 1), (tensor(flat, (len(flat),)),)]
+        if op == "aten.lt.Tensor":
+            return [(tensor(flat, (1, len(flat))), tensor([v], (1, 1))) for v in (flat[3], -inf, nan)]
+        return [(tensor(flat, (1, len(flat))), v) for v in (0.1, -inf, nan)]
+
+    cases: list[Case] = []
+    for name in rows:
+        if op == "aten.multinomial.default":
+            for seed in _MULTINOMIAL_SEEDS:
+                for shape in ((1, len(rows[name])), (2, len(rows[name]))):
+                    run_torch, run_c = _seeded_multinomial(
+                        torch_module, c_module, torch_call, op, rows[name] * shape[0], shape, "float32", 1, False, seed,
+                    )
+                    cases.append(Case(name=f"multinomial(a vocabulary row, {name}, {shape}, seed={seed})",
+                                      op=op, run_torch=run_torch, run_c=run_c, note="#609"))
+            continue
+        for k in range(len(arguments(name, 0))):
+            pair = {"value_check": _pair_result_check} if op == "aten.sort.default" else {}
+            cases.append(Case(
+                name=f"{op.split('.')[1]}(a vocabulary row, {name}, {k})",
+                op=op,
+                run_torch=lambda n=name, k=k: torch_call(*arguments(n, 0)[k]),
+                run_c=lambda n=name, k=k: c_module._aten_dispatch(op, *arguments(n, 1)[k]),
+                note="#609",
+                **pair,
+            ))
+    return cases
+
+
 def lt_tensor_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.lt.Tensor"
     cases: list[Case] = []
+    cases.extend(_vocabulary_row_cases(torch_module, c_module, torch_call, op))
     cases.extend(_zero_dim_promotion_cases(torch_module, c_module, "aten.lt.Tensor", torch_call))
     cases.extend(_promotion_cases(torch_module, c_module, op, torch_call))
     cases.extend(_comparison_precision_cases(torch_module, c_module, op, torch_call))
@@ -11673,6 +11744,7 @@ def softmax_cases(torch_module, c_module, torch_call) -> list[Case]:
 def le_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.le.Scalar"
     cases: list[Case] = []
+    cases.extend(_vocabulary_row_cases(torch_module, c_module, torch_call, op))
     for dtype_name in _CMP_DTYPES:
         cases.append(
             _binary_scalar_case(
@@ -11889,6 +11961,7 @@ def _topk_multiset_check(t_res, c_res) -> tuple[bool, str]:
 def sort_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.sort.default"
     cases: list[Case] = []
+    cases.extend(_vocabulary_row_cases(torch_module, c_module, torch_call, op))
     for dtype_name in _ORDER_DTYPES:
         for descending in (False, True):
             cases.append(
@@ -13349,6 +13422,7 @@ def _seeded_multinomial(torch_module, c_module, torch_call, op, flat, shape, dty
 def multinomial_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.multinomial.default"
     cases: list[Case] = []
+    cases.extend(_vocabulary_row_cases(torch_module, c_module, torch_call, op))
     # Deliberately unnormalised and deliberately not uniform: upstream
     # normalises by the row sum itself, and a uniform row would hide any
     # ordering mistake.

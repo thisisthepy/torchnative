@@ -31,6 +31,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
 mod aten;
+mod available;
 mod capture;
 mod guard_plan;
 mod guard_settle;
@@ -60,6 +61,7 @@ mod fused_metal;
 mod sdpa_metal;
 mod sdpa_decode;
 mod host_alloc;
+mod half_linear;
 mod host_rows;
 mod decoder_layer;
 mod skinny_gemm;

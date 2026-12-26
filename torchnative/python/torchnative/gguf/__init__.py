@@ -132,7 +132,7 @@ def _permute_qk_rows_dense(tensor, n_head):
     )
 
 
-def load_tensor(f, name, keep_blocks=False, permute_heads=None, mapped=False):
+def load_tensor(f, name, keep_blocks=False, permute_heads=None, mapped=None):
     """One tensor of `f` (a `GGUFFile`) as a `torch` tensor.
 
     `keep_blocks=True` keeps a block type as a quantised tensor carrying the
@@ -140,7 +140,8 @@ def load_tensor(f, name, keep_blocks=False, permute_heads=None, mapped=False):
     `keep_blocks=False` dequantises through candle and returns `float32`.
     Dense types ignore the flag: they come back in their own dtype, never
     widened, so that a caller who wants `float32` says so.
-    `mapped=True` leaves kept blocks in the file, for a table read by the row.
+    `mapped` leaves kept blocks in the file, which must stay as it is while the
+    tensor lives: `"rows"` for a table read by the row, `"whole"` for a weight.
     When `permute_heads` is given (`LlamaTensorProcessor` on `.attn_q.` /
     `.attn_k.`), reverses llama.cpp's rotary row permutation.
     """
@@ -151,7 +152,7 @@ def load_tensor(f, name, keep_blocks=False, permute_heads=None, mapped=False):
         raise why
     kind = info.kind
     if mapped and kind == "block" and keep_blocks and permute_heads is None:
-        return torch._C._quantized_mapped(f.path, info.offset, tuple(info.shape), info.format)
+        return torch._C._quantized_mapped(f.path, info.offset, tuple(info.shape), info.format, mapped == "rows")
     raw = f.raw(name)
     if kind == "dense":
         dtype = getattr(torch, _TORCH_DTYPES[GGML_TYPES[info.ggml_type][4]])

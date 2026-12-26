@@ -1,0 +1,128 @@
+"""transformers' `generate(assistant_model=...)` on a compiled model (issue #623).
+
+A drafter proposes some tokens, the model checks them in one call, and the cache is
+cut back by the tokens that were wrong. transformers refuses to do that with a
+`StaticCache`, because it cannot be cut back, and a compiled model needs one. Here it
+can: the keys and values past its length are written over by the next call anyway, so
+only the length changes. The loop, the drafters and all names are transformers'.
+"""
+
+import contextlib
+import functools
+import types
+
+
+def wanted(model, kwargs):
+    """Whether this `generate` call checks drafted tokens."""
+    if kwargs.get("assistant_model") is not None:
+        return True
+    configs = (kwargs.get("generation_config"), getattr(model, "generation_config", None))
+    asked = kwargs.get("prompt_lookup_num_tokens")
+    return any(n is not None for n in (asked, *(getattr(c, "prompt_lookup_num_tokens", None) for c in configs if c)))
+
+
+def _crop(cache, tokens_to_remove):
+    """`Cache.crop`: take back the last `abs(tokens_to_remove)` tokens."""
+    for layer in cache.layers:
+        if _is_static(layer) and layer.is_initialized and tokens_to_remove:
+            # In place: a graph holds on to this tensor.
+            layer.cumulative_length.sub_(min(abs(int(tokens_to_remove)), int(layer.cumulative_length)))
+
+
+def _is_static(layer):
+    from transformers.cache_utils import StaticLayer
+
+    return type(layer) is StaticLayer
+
+
+def let_crop(cache):
+    """Give a `StaticCache` whose layers keep all tokens a `crop`; whether it is one.
+    On the object: a graph is good for the class it was traced with."""
+    from transformers.cache_utils import StaticCache
+
+    # A layer without keys of its own, as Gemma 4 has, brings a `crop` that does nothing.
+    if type(cache) is not StaticCache or not all(_is_static(x) or hasattr(x, "crop") for x in cache.layers):
+        return False
+    cache.crop = types.MethodType(_crop, cache)
+    return True
+
+
+@functools.cache
+def _entering():
+    from transformers.cache_utils import StaticCache
+
+    class DraftingStaticCache(StaticCache):
+        """What a `StaticCache` is while `generate` asks for its class, until it starts to draft."""
+
+        def activate_past_recording(self):
+            self.__class__ = StaticCache
+
+    return DraftingStaticCache
+
+
+def _only_accepted(_, args, kwargs):
+    """A drafter that reads the model's keys and values (Gemma 4's) gets those of accepted
+    tokens. transformers leaves it one more, which here can be one that was never written.
+    It works at the position of the newest token, which the model has not read yet."""
+    states, positions = kwargs.get("shared_kv_states"), kwargs.get("position_ids")
+    if states is None or positions is None:
+        return None
+    held = int(positions.flatten()[-1])
+    kwargs["shared_kv_states"] = {
+        kind: tuple(state[:, :, :held] for state in pair) for kind, pair in states.items()}
+    return args, kwargs
+
+
+def _keep_as_shape(_, args, kwargs):
+    """`logits_to_keep` counts the checked tokens in a Python integer. A compile that sees
+    it change takes it for a variable, and what is made of it for a graph of each size. So
+    it is left out where it is all tokens, which is what a model does without it, and else,
+    in a prompt with the first drafted tokens, it is their places: a tensor, as
+    transformers allows, whose size may vary. One is as in a plain `generate`."""
+    import torch
+
+    ids, keep = kwargs.get("input_ids"), kwargs.get("logits_to_keep")
+    if ids is None or not isinstance(keep, int) or keep < 2 or keep > ids.shape[-1]:
+        return None
+    if keep == ids.shape[-1]:
+        return args, {name: value for name, value in kwargs.items() if name != "logits_to_keep"}
+    places = torch.arange(ids.shape[-1] - keep, ids.shape[-1], device=ids.device)
+    return args, {**kwargs, "logits_to_keep": places}
+
+
+@contextlib.contextmanager
+def drafting(model, cache, assistant_model):
+    """Around a `generate` call with drafted tokens on `cache`, which `let_crop` accepted."""
+    from transformers.cache_utils import StaticCache
+
+    hooks = [model.register_forward_pre_hook(_keep_as_shape, with_kwargs=True)]
+    if hasattr(assistant_model, "register_forward_pre_hook"):
+        hooks.append(assistant_model.register_forward_pre_hook(_only_accepted, with_kwargs=True))
+    cache.__class__ = _entering()
+    try:
+        yield
+    finally:
+        cache.__class__ = StaticCache
+        for hook in hooks:
+            hook.remove()
+
+
+def unread(input_ids, kwargs):
+    """`next_sequence_length` for the first call of a `generate` whose cache holds a part of
+    the prompt already. With drafted tokens transformers (5.15 to 5.27) leaves it out and
+    the model would read that part twice. `None` where nothing is to be put right."""
+    cache = kwargs.get("past_key_values")
+    if cache is None or not kwargs.get("is_first_iteration") or kwargs.get("inputs_embeds") is not None:
+        return None
+    if kwargs.get("next_sequence_length") is not None:
+        return None
+    # How long the prompt is with what is read of it. `input_ids` may be the rest only.
+    positions, mask = kwargs.get("position_ids"), kwargs.get("attention_mask")
+    if positions is not None:
+        whole = int(positions.flatten()[-1]) + 1
+    elif getattr(mask, "ndim", 0) == 2:
+        whole = mask.shape[-1]
+    else:
+        return None
+    new = whole - int(cache.get_seq_length())
+    return new if 0 < new < input_ids.shape[-1] else None

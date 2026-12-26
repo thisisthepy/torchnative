@@ -48,7 +48,9 @@ needed. That is a difference from upstream and is stated, not hidden.
     dequantise the file's blocks and quantise them again. Passing
     `keep_blocks=True` or `quantization_config=TorchnativeConfig(...)` keeps the
     file's own per-layer GGUF blocks in `QuantizedLinear` leaves without
-    re-quantising (docs/graph/GGUF.md §5);
+    re-quantising (docs/graph/GGUF.md §5). `keep_blocks="memory"` copies them,
+    `"file"` multiplies from the file, and `True` copies them when they take at
+    most half of the memory available;
   * `state_dict=` -- upstream refuses it with `gguf_file`.
 """
 
@@ -288,10 +290,21 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
                 linear_weights.add(f"{prefix}weight")
         for dst_key, src_key in (getattr(skeleton, "all_tied_weights_keys", None) or {}).items():
             tied_weights[dst_key] = src_key
-        # A table no layer multiplies by is read a row at a time: it stays in the file.
+        # A table no layer multiplies by is read a row at a time.
         tables -= {key for pair in tied_weights.items() for key in pair}
     del skeleton
 
+    # A weight's blocks are fastest in memory, in the order the kernels read them, and
+    # cost no memory in the file. They are copied when that takes at most half of what
+    # the system has available, unless `keep_blocks` says where they go.
+    if keep_blocks is True:
+        size = sum(i.nbytes for name, i in f.tensors.items() if i.kind == "block" and mapping.get(name) in linear_weights - tables)
+        free = torch._C._memory_available()
+        keep_blocks = "file" if free is not None and size > free / 2 else "memory"
+
+    # Next to blocks a file has a few layers in F16. They stay as they are too: half
+    # the bytes of `float32` for each token, read from the file.
+    halves = keep_blocks and any(i.kind == "block" and mapping.get(name) in linear_weights for name, i in f.tensors.items())
     is_llama = processor_cls is LlamaTensorProcessor
     report = GGUFLoadReport(f.path, arch, f.version, dequantised=not keep_blocks)
     state_dict = {}
@@ -309,9 +322,12 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
         hf_to_gguf[hf_name] = (gguf_name, info)
         perm_heads = _llama_permute_heads(gguf_name, config) if is_llama else None
         if keep_blocks and info.kind == "block" and len(info.shape) == 2 and hf_name in linear_weights:
-            q = load_tensor(f, gguf_name, keep_blocks=True, permute_heads=perm_heads, mapped=hf_name in tables)
+            q = load_tensor(f, gguf_name, keep_blocks=True, permute_heads=perm_heads, mapped="rows" if hf_name in tables else "whole" if keep_blocks == "file" else None)
             state_dict[hf_name] = _GGUFBlockCarrier(q, info.format)
             report.kept_blocks.append(hf_name)
+        elif halves and info.ggml_type == 1 and len(info.shape) == 2 and perm_heads is None and hf_name in linear_weights - tables:
+            q = torch._C._quantized_mapped(f.path, info.offset, tuple(info.shape), "f16", False)
+            state_dict[hf_name] = _GGUFBlockCarrier(q, "f16")
         else:
             tensor = load_tensor(f, gguf_name, keep_blocks=False, permute_heads=perm_heads)
             # Upstream's numpy path produces float32 for every GGML type
@@ -348,11 +364,13 @@ def state_dict_from_gguf(f, model_class, config, *, keep_blocks=False, modules_t
 def from_pretrained(auto_cls, pretrained_model_name_or_path, *model_args, **kwargs):
     """`auto_cls.from_pretrained(name, gguf_file=...)`, routed as the module docstring says."""
     gguf_file = kwargs.pop("gguf_file")
-    keep_blocks = bool(kwargs.pop("keep_blocks", False))
+    keep_blocks = kwargs.pop("keep_blocks", False)
+    if keep_blocks not in (False, None, True, "memory", "file"):
+        raise ValueError(f"keep_blocks={keep_blocks!r}: expected True, False, 'memory' or 'file'")
     _refuse(kwargs)
     qcfg = kwargs.get("quantization_config")
     if _is_torchnative_quant_config(qcfg):
-        keep_blocks = True
+        keep_blocks = keep_blocks or True
     hub_kwargs = {k: kwargs.pop(k) for k in _HUB_KWARGS if k in kwargs}
     source, gguf_name, path = _resolve(pretrained_model_name_or_path, gguf_file, hub_kwargs)
 

@@ -13,7 +13,8 @@ to each other:
 * *rows*: `_quantized_linear(x)` for an `m`-row `x` equals, bit for bit, the
   `m` one-row calls `_quantized_linear(x[i:i+1])`, for q4_0, q8_0 and q4_k, at
   row counts that do and do not fill a tile and column counts that leave a
-  1-, 2- and 3-column tail after the 4-column groups.
+  1-, 2- and 3-column tail after the 4-column groups. The same for an f16 weight on
+  AArch64 below 32 rows (issue #623), above which it goes to the dense product.
 * *lossless*: on operands whose quantisation is exact (scale 1, integer
   weights, activation blocks with absmax 127), the batched result equals a
   float64 integer matmul exactly. A tiling that dropped, duplicated or
@@ -105,30 +106,30 @@ def test_the_rows_kernel_is_the_one_this_cpu_has():
     assert kernel == want, f"{kernel} runs and the CPU has {sorted(flags)}"
 
 
-def _check_rows(fmt):
+def _check_rows(fmt, rows=_ROWS, cols=_COLS):
     _no_dequantize_all()
     rnd = random.Random(177)
     k = 512  # a multiple of every format's block (q4_k: 256)
     checked = 0
-    for n in _COLS:
+    for n in cols:
         w = [rnd.gauss(0.0, 0.05) for _ in range(n * k)]
         qw = _C._quantize(_dense(w, [n, k]), fmt)
-        for m in _ROWS:
+        for m in rows:
             x = [rnd.gauss(0.0, 1.3) for _ in range(m * k)]
             batched = _flat(_C._quantized_linear(_dense(x, [m, k]), qw, None))
-            rows = []
+            single = []
             for i in range(m):
-                rows += _flat(_C._quantized_linear(_dense(x[i * k:(i + 1) * k], [1, k]), qw, None))
-            if _bits(batched) != _bits(rows):
-                bad = [j for j in range(m * n) if _bits([batched[j]]) != _bits([rows[j]])]
+                single += _flat(_C._quantized_linear(_dense(x[i * k:(i + 1) * k], [1, k]), qw, None))
+            if _bits(batched) != _bits(single):
+                bad = [j for j in range(m * n) if _bits([batched[j]]) != _bits([single[j]])]
                 raise AssertionError(
                     f"{fmt} m={m} n={n}: {len(bad)} of {m * n} elements differ between the "
                     f"batched matmul and one-row calls; first at row {bad[0] // n}, "
-                    f"col {bad[0] % n}: {batched[bad[0]]!r} vs {rows[bad[0]]!r}"
+                    f"col {bad[0] % n}: {batched[bad[0]]!r} vs {single[bad[0]]!r}"
                 )
             checked += m * n
     print(f"    qgemm: {fmt}: batched == one-row calls bit for bit, {checked} elements "
-          f"over m in {_ROWS} x n in {_COLS}")
+          f"over m in {rows} x n in {cols}")
 
 
 def test_q4_0_batched_rows_equal_one_row_calls_bit_for_bit():
@@ -141,6 +142,13 @@ def test_q8_0_batched_rows_equal_one_row_calls_bit_for_bit():
 
 def test_q4_k_batched_rows_equal_one_row_calls_bit_for_bit():
     _check_rows("q4_k")
+
+
+def test_f16_rows_equal_one_row_calls_bit_for_bit_below_32():
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        return _skip.skip("only the aarch64 kernel reads an f16 weight where it lies")
+    # columns: threads take the weight's rows 16 at a time, in groups of four
+    _check_rows("f16", rows=(2, 3, 4, 5, 7, 17, 31), cols=(3, 8, 16, 41))
 
 
 def test_lossless_operands_give_the_exact_integer_matmul():

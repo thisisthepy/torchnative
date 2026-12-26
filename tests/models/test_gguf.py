@@ -846,15 +846,18 @@ from torchnative.transformers import AutoModelForCausalLM
 from torchnative.quant import QuantizedLinear, TorchnativeConfig
 import torchnative.gguf as g
 
-in_file = []  # the tables left in the file
+in_file = []  # the blocks left in the file, and whether they are read by the row
 make = torch._C._quantized_mapped
-torch._C._quantized_mapped = lambda path, offset, shape, fmt: in_file.append(shape) or make(path, offset, shape, fmt)
+def recorded(path, offset, shape, fmt, by_row):
+    in_file.append((shape, by_row))
+    return make(path, offset, shape, fmt, by_row)
+torch._C._quantized_mapped = recorded
 
 path = os.environ["TN_GGUF_FILE"]
 mode = os.environ.get("TN_KEEP_MODE", "flag")
 if mode == "flag":
     model = AutoModelForCausalLM.from_pretrained(
-        os.path.dirname(path), gguf_file=os.path.basename(path), keep_blocks=True, dtype=torch.float32
+        os.path.dirname(path), gguf_file=os.path.basename(path), keep_blocks="file", dtype=torch.float32
     )
 elif mode == "config":
     model = AutoModelForCausalLM.from_pretrained(
@@ -905,9 +908,21 @@ ids = torch.tensor([[1, 2, 3, 4]])
 with torch.no_grad():
     logits = model(input_ids=ids).logits
 
+# `keep_blocks=True` copies the blocks when at most half of the memory available holds them.
+where, first, size = {}, list(in_file), sum(i.nbytes for i in file_info.values() if i.kind == "block")
+if mode == "flag" and size < 1 << 26:
+    for name, free in (("little", size), ("plenty", 2 * size), ("unknown", None)):
+        in_file.clear()
+        torch._C._memory_available = lambda: free
+        again = AutoModelForCausalLM.from_pretrained(os.path.dirname(path), gguf_file=os.path.basename(path), keep_blocks=True, dtype=torch.float32)
+        with torch.no_grad():
+            where[name] = [sum(not by_row for _, by_row in in_file), torch.equal(again(input_ids=ids).logits, logits)]
+in_file = first
+
 table, head = model.get_input_embeddings(), model.get_output_embeddings()
 print(json.dumps({
     "in_file": in_file,
+    "where": where,
     "table": type(table).__name__,
     "one_table": getattr(table, "qweight", table._parameters.get("weight")) is getattr(head, "qweight", head._parameters.get("weight")),
     "class": type(model).__module__ + "." + type(model).__name__,
@@ -983,7 +998,11 @@ def test_from_pretrained_gguf_keeps_blocks_in_quantized_linear_per_layer():
         want_q = dict(base_q)
         # The tied table is there once: as the file's blocks, or dense when `lm_head` is skipped (#584).
         assert out["one_table"] and out["table"] == {"flag": "QuantizedEmbedding", "config": "Embedding"}[mode], (mode, out["table"])
-        assert out["in_file"] == [], "the output layer multiplies by this table"
+        if mode == "flag":
+            assert len(out["in_file"]) == len(out["q_layers"]), "each weight stays in the file, the table with the output layer's"
+            many = len(out["in_file"])
+            assert out["where"] == {"little": [many, True], "plenty": [0, True], "unknown": [0, True]}, out["where"]
+        assert not any(by_row for _, by_row in out["in_file"]), "the output layer multiplies by this table"
         if mode == "flag":
             want_q["lm_head"] = ("token_embd.weight", "q8_0")
         assert set(out["q_layers"]) == set(want_q), (mode, sorted(out["q_layers"]), sorted(want_q))
@@ -1006,6 +1025,22 @@ def test_from_pretrained_gguf_keeps_blocks_in_quantized_linear_per_layer():
         "    gguf: keep_blocks=True keeps all 6 per-layer GGUF block formats + tied Q8_0 lm_head "
         "byte for byte; TorchnativeConfig skips tied lm_head and leaves BF16 down_proj dense"
     )
+
+
+def test_a_half_precision_layer_beside_blocks_is_read_from_the_file():
+    """S2.5, issue #613: Gemma 4's `per_layer_model_proj` is F16 in a file of blocks."""
+    _shim()
+    os.makedirs(_TMP, exist_ok=True)
+    path = os.path.join(_TMP, "tiny-qwen3-half.gguf")
+    _ref(["tiny", path, "F16"])
+    ref = {t["name"]: t for t in _ref(["file", path])["tensors"]}["blk.0.ffn_down.weight"]
+    for mode in ("flag", "config"):
+        out = _run_door_script(_KEEP_BLOCKS_SCRIPT, path, {"TN_KEEP_MODE": mode})
+        down = out["q_layers"]["model.layers.0.mlp.down_proj"]
+        assert down["format"] == down["qfmt"] == "f16", (mode, down)
+        assert down["raw_sha256"] == ref["raw_sha256"] and down["f32_sha256"] == ref["f32_sha256"], (mode, down)
+        assert [down["shape"], False] in out["in_file"], (mode, out["in_file"])
+        assert out["logits_finite"], mode
 
 
 def test_what_upstream_leaves_out_of_a_gemma4_file_is_read():
@@ -1076,7 +1111,7 @@ def test_an_untied_block_lm_head_is_kept_by_the_flag_and_loaded_dense_when_skipp
     assert head is not None, ("lm_head was not kept as blocks", sorted(flag["dense_layers"]))
     assert head["format"] == "q4_0" and head["raw_sha256"] == by_gguf["output.weight"]["raw_sha256"], head
     # Nothing multiplies by the token table of this file, so it is read from there a row at a time.
-    assert flag["table"] == "QuantizedEmbedding" and len(flag["in_file"]) == 1, (flag["table"], flag["in_file"])
+    assert flag["table"] == "QuantizedEmbedding" and sum(by_row for _, by_row in flag["in_file"]) == 1, (flag["table"], flag["in_file"])
 
     cfg = _run_door_script(_KEEP_BLOCKS_SCRIPT, path, {"TN_KEEP_MODE": "config_q4_0"})
     assert cfg["logits_finite"], cfg["logits_shape"]

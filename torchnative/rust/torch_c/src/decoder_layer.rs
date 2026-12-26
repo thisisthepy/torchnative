@@ -122,7 +122,7 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
 
     let _hot = crate::host_rows::Hot::begin();
     let mut laps = crate::capture::Laps::begin();
-    let Some(normed) = crate::aten::rms_norm_rows(x, w1, a.norms[0].1).map_err(err)? else {
+    let Some(normed) = crate::aten::rms_norm_rows(x, w1, a.norms[0].1, false).map_err(err)? else {
         return no("the first norm is not one the row kernel takes");
     };
     laps.lap("layer: norm 1");
@@ -163,7 +163,7 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
     let Some(mid) = crate::aten::residual_sum(x, &attended).map_err(err)? else {
         return Err(broken("the first residual declined"));
     };
-    let Some(normed) = crate::aten::rms_norm_rows(&mid, w2, a.norms[1].1).map_err(err)? else {
+    let Some(normed) = crate::aten::rms_norm_rows(&mid, w2, a.norms[1].1, false).map_err(err)? else {
         return Err(broken("the second norm declined"));
     };
     laps.lap("layer: sum 1, norm 2");

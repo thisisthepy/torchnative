@@ -11634,6 +11634,47 @@ pub(crate) fn silu_mul_split(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Op
     Tensor::from_vec(out, gt.shape(), gt.device()).map(Some)
 }
 
+/// The same for `tanh` and what is made of it: on Apple a vector library's, 1 ns
+/// an element, elsewhere a call of the C library for each, 18 ns on a phone.
+const TANH_MIN: usize = if cfg!(target_vendor = "apple") { 64 * 1024 } else { SILU_MIN };
+
+/// A function of each element, `f`, over a contiguous `f32` host tensor of
+/// `TANH_MIN` floats or more, in parts over the pool; `None` otherwise. `f` gets
+/// the parts as tensors, cut as in `silu_mul_split`.
+fn in_parts(
+    x: &Tensor,
+    f: impl Fn(&Tensor) -> candle_core::Result<Tensor> + Sync,
+) -> candle_core::Result<Option<Tensor>> {
+    use candle_core::{CpuStorage, DType, Storage};
+    const UNIT: usize = 512;
+    let len = x.elem_count();
+    let min = TANH_MIN;
+    if len < min || !x.device().is_cpu() || x.dtype() != DType::F32 || !x.is_contiguous() {
+        return Ok(None);
+    }
+    let flat = x.flatten_all()?;
+    let failed = std::sync::Mutex::new(None);
+    let mut out = vec![0f32; len];
+    crate::host_rows::split_out(&mut out, UNIT, min, |first, part| {
+        let run = |part: &mut [f32]| -> candle_core::Result<()> {
+            let made = f(&flat.narrow(0, first * UNIT, part.len())?)?;
+            let (guard, layout) = made.storage_and_layout();
+            match (&*guard, layout.contiguous_offsets()) {
+                (Storage::Cpu(CpuStorage::F32(a)), Some((from, to))) => part.copy_from_slice(&a[from..to]),
+                _ => candle_core::bail!("a function of a host tensor is not on the host"),
+            }
+            Ok(())
+        };
+        if let Err(e) = run(part) {
+            *failed.lock().unwrap() = Some(e);
+        }
+    });
+    match failed.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Tensor::from_vec(out, x.shape(), x.device()).map(Some),
+    }
+}
+
 /// `silu(gate) * up` for two `f32` host tensors of one shape: in parts where
 /// `silu_mul_split` takes them, else the two steps whole. The same bits either
 /// way.
@@ -11653,8 +11694,9 @@ pub(crate) fn silu_mul(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Tensor> 
 /// (the scalar `arith_scalar` builds), `sqrt`, `1 / r` (`recip`), `x * inv`,
 /// then times the weight. What is saved is seven intermediate tensors, not any
 /// arithmetic; tests/export/test_compile_replay.py holds it to the chain bit
-/// for bit.
-pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64) -> candle_core::Result<Option<Tensor>> {
+/// for bit. With `power` the inverse root was spelled `pow(m, -0.5)`, as Gemma
+/// does, and is taken as `pow_tensor_scalar` takes it: in `f64`, narrowed once.
+pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64, power: bool) -> candle_core::Result<Option<Tensor>> {
     use candle_core::cpu::kernels::VecOps;
     let n = *xt.dims().last().unwrap_or(&0);
     if n == 0 || wt.dims() != [n] {
@@ -11693,12 +11735,17 @@ pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64) -> candle_core::
     // as the chain takes them: on Apple that is Accelerate's `vvsqrtf`, which
     // is not `f32::sqrt` in the last bit.
     let rows = shifted.len();
-    let roots = Tensor::from_vec(shifted, rows, xt.device())?.sqrt()?.to_vec1::<f32>()?;
+    let inverses = if power {
+        shifted.iter().map(|&v| (v as f64).powf(-0.5) as f32).collect()
+    } else {
+        let mut roots = Tensor::from_vec(shifted, rows, xt.device())?.sqrt()?.to_vec1::<f32>()?;
+        roots.iter_mut().for_each(|root| *root = root.recip());
+        roots
+    };
     let mut out = vec![0f32; x.len()];
     crate::host_rows::split_out(&mut out, n, split, |first, part| {
-        let rows = x[first * n..].chunks_exact(n).zip(&roots[first..]);
-        for (dst, (row, &root)) in part.chunks_exact_mut(n).zip(rows) {
-            let inv = root.recip();
+        let rows = x[first * n..].chunks_exact(n).zip(&inverses[first..]);
+        for (dst, (row, &inv)) in part.chunks_exact_mut(n).zip(rows) {
             for ((d, &v), &g) in dst.iter_mut().zip(row).zip(&w) {
                 *d = (v * inv) * g;
             }
@@ -11734,6 +11781,7 @@ pub(crate) fn rms_norm_f32_fused(
     weight: &PyTensorBase,
     eps: f64,
     weight_first: bool,
+    power: bool,
 ) -> PyResult<Result<Py<PyAny>, String>> {
     const OP: &str = "aten.mul.Tensor (fused RMSNorm)";
     if crate::tensor::grad_enabled_flag() {
@@ -11749,7 +11797,7 @@ pub(crate) fn rms_norm_f32_fused(
         _ => return Ok(Err("an operand is not a dense tensor".to_owned())),
     };
     #[cfg(target_vendor = "apple")]
-    if xt.device().is_metal() {
+    if xt.device().is_metal() && !power {
         return match crate::fused_metal::rms_norm(&xt, &wt, eps) {
             Err(why) => Ok(Err(why)),
             Ok(done) => {
@@ -11774,9 +11822,12 @@ pub(crate) fn rms_norm_f32_fused(
     let storage = candle_core::DType::F32;
     let err = |e| candle_err(OP, e);
     let tag = TorchDType::Float32;
-    if let Some(out) = rms_norm_rows(&xt, &wt, eps).map_err(err)? {
+    if let Some(out) = rms_norm_rows(&xt, &wt, eps, power).map_err(err)? {
         let out = finish(py, out, tag)?;
         return Ok(Ok(crate::tensor::promote(py, out)?));
+    }
+    if power {
+        return Ok(Err("the weight is not one row as long as the input's".to_owned()));
     }
     let squared = xt.mul(xt).map_err(err)?;
     let mean = squared
@@ -13197,6 +13248,23 @@ fn isin_tensor_tensor(
         .map_err(|e| candle_err(OP, e))?;
     let (m, n) = (haystack.elem_count(), needles.elem_count());
     let device = haystack.device().clone();
+
+    // A few integers looked for on the CPU: one plain loop for each. `min_new_tokens`
+    // looks for the end tokens in the whole vocabulary at every token (#609).
+    if n <= 16 && device.is_cpu() && storage == candle_core::DType::I64 {
+        let (hay, needles) = (read_stored::<i64>(OP, &haystack)?, read_stored::<i64>(OP, &needles)?);
+        let mut found = vec![0u8; m];
+        for needle in needles.iter() {
+            for (f, v) in found.iter_mut().zip(hay.iter()) {
+                *f |= u8::from(v == needle);
+            }
+        }
+        if invert {
+            found.iter_mut().for_each(|f| *f ^= 1);
+        }
+        let tensor = Tensor::from_vec(found, dims, &device).map_err(|e| candle_err(OP, e))?;
+        return finish(py, tensor, TorchDType::Bool);
+    }
 
     // `[m, n]` bytes per chunk at most `ISIN_CHUNK_BYTES`, so a long
     // `test_elements` costs a few more launches rather than `m * n` bytes of
@@ -14952,7 +15020,48 @@ fn device_compare_operand(op: &str, tensor: &Tensor) -> PyResult<Tensor> {
     tensor.to_dtype(storage).map_err(|e| candle_err(op, e))
 }
 
+/// A contiguous `f32` tensor on the CPU against one `f32` value, in one plain loop.
+///
+/// candle's broadcast steps through the strides of the single value, which for a row of
+/// logits took ten times as long; top-k and top-p each compare one per token (#609).
+fn compare_with_one(kind: Cmp, lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>> {
+    use candle_core::{CpuStorage, Storage};
+    if rhs.elem_count() != 1 || rhs.rank() > lhs.rank() || !lhs.layout().is_contiguous() {
+        return None;
+    }
+    let one = {
+        let (guard, layout) = rhs.storage_and_layout();
+        match &*guard {
+            Storage::Cpu(CpuStorage::F32(data)) => *data.get(layout.start_offset())?,
+            _ => return None,
+        }
+    };
+    fn each(data: &[f32], holds: impl Fn(f32) -> bool) -> Vec<u8> {
+        data.iter().map(|&v| u8::from(holds(v))).collect()
+    }
+    let out = {
+        let (guard, layout) = lhs.storage_and_layout();
+        let start = layout.start_offset();
+        let data = match &*guard {
+            Storage::Cpu(CpuStorage::F32(data)) => data.get(start..start + lhs.elem_count())?,
+            _ => return None,
+        };
+        match kind {
+            Cmp::Eq => each(data, |v| v == one),
+            Cmp::Ne => each(data, |v| v != one),
+            Cmp::Lt => each(data, |v| v < one),
+            Cmp::Le => each(data, |v| v <= one),
+            Cmp::Ge => each(data, |v| v >= one),
+            Cmp::Gt => each(data, |v| v > one),
+        }
+    };
+    Some(Tensor::from_vec(out, lhs.shape(), lhs.device()))
+}
+
 fn apply_cmp(op: &str, kind: Cmp, lhs: &Tensor, rhs: &Tensor) -> PyResult<Tensor> {
+    if let Some(out) = compare_with_one(kind, lhs, rhs) {
+        return out.map_err(|e| candle_err(op, e));
+    }
     match kind {
         Cmp::Eq => lhs.broadcast_eq(rhs),
         Cmp::Ne => lhs.broadcast_ne(rhs),
@@ -15668,7 +15777,10 @@ fn unary_float(
             Unary::Cos => t.cos(),
             Unary::Sin => t.sin(),
             Unary::Reciprocal => t.recip(),
-            Unary::Tanh => t.tanh(),
+            Unary::Tanh => match in_parts(&t, |part| part.tanh())? {
+                Some(out) => Ok(out),
+                None => t.tanh(),
+            },
             Unary::Exp => t.exp(),
             Unary::Log => t.log(),
             Unary::Sqrt => t.sqrt(),
@@ -16850,21 +16962,15 @@ fn gelu_default(
         // `float32` tensor -- which is what upstream's `opmath_t` constant is.
         const BETA: f64 = std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::SQRT_2 * 0.5;
         const KAPPA: f64 = 0.044715;
-        let cube = x
-            .mul(&x)
-            .and_then(|sq| sq.mul(&x))
-            .map_err(|e| candle_err(OP, e))?;
-        let inner = cube
-            .affine(KAPPA, 0.0)
-            .and_then(|scaled| x.add(&scaled))
-            .and_then(|sum| sum.affine(BETA, 0.0))
-            .map_err(|e| candle_err(OP, e))?;
-        let half = x.affine(0.5, 0.0).map_err(|e| candle_err(OP, e))?;
-        inner
-            .tanh()
-            .and_then(|t| t.affine(1.0, 1.0))
-            .and_then(|t| half.mul(&t))
-            .map_err(|e| candle_err(OP, e))?
+        let gelu = |x: &Tensor| {
+            let cube = x.mul(x)?.mul(x)?;
+            let inner = x.add(&cube.affine(KAPPA, 0.0)?)?.affine(BETA, 0.0)?;
+            x.affine(0.5, 0.0)?.mul(&inner.tanh()?.affine(1.0, 1.0)?)
+        };
+        match in_parts(&x, gelu).map_err(|e| candle_err(OP, e))? {
+            Some(out) => out,
+            None => gelu(&x).map_err(|e| candle_err(OP, e))?,
+        }
     } else {
         // `(erf(v/√2) + 1) · 0.5 · v` -- candle's `gelu_erf`, `libm::erf(f)`.
         x.gelu_erf().map_err(|e| candle_err(OP, e))?
@@ -31373,14 +31479,35 @@ fn multinomial_default(
 
     let storage = PyDtype::new(tag).storage(OP)?;
     let device = input.tensor()?.device().clone();
-    let probs = match read_flat(OP, input.tensor()?, tag)? {
-        Flat::Float(v) => v,
-        Flat::Int(_) => unreachable!("the integral dtypes were refused above"),
-    };
     let out_dims: Vec<usize> = if rank == 2 {
         vec![n_dist, n_sample]
     } else {
         vec![n_sample]
+    };
+    // What `generate` asks for each token: one sample of an `f32` row. The same draws and
+    // the same divisions as below, without the row in `f64` four times (#609).
+    if n_sample == 1 && n_categories > 0 && storage == candle_core::DType::F32 && device.is_cpu() {
+        let probs = read_stored::<f32>(OP, input.tensor()?)?;
+        if probs.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "probability tensor contains either `inf`, `nan` or element < 0",
+            ));
+        }
+        if probs.chunks(n_categories).any(|row| row.iter().all(|v| *v == 0.0)) {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "invalid multinomial distribution (sum of probabilities <= 0)",
+            ));
+        }
+        let picks: Vec<i64> = {
+            let mut gen = crate::rng::stream(gen_id);
+            probs.chunks(n_categories).map(|row| crate::rng::pick_one(&mut gen, row) as i64).collect()
+        };
+        let tensor = Tensor::from_vec(picks, out_dims, &device).map_err(|e| candle_err(OP, e))?;
+        return finish(py, tensor, TorchDType::Int64);
+    }
+    let probs = match read_flat(OP, input.tensor()?, tag)? {
+        Flat::Float(v) => v,
+        Flat::Int(_) => unreachable!("the integral dtypes were refused above"),
     };
 
     let picks: Vec<i64> = if !replacement || n_sample == 1 {
