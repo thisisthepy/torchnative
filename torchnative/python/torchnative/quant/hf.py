@@ -538,6 +538,249 @@ class _LoadReport:
     __repr__ = __str__
 
 
+# -- Gemma's QAT checkpoints (issue #596) -----------------------------------
+#
+# `google/gemma-4-E4B-it-qat-mobile-transformers` stores its weights in 2, 4 and 8
+# bits. transformers' `gemma` quantizer keeps them packed and unpacks a whole weight
+# in every forward, which for the head of that model takes several gigabytes.
+# The same integers fit into the blocks that `_C._quantized_linear` multiplies.
+
+_ONE = 0x3C00  # 1.0 as a float16
+
+
+def _q4_0_blocks(packed):
+    """`(rows, columns / 2)` bytes of two 4-bit values each, as `q4_0` blocks of scale 1."""
+    import numpy as np
+
+    half = packed.reshape(-1, 2, 8)
+    first, second = half[:, 0], half[:, 1]  # values 0 to 15 and 16 to 31 of a block
+    blocks = np.empty((len(half), 18), np.uint8)
+    blocks[:, 0], blocks[:, 1] = _ONE & 0xFF, _ONE >> 8
+    blocks[:, 2::2] = (first & 0x0F) | (second << 4)
+    blocks[:, 3::2] = (first >> 4) | (second & 0xF0)
+    return blocks
+
+
+def _q2_k_blocks(packed):
+    """`(rows, columns / 4)` bytes of four 2-bit values each, as `q2_k` blocks of scale 1."""
+    import numpy as np
+
+    quarter = packed.reshape(-1, 2, 4, 8)  # a block is two groups of 128 values, which it stores 32 apart
+    blocks = np.empty((len(quarter), 84), np.uint8)
+    blocks[:, :16] = 0x21  # of every 16 values: scale 1, and 2 is taken off
+    values = blocks[:, 16:80].reshape(-1, 2, 8, 4)
+    for place in range(4):
+        byte = np.zeros(quarter.shape[:2] + (8,), np.uint8)
+        for part in range(4):
+            byte |= ((quarter[:, :, part] >> (2 * place)) & 3) << (2 * part)
+        values[:, :, :, place] = byte
+    blocks[:, 16:80] = values.reshape(-1, 64)
+    blocks[:, 80::2], blocks[:, 81::2] = _ONE & 0xFF, _ONE >> 8
+    return blocks
+
+
+def _q8_0_blocks(values):
+    """`(rows, columns)` 8-bit values as `q8_0` blocks of scale 1."""
+    import numpy as np
+
+    values = values.reshape(-1, 32)
+    blocks = np.empty((len(values), 34), np.uint8)
+    blocks[:, 0], blocks[:, 1] = _ONE & 0xFF, _ONE >> 8
+    blocks[:, 2:] = values.view(np.uint8)
+    return blocks
+
+
+# bits: the format that holds them, its block size, and the conversion
+_GEMMA_FORMATS = {2: ("q2_k", 256, _q2_k_blocks), 4: ("q4_0", 32, _q4_0_blocks), 8: ("q8_0", 32, _q8_0_blocks)}
+_ROWS_AT_ONCE = 4096
+
+
+class GemmaQuantizedLinear(QuantizedLinear):
+    """transformers' `gemma_quant.QuantizedLinear`, multiplying its integers in blocks.
+
+    The blocks hold the integers of the checkpoint, exactly: their own scale is 1. The
+    scale of each output is applied to the product, in float32, so no scale is rounded
+    to the float16 of a block. The activations are rounded as transformers does it. As in any block
+    product, a short input is rounded to 8 bits once more inside it.
+    """
+
+    def __init__(self, layer):
+        fmt, _, self._to_blocks = _GEMMA_FORMATS[layer.num_bits]
+        super().__init__(layer.in_features, layer.out_features, None, layer.bias, fmt)
+        self.num_bits = layer.num_bits
+        for name in ("weight", "weight_scale", "input_activation_scale", "output_activation_scale"):
+            self.register_parameter(name, getattr(layer, name))
+
+    @staticmethod
+    def takes(layer):
+        """Whether every row of `layer` is a whole number of blocks."""
+        known = _GEMMA_FORMATS.get(layer.num_bits)
+        return known is not None and layer.in_features % known[1] == 0
+
+    def adopt(self, weight):
+        """Take the packed weight, some rows at a time and never unpacked."""
+        import io
+
+        if self.qweight is not None:
+            raise ValueError("this layer has its weight already")
+        if weight.shape != self.weight.shape:
+            raise ValueError(f"a packed weight of shape {tuple(weight.shape)} for {tuple(self.weight.shape)}")
+        packed = weight.detach().numpy()
+        blob = io.BytesIO()
+        for start in range(0, len(packed), _ROWS_AT_ONCE):
+            blob.write(self._to_blocks(packed[start:start + _ROWS_AT_ONCE]))
+        self.qweight = torch._C._quantized_from_blob(
+            blob.getvalue(), [self.out_features, self.in_features], self.format
+        )
+        del self._parameters["weight"]
+
+    def _multiply(self, x):
+        return torch._C._quantized_linear(x, self.qweight, None)
+
+    def forward(self, x):
+        from transformers.integrations.gemma_quant import apply_srq
+
+        x = apply_srq(x, self.input_activation_scale)
+        out = super().forward(x.to(torch.float32)) * self.weight_scale.reshape(-1)
+        if self.bias is not None:
+            out = out + self.bias
+        return apply_srq(out.to(x.dtype), self.output_activation_scale)
+
+
+class _PackedTable:
+    """The table of a packed embedding, unpacked only in the rows that are read.
+
+    Gemma 4 reads `embed_tokens.weight[pad_token_id, :]` in every forward, for which
+    transformers unpacks all of the table.
+    """
+
+    def __init__(self, embedding):
+        self._embedding = embedding
+
+    shape = property(lambda self: torch.Size((self._embedding.num_embeddings, self._embedding.embedding_dim)))
+    dtype = property(lambda self: self._embedding.output_dtype)
+    device = property(lambda self: self._embedding.embedding_quantized.device)
+
+    def __getitem__(self, index):
+        row, *rest = index if isinstance(index, tuple) else (index,)
+        if type(row) is not int:
+            return self._whole()[index]
+        module = self._embedding
+        values = module._dequantize_weights(module.embedding_quantized[row], module.embedding_scale[row])
+        return values[tuple(rest)] if rest else values
+
+    def _whole(self):
+        module = self._embedding
+        return module._dequantize_weights(module.embedding_quantized, module.embedding_scale)
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self._whole(), name)
+
+
+def _gemma_quantizer(base):
+    """transformers' `GemmaQuantizer`, `base`, with the products done in blocks where they hold the weight."""
+    from transformers.integrations import gemma_quant
+
+    class PackedEmbedding(gemma_quant.QuantizedEmbedding):
+        weight = property(_PackedTable)
+
+        def adopt(self, scale):
+            """Take the scales, of which a row may have several, one for each stretch of its values.
+
+            transformers' forward applies them, but a newer loader (5.23) refuses the checkpoint for
+            them: the layer is made for one. Gemma 4 E4B has 42, one for each of its layers.
+            """
+            rows, stretches = scale.shape
+            if rows != self.num_embeddings or self.embedding_dim % stretches:
+                raise ValueError(f"scales of shape {tuple(scale.shape)} for a table of {tuple(self.weight.shape)}")
+            self.embedding_scale = torch.nn.Parameter(scale, requires_grad=False)
+            self.embedding_scale._is_hf_initialized = True
+
+    class TorchnativeGemmaQuantizer(base):
+        def __init__(self, quantization_config, **kwargs):
+            super().__init__(quantization_config, **kwargs)
+            self.converted, self.left, self.adopted = [], [], set()
+            self._devices = {"cpu"}
+            self._model = None  # while it is loaded
+
+        def validate_environment(self, *args, **kwargs):
+            super().validate_environment(*args, **kwargs)
+            device_map = kwargs.get("device_map")
+            if device_map is not None:
+                places = device_map.values() if isinstance(device_map, dict) else [device_map]
+                self._devices = {str(place) for place in places}
+
+        def _process_model_before_weight_loading(self, model, **kwargs):
+            super()._process_model_before_weight_loading(model, **kwargs)
+            reason = None
+            if self._devices != {"cpu"}:
+                reason = f"the model goes to {sorted(self._devices)}, not to the CPU"
+            tied = {name for pair in (getattr(model, "all_tied_weights_keys", None) or {}).items() for name in pair}
+            for name, module in list(model.named_modules()):
+                if type(module) is gemma_quant.QuantizedEmbedding:
+                    module.__class__ = PackedEmbedding
+                elif type(module) is gemma_quant.QuantizedLinear:
+                    if reason or f"{name}.weight" in tied or not GemmaQuantizedLinear.takes(module):
+                        self.left.append(name)
+                    else:
+                        model.set_submodule(name, GemmaQuantizedLinear(module))
+                        self.converted.append(name)
+            if self.left:
+                reason = reason or "their widths, bits or a tied weight do not fit into blocks without loss"
+                logger.warning(
+                    f"{len(self.left)} of {len(self.left) + len(self.converted)} quantized Gemma layers run in "
+                    f"transformers' own code, which unpacks the whole weight in every forward ({reason}), "
+                    f"e.g. {self.left[0]}"
+                )
+            self._model = model
+            if not hasattr(base, "get_new_dtype"):
+                # An older loader (5.15) does not ask that, and does not cast what is converted.
+                self.pre_quantized = False
+
+        def get_quantize_ops(self):
+            return _QuantizeOnLoad(self)
+
+        def param_needs_quantization(self, model, param_name, **kwargs):
+            module, tensor_name = get_module_from_name(model, param_name)
+            return (tensor_name == "weight" and isinstance(module, GemmaQuantizedLinear)
+                    or tensor_name == "embedding_scale" and isinstance(module, PackedEmbedding))
+
+        def get_new_dtype(self, converter, param, dtype):
+            # The loader gives an operation only to tensors that a quantizer makes out of
+            # a dense checkpoint, and casts those to the dtype of the model. This is
+            # where it asks about each tensor of a quantized checkpoint before it reads it.
+            if self.param_needs_quantization(self._model, converter.target_patterns[0]):
+                converter.quantization_operation = self.get_quantize_ops()
+                return None
+            return super().get_new_dtype(converter, param, dtype)
+
+        def _process_model_after_weight_loading(self, model, **kwargs):
+            self._model = None
+            self.pre_quantized = True
+            missing = [name for name in self.converted if model.get_submodule(name).qweight is None]
+            if missing:
+                raise RuntimeError(f"the checkpoint has no weight for {len(missing)} quantized layers, e.g. {missing[0]}")
+            return super()._process_model_after_weight_loading(model, **kwargs)
+
+        @property
+        def is_serializable(self):
+            return not self.converted  # the blocks are not in `state_dict()`
+
+    return TorchnativeGemmaQuantizer
+
+
+def _register_gemma():
+    """Take over transformers' `gemma` quantizer, where there is one and this torch has the block products."""
+    from transformers.quantizers.auto import AUTO_QUANTIZER_MAPPING
+
+    base = AUTO_QUANTIZER_MAPPING.get("gemma")
+    if base is None or not hasattr(torch._C, "_quantized_from_blob") or base.__name__ == "TorchnativeGemmaQuantizer":
+        return
+    AUTO_QUANTIZER_MAPPING["gemma"] = _gemma_quantizer(base)
+
+
 def _register():
     """Put the name in transformers' tables. Idempotent, and inert until used.
 
@@ -561,3 +804,4 @@ def _register():
 
 
 _register()
+_register_gemma()
