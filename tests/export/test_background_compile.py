@@ -114,6 +114,30 @@ def test_a_failed_compile_leaves_a_model_that_answers():
     assert torch.equal(_ask(fast, ids), _ask(plain, ids))
 
 
+def test_the_compile_rests_while_a_call_runs_and_finishes_under_calls_that_never_end():
+    import torchnative.compile.background as B
+
+    patience, B._PATIENCE = B._PATIENCE, 2.0
+    try:
+        fast = in_background(_model())
+        background, engine = _state(fast)
+        steps, thread = [], background._thread.ident
+        rest = background._gate.rest
+        background._gate.rest = lambda: (rest(), steps.append(time.monotonic()))
+        while len(steps) < 100:
+            time.sleep(0.001)
+        with background.busy():
+            time.sleep(0.5)  # what was going on between two rests ends
+            seen = len(steps)
+            time.sleep(1.0)
+            assert len(steps) == seen, f"{len(steps) - seen} steps while a call ran"
+            assert background.wait(120), background.error  # the patience is over: it goes on
+        assert engine.gate is None and thread not in B._resting
+        background.stop()
+    finally:
+        B._PATIENCE = patience
+
+
 def test_stopping_frees_the_weights():
     plain = _model()
     weight = weakref.ref(plain.model.layers[0].mlp.up_proj)

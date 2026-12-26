@@ -792,6 +792,7 @@ class Engine:
         # The one thread that may translate; in any other a frame without a graph runs
         # as it is (`in_background`). None: every thread translates.
         self.translator = None
+        self.gate = None  # `background._GiveWay` while a thread compiles
         self.debug = False
 
         _all_engines.append(self)
@@ -889,6 +890,13 @@ class Engine:
         return runner
 
     def run(self, fn, args, kwargs):
+        gate = self.gate
+        if gate is not None and self.translator != threading.get_ident():
+            with gate:  # the compiling thread rests meanwhile
+                return self._run(fn, args, kwargs)
+        return self._run(fn, args, kwargs)
+
+    def _run(self, fn, args, kwargs):
         root, self._root_check = self._root_check, None  # only this frame is the root
         code = getattr(fn, "__code__", None)
         if code is None:

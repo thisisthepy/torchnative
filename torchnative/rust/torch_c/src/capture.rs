@@ -247,7 +247,15 @@ fn take_tape_for(py: Python<'_>, address: usize, retain_graph: bool) -> PyResult
 
 #[inline(always)]
 pub fn is_active() -> bool {
-    CAPTURING.load(Ordering::Relaxed) != 0
+    CAPTURING.load(Ordering::Relaxed) != 0 && recording_here()
+}
+
+/// Whether the open region is this thread's. A model answers on one thread while
+/// another compiles it (#582): its operations are nobody's to record, and it may
+/// replay. The thread-local is read only while some region is open.
+#[cold]
+fn recording_here() -> bool {
+    RECORDER.with(|slot| slot.try_borrow().map_or(true, |slot| slot.is_some()))
 }
 
 /// Whether the eager tape records at all.
@@ -4826,9 +4834,7 @@ impl PyCaptureTrace {
         inputs: &Bound<'py, PyAny>,
         release: bool,
     ) -> PyResult<Env> {
-        // This thread's recording: one made on another thread sees none of these
-        // operations, and a request must not fail because of it (#582).
-        if is_active() && RECORDER.with(|r| r.try_borrow().map_or(true, |r| r.is_some())) {
+        if is_active() {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "torch._C capture: cannot replay a trace while recording -- the replay's \
                  ops would be recorded as if the program had issued them",

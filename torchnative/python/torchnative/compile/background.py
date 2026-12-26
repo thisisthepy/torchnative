@@ -6,17 +6,90 @@ A thread compiles it by running short `generate` calls of its own. A call from
 any other thread that has no graph yet runs uncompiled: it neither waits nor
 starts a compile, so a shape the thread did not foresee costs speed and nothing
 else.
+
+The two would share the cores: on a phone an answer during the compile took five
+times as long per token. So the thread rests while a call runs (`_GiveWay`).
 """
 
+import contextlib
 import copy
+import functools
 import logging
 import threading
+import time
 
 logger = logging.getLogger(__name__)
 
 # Two sizes of everything: a size seen to change becomes symbolic, and one graph
 # then serves every prompt and cache length.
 _PROMPTS = ((5, 64), (9, 96))
+
+
+# How long after a call the thread still waits: the next token's call follows at once.
+_LINGER = 0.05
+# The longest one compile rests in all. Under calls that never end it must still finish.
+_PATIENCE = 60.0
+
+_resting = {}  # thread id -> the `_GiveWay` of the compile that thread runs
+
+
+class _GiveWay:
+    """Counts the calls that are running, and holds the compiling thread while there are any."""
+
+    def __init__(self):
+        self._idle = threading.Condition()
+        self._running, self._ended, self._left = 0, float("-inf"), _PATIENCE
+        self._over = False
+
+    def __enter__(self):
+        with self._idle:
+            self._running += 1
+
+    def __exit__(self, *_):
+        with self._idle:
+            self._running -= 1
+            self._ended = time.monotonic()
+            self._idle.notify_all()
+
+    def rest(self):
+        """In the compiling thread, between two pieces of work."""
+        if not self._running and time.monotonic() - self._ended >= _LINGER:
+            return
+        with self._idle:
+            while not self._over and self._left > 0:
+                now = time.monotonic()
+                wait = None if self._running else _LINGER - (now - self._ended)
+                if wait is not None and wait <= 0:
+                    return
+                self._idle.wait(self._left if wait is None else wait)
+                self._left -= time.monotonic() - now
+
+    def end(self):
+        """Rest no more."""
+        with self._idle:
+            self._over = True
+            self._idle.notify_all()
+
+
+@functools.cache
+def _rest_between_steps():
+    """Let a compiling thread rest at each bytecode instruction it traces and each
+    guard it builds, which is where most of a compile goes. Other threads and
+    foreground compiles pass through."""
+    from torch._dynamo.symbolic_convert import InstructionTranslatorBase
+    from torch._guards import Guard
+
+    def resting(work):
+        @functools.wraps(work)
+        def rest_and_work(*args, **kwargs):
+            if _resting and (gate := _resting.get(threading.get_ident())) is not None:
+                gate.rest()
+            return work(*args, **kwargs)
+
+        return rest_and_work
+
+    InstructionTranslatorBase.step = resting(InstructionTranslatorBase.step)
+    Guard.create = resting(Guard.create)
 
 
 def _twin(model):
@@ -35,11 +108,12 @@ def _twin(model):
 
 
 class BackgroundCompile:
-    """The state of one `in_background` call: `ready`, `error`, `wait()`, `stop()`."""
+    """The state of one `in_background` call: `ready`, `error`, `wait()`, `busy()`, `stop()`."""
 
     def __init__(self, model, engine):
         self.model, self.engine = model, engine
         self.error = None
+        self._gate = engine.gate = _GiveWay()
         self._done, self._stop = threading.Event(), threading.Event()
         self._thread = threading.Thread(target=self._run, name="torchnative-compile", daemon=True)
 
@@ -53,10 +127,16 @@ class BackgroundCompile:
         self._done.wait(timeout)
         return self.ready
 
+    def busy(self):
+        """A context in which the compile rests, for work it cannot see: calls of the
+        returned model are seen, those of the model it was made from are not."""
+        return contextlib.nullcontext() if self._done.is_set() else self._gate
+
     def stop(self):
         """Compile no further than the graph being made, and let go of the graphs,
         which hold the weights. The model runs uncompiled from here on."""
         self._stop.set()
+        self._gate.end()
         if self._done.is_set():
             self._drop()
 
@@ -71,8 +151,10 @@ class BackgroundCompile:
     def _run(self):
         import torch
 
-        self.engine.translator = threading.get_ident()
+        self.engine.translator = me = threading.get_ident()
         try:
+            _rest_between_steps()
+            _resting[me] = self._gate
             with torch.no_grad():
                 for length, room in _PROMPTS:
                     self._converse(torch, length, room)
@@ -80,7 +162,9 @@ class BackgroundCompile:
             self.error = error
             logger.warning("compiling in the background failed; the model runs uncompiled: %s", error)
         finally:
+            _resting.pop(me, None)
             self.engine.translator = -1  # no thread has this id
+            self.engine.gate = None
             self._done.set()
             if self._stop.is_set():
                 self._drop()
