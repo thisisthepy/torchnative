@@ -732,6 +732,7 @@ pub const MPS_HOST_READBACK_OPS: [&str; 91] = [
     // `bitwise_not.default` (`ALL_ONES - x`) and `bitwise_{and,or,xor}.Tensor`
     // (`bitwise_on_device`). None of them was excused; the derivation scan in
     // test_shim.py re-derives the list and would put any of them back.
+    "aten.__rshift__.Scalar",
     "aten._adaptive_avg_pool2d.default",
     "aten._fft_c2c.default",
     "aten._fft_c2r.default",
@@ -746,7 +747,6 @@ pub const MPS_HOST_READBACK_OPS: [&str; 91] = [
     // is the defeat docs/devices/MPSATTN.md §3.1 records; the derivation
     // scan in test_shim.py re-derives the whole list from `aten.rs` on every
     // gate run, so it would put them straight back.
-    "aten.__rshift__.Scalar",
     "aten.acos.default",
     "aten.adaptive_avg_pool1d.default",
     "aten.adaptive_avg_pool2d.default",
