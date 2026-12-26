@@ -746,6 +746,7 @@ pub const MPS_HOST_READBACK_OPS: [&str; 90] = [
     // is the defeat docs/devices/MPSATTN.md §3.1 records; the derivation
     // scan in test_shim.py re-derives the whole list from `aten.rs` on every
     // gate run, so it would put them straight back.
+    "aten.__rshift__.Scalar",
     "aten.acos.default",
     "aten.adaptive_avg_pool1d.default",
     "aten.adaptive_avg_pool2d.default",

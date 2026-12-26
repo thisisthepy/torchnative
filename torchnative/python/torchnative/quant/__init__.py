@@ -113,8 +113,7 @@ _HANDLES = itertools.count(1)
 
 @torch.library.custom_op("torchnative::quantized_linear", mutates_args=())
 def _quantized_linear_op(x: torch.Tensor, handle: int) -> torch.Tensor:
-    layer = _LAYERS[handle]
-    return torch._C._quantized_linear(x, layer.qweight, layer.bias)
+    return _LAYERS[handle]._multiply(x)
 
 
 @_quantized_linear_op.register_fake
@@ -272,6 +271,9 @@ class QuantizedLinear(torch.nn.Module):
                 "This instance is still the loading placeholder built by "
                 "`pending_from_linear`; nothing called `adopt`."
             )
+        return self._multiply(x)
+
+    def _multiply(self, x):
         return torch._C._quantized_linear(x, self.qweight, self.bias)
 
     def extra_repr(self):
