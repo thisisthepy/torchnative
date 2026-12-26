@@ -34,6 +34,7 @@
 //! on the eager path it was already on. The refusal arrives at
 //! `_capture_end`, which is where the *claim* of a capture is made.
 
+use crate::float_run::{Op, Operand, Step};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2404,6 +2405,16 @@ pub(crate) enum Kind {
     /// The last node of a whole decoder layer (`decoder_layer`), which runs in
     /// the place of all the layer's nodes.
     Layer(Box<Layer>),
+    /// The last node of a run of `float32` steps (`float_run`), which runs in the
+    /// place of all of them.
+    Run(Box<Run>),
+}
+
+pub(crate) struct Run {
+    /// Every node of the run with the kind it has without it, in order: what
+    /// runs when the kernel declines.
+    pub(crate) members: Vec<(usize, Kind)>,
+    pub(crate) steps: Vec<Step>,
 }
 
 /// `transpose`, `view`, `reshape`, `_unsafe_view` and `contiguous` nodes, each
@@ -2415,6 +2426,7 @@ pub(crate) struct ViewChain {
     pub(crate) steps: Vec<ViewStep>,
 }
 
+#[derive(Clone)]
 pub(crate) enum ViewStep {
     Transpose(usize, usize),
     /// To the shape the record has there.
@@ -2565,6 +2577,8 @@ pub(crate) struct Plan {
     pub(crate) folded: usize,
     /// Whole decoder layers, each one `Kind::Layer`.
     pub(crate) layers: usize,
+    /// Runs of `float32` steps, each one `Kind::Run`.
+    pub(crate) runs: usize,
     /// Why a node run that starts like a layer is not one, in words.
     pub(crate) layer_refusals: Vec<String>,
 }
@@ -3285,28 +3299,11 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
             .filter(|&i| is_mutating(&nodes[i].op) || MUTATES_WITHOUT_UNDERSCORE.contains(&nodes[i].op.as_str()))
             .collect();
         let step_of = |i: usize| -> Option<(Ref, ViewStep)> {
-            let node = &nodes[i];
-            let contiguous = node.op == "aten.contiguous.default";
+            let contiguous = nodes[i].op == "aten.contiguous.default";
             if written[i] || returned[i] || !matches!((&kinds[i], contiguous), (Kind::ViewOnly, false) | (Kind::Plain, true)) {
                 return None;
             }
-            let source = value_of(arg_at(node, 0, "self"))?;
-            let (from, to) = (trace.meta_of(source)?, trace.meta_of(Ref::Node { node: i, output: 0 })?);
-            if from.dtype != TorchDType::Float32 || !from.device.starts_with("cpu") {
-                return None;
-            }
-            let dim = |index: usize, name: &str| -> Option<usize> {
-                let (d, rank) = (int_arg(py, arg_at(node, index, name))?, from.shape.len() as i64);
-                usize::try_from(if d < 0 { d + rank } else { d }).ok().filter(|&d| d < rank as usize)
-            };
-            let step = match node.op.as_str() {
-                "aten.transpose.int" => ViewStep::Transpose(dim(1, "dim0")?, dim(2, "dim1")?),
-                "aten.view.default" | "aten._unsafe_view.default" => ViewStep::View(to.shape.clone()),
-                "aten.reshape.default" => ViewStep::Reshape(to.shape.clone()),
-                "aten.contiguous.default" if arity(node) == 1 => ViewStep::Contiguous,
-                _ => return None,
-            };
-            Some((source, step))
+            view_of(py, trace, i)
         };
         let mut taken = vec![false; n];
         let mut chains = Vec::new();
@@ -3359,6 +3356,7 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
             Err(reason) => layer_refusals.push(format!("decoder layer at node {start}: {reason}")),
         }
     }
+    let runs = if off { 0 } else { join_runs(py, trace, &consumers, &returned, &mut kinds, &|r| root_written(r)) };
     // The mask of a static cache: as wide as its room, `-inf` past what it holds.
     let mut narrow_masks = 0usize;
     for at in 0..n {
@@ -3396,7 +3394,164 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
         }
     }
 
-    Plan { folded, layers, layer_refusals, kinds, refusals, fused, fused_silu_mul, fused_rope, fused_kv_append, folded_views, gqa_sdpa, narrow_masks, view_only, same, blhd, fast_adds, maybe_noop_to }
+    Plan { folded, layers, runs, layer_refusals, kinds, refusals, fused, fused_silu_mul, fused_rope, fused_kv_append, folded_views, gqa_sdpa, narrow_masks, view_only, same, blhd, fast_adds, maybe_noop_to }
+}
+
+/// The view node `i` makes of a `float32` host tensor, and of which.
+fn view_of(py: Python<'_>, trace: &PyCaptureTrace, i: usize) -> Option<(Ref, ViewStep)> {
+    let node = &trace.nodes[i];
+    let source = value_of(arg_at(node, 0, "self"))?;
+    let (from, to) = (trace.meta_of(source)?, trace.meta_of(Ref::Node { node: i, output: 0 })?);
+    if from.dtype != TorchDType::Float32 || !from.device.starts_with("cpu") {
+        return None;
+    }
+    let dim = |index: usize, name: &str| -> Option<usize> {
+        let (d, rank) = (int_arg(py, arg_at(node, index, name))?, from.shape.len() as i64);
+        usize::try_from(if d < 0 { d + rank } else { d }).ok().filter(|&d| d < rank as usize)
+    };
+    let step = match node.op.as_str() {
+        "aten.transpose.int" => ViewStep::Transpose(dim(1, "dim0")?, dim(2, "dim1")?),
+        "aten.view.default" | "aten._unsafe_view.default" => ViewStep::View(to.shape.clone()),
+        "aten.reshape.default" => ViewStep::Reshape(to.shape.clone()),
+        "aten.contiguous.default" if arity(node) == 1 => ViewStep::Contiguous,
+        _ => return None,
+    };
+    Some((source, step))
+}
+
+/// The step node `at` is in a run, with where it reads from, or `None` for a node no
+/// run takes. `made` gives the step of a node of the run so far.
+fn run_step(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], returned: &[bool], kind: &Kind, at: usize, made: &dyn Fn(Ref) -> Option<usize>) -> Option<Op> {
+    let node = &trace.nodes[at];
+    // The shape of a `float32` tensor on the CPU.
+    let shape = |r: Ref| trace.meta_of(r).filter(|m| m.dtype == TorchDType::Float32 && m.device.starts_with("cpu")).map(|m| m.shape.as_slice());
+    let own = shape(Ref::Node { node: at, output: 0 })?;
+    let from = |r: Ref| shape(r).map(|_| made(r).map_or(Operand::Outside(r), Operand::Step));
+    let pair = || Some((value_of(arg_at(node, 0, "self"))?, value_of(arg_at(node, 1, "other"))?));
+    match kind {
+        Kind::RmsNorm(norm) => return Some(Op::RmsNorm(from(norm.x)?, from(norm.weight)?, norm.eps, norm.power)),
+        Kind::ResidualAdd(a, b) => return Some(Op::Add(from(*a)?, from(*b)?)),
+        Kind::Rope(rope) => return Some(Op::Rope(from(rope.x)?, from(rope.cos)?, from(rope.sin)?)),
+        Kind::ViewChain(chain) => return Some(Op::Views(from(chain.source)?, chain.steps.clone())),
+        Kind::ViewOnly if !returned[at] => return view_of(py, trace, at).and_then(|(source, step)| Some(Op::Views(from(source)?, vec![step]))),
+        // In the run itself, its first is not there yet for `env`.
+        Kind::Same(first) => return Some(Ref::Node { node: *first, output: 0 }).filter(|r| made(*r).is_none() && shape(*r).is_some()).map(Op::Same),
+        Kind::Plain => {}
+        _ => return None,
+    }
+    match node.op.as_str() {
+        crate::quant::QUANTIZED_LINEAR_SRQ_OP if node.args.len() == 6 && node.kwargs.is_empty() => {
+            // What the weight and the scales are read from is there before the run.
+            let outside = node.args[1..].iter().all(|arg| {
+                let mut all = true;
+                for_each_ref(arg, &mut |r| all &= made(r).is_none());
+                all
+            });
+            outside.then_some(Op::Srq(from(value_of(node.args.first())?)?, at))
+        }
+        crate::quant::QUANTIZED_LINEAR_OP if node.args.len() == 3 && node.kwargs.is_empty() => {
+            let plain = matches!(&node.args[2], Arg::Literal(bias) if bias.is_none(py));
+            let weight = value_of(node.args.get(1)).filter(|w| made(*w).is_none())?;
+            Some(Op::Linear(from(value_of(node.args.first())?).filter(|_| plain)?, Operand::Outside(weight)))
+        }
+        "aten.gelu.default" => {
+            let tanh = matches!(node.kwargs.as_slice(), [(name, Arg::Literal(how))] if name == "approximate" && how.bind(py).extract::<String>().is_ok_and(|how| how == "tanh"));
+            Some(Op::Gelu(from(value_of(arg_at(node, 0, "self"))?).filter(|_| tanh)?))
+        }
+        "aten.add.Tensor" if arity(node) == 2 => {
+            let (a, b) = pair()?;
+            (shape(a)? == own && shape(b)? == own).then_some(Op::Add(from(a)?, from(b)?))
+        }
+        "aten.mul.Tensor" | "aten.mul_.Tensor" if arity(node) == 2 => {
+            let (a, b) = pair()?;
+            let (left, right) = (shape(a)?, shape(b)?);
+            let one = |s: &[usize]| s.iter().product::<usize>() == 1;
+            let known = (left == own && (right == own || one(right))) || (right == own && one(left));
+            // Written in place: a value of the run which only this node reads, so that
+            // it makes no difference to write a new one.
+            let alone = node.op == "aten.mul.Tensor"
+                || matches!(a, Ref::Node { node, .. } if made(a).is_some() && left == own && a != b && consumers[node].as_slice() == [at] && !returned[node]);
+            (known && alone).then_some(Op::Mul(from(a)?, from(b)?))
+        }
+        _ => None,
+    }
+}
+
+/// Makes one [`Kind::Run`] of every three or more neighbouring nodes that
+/// [`run_step`] knows, and returns how many there are.
+fn join_runs(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], returned: &[bool], kinds: &mut [Kind], root_written: &dyn Fn(Ref) -> bool) -> usize {
+    let mut runs = 0;
+    // Nodes whose result another node hands on in place of its own.
+    let handed: Vec<usize> = kinds
+        .iter()
+        .filter_map(|kind| match kind {
+            Kind::Same(node) | Kind::Alias(Ref::Node { node, .. }) => Some(*node),
+            _ => None,
+        })
+        .collect();
+    let mut at = 0;
+    while at < kinds.len() {
+        let start = at;
+        let mut steps: Vec<(usize, Op)> = Vec::new();
+        while at < kinds.len() {
+            // A norm's nodes lie before the one that runs it.
+            let runs_at = match kinds[at] {
+                Kind::Inner(to) => to,
+                _ => at,
+            };
+            if (at..runs_at).any(|inner| !matches!(kinds[inner], Kind::Inner(to) if to == runs_at)) {
+                break;
+            }
+            let step = {
+                let made = |r: Ref| match r {
+                    Ref::Node { node, output: 0 } => steps.iter().position(|(n, _)| *n == node),
+                    _ => None,
+                };
+                run_step(py, trace, consumers, returned, &kinds[runs_at], runs_at, &made)
+            };
+            // A view is handed on as the values it shows: none of something written to.
+            let shown = match &step {
+                Some(Op::Views(Operand::Outside(r), _)) => root_written(*r) || root_written(Ref::Node { node: runs_at, output: 0 }),
+                Some(Op::Same(r)) => root_written(*r),
+                _ => false,
+            };
+            let Some(step) = step.filter(|_| !shown) else { break };
+            steps.push((runs_at, step));
+            at = runs_at + 1;
+        }
+        if steps.len() < 3 {
+            // Not a run: on from the node after its first.
+            at = steps.first().map_or(start, |(node, _)| *node) + 1;
+            continue;
+        }
+        let last = at - 1;
+        let reads = |op: &Op| -> Vec<usize> {
+            let read = match op {
+                Op::RmsNorm(a, b, ..) | Op::Linear(a, b) | Op::Add(a, b) | Op::Mul(a, b) => [Some(a), Some(b), None],
+                Op::Srq(a, _) | Op::Gelu(a) | Op::Views(a, _) => [Some(a), None, None],
+                Op::Rope(a, b, c) => [Some(a), Some(b), Some(c)],
+                Op::Same(_) => [None, None, None],
+            };
+            read.into_iter().flatten().filter_map(|from| if let Operand::Step(k) = from { Some(*k) } else { None }).collect()
+        };
+        let mut done: Vec<Vec<usize>> = vec![Vec::new(); steps.len()];
+        for k in 0..steps.len() {
+            let reader = (k..steps.len()).rev().find(|&later| reads(&steps[later].1).contains(&k)).unwrap_or(k);
+            done[reader].push(k);
+        }
+        let steps = steps
+            .into_iter()
+            .zip(done)
+            .map(|((node, op), done)| {
+                let kept = returned[node] || handed.contains(&node) || consumers[node].iter().any(|&c| c > last);
+                Step { node, op, kept, done }
+            })
+            .collect();
+        let members = (start..=last).map(|member| (member, std::mem::replace(&mut kinds[member], Kind::Inner(last)))).collect();
+        kinds[last] = Kind::Run(Box::new(Run { members, steps }));
+        runs += 1;
+    }
+    runs
 }
 
 /// The decoder layer whose first norm is the `RmsNorm` at `start`, as its nodes
@@ -4258,6 +4413,8 @@ static REPLAY_FUSED_ROPE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static REPLAY_FUSED_KV_APPEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_GQA_SDPA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Runs of `float32` steps (`Kind::Run`) that ran as one kernel.
+static REPLAY_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_QUANTIZED_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4276,6 +4433,19 @@ fn note_fallback(reason: &str) {
     if reasons.len() < 16 && !reasons.iter().any(|r| r == reason) {
         reasons.push(reason.to_owned());
     }
+}
+
+/// A run's steps are counted where they are counted when they run apart.
+fn count_step(step: &Step) {
+    let (counter, by) = match &step.op {
+        Op::RmsNorm(..) => (&REPLAY_FUSED_RMS_NORM, 1),
+        Op::Linear(..) => (&REPLAY_QUANTIZED_LINEAR, 1),
+        Op::Rope(..) => (&REPLAY_FUSED_ROPE, 1),
+        Op::Views(_, views) => (&REPLAY_VIEW_ONLY, views.len() as u64),
+        Op::Same(_) => (&REPLAY_SAME, 1),
+        _ => return,
+    };
+    counter.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The steps inside one kernel in the replay's profile
@@ -4336,6 +4506,7 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("quantized_linear", take(&REPLAY_QUANTIZED_LINEAR))?;
     // Whole layers; their parts are in the counts above too.
     out.set_item("decoder_layers", take(&REPLAY_LAYERS))?;
+    out.set_item("float_runs", take(&REPLAY_RUNS))?;
     out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
     let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
     out.set_item("fallback_reasons", PyList::new(py, reasons.iter())?)?;
@@ -4425,6 +4596,7 @@ impl PyCaptureTrace {
         out.set_item("refusals", PyList::new(py, plan.refusals.iter())?)?;
         // Layers whose kernels above run as one call.
         out.set_item("decoder_layers", plan.layers)?;
+        out.set_item("float_runs", plan.runs)?;
         out.set_item("layer_refusals", PyList::new(py, plan.layer_refusals.iter())?)?;
         Ok(out)
     }
@@ -4765,6 +4937,13 @@ impl PyCaptureTrace {
                 if let Kind::Same(first) = plan.kinds[index] {
                     last[first] = last[first].max(index);
                 }
+                if let Kind::Run(run) = &plan.kinds[index] {
+                    for step in &run.steps {
+                        if let Op::Same(Ref::Node { node: first, .. }) = step.op {
+                            last[first] = last[first].max(index);
+                        }
+                    }
+                }
                 if let Kind::Alias(Ref::Node { node: src, .. }) = plan.kinds[index] {
                     last[src] = last[src].max(index);
                 }
@@ -4991,6 +5170,25 @@ impl PyCaptureTrace {
                     // Its nodes one by one, each as it is issued without the layer.
                     None => {
                         for (member, kind) in &layer.members {
+                            self.issue(py, env, *member, Some(kind))?;
+                        }
+                    }
+                }
+            }
+            Some(Kind::Run(run)) => {
+                let rest = |node: usize| self.nodes[node].args[1..].iter().map(|arg| arg.materialise(py, env)).collect();
+                match crate::float_run::run(py, env, &run.steps, rest)? {
+                    Ok(kept) => {
+                        REPLAY_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        run.steps.iter().for_each(count_step);
+                        for (node, out) in kept {
+                            env.nodes[node] = vec![out];
+                        }
+                    }
+                    // Its nodes one by one, each as it is issued without the run.
+                    Err(reason) => {
+                        note_fallback(&reason);
+                        for (member, kind) in &run.members {
                             self.issue(py, env, *member, Some(kind))?;
                         }
                     }
