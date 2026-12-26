@@ -689,7 +689,7 @@ def _gemma_quantizer(base):
         def adopt(self, scale):
             """Take the scales, of which a row may have several, one for each stretch of its values.
 
-            transformers' forward applies them, but its loader refuses the checkpoint for
+            transformers' forward applies them, but a newer loader (5.23) refuses the checkpoint for
             them: the layer is made for one. Gemma 4 E4B has 42, one for each of its layers.
             """
             rows, stretches = scale.shape
@@ -735,6 +735,12 @@ def _gemma_quantizer(base):
                     f"e.g. {self.left[0]}"
                 )
             self._model = model
+            if not hasattr(base, "get_new_dtype"):
+                # An older loader (5.15) does not ask that, and does not cast what is converted.
+                self.pre_quantized = False
+
+        def get_quantize_ops(self):
+            return _QuantizeOnLoad(self)
 
         def param_needs_quantization(self, model, param_name, **kwargs):
             module, tensor_name = get_module_from_name(model, param_name)
@@ -746,12 +752,13 @@ def _gemma_quantizer(base):
             # a dense checkpoint, and casts those to the dtype of the model. This is
             # where it asks about each tensor of a quantized checkpoint before it reads it.
             if self.param_needs_quantization(self._model, converter.target_patterns[0]):
-                converter.quantization_operation = _QuantizeOnLoad(self)
+                converter.quantization_operation = self.get_quantize_ops()
                 return None
             return super().get_new_dtype(converter, param, dtype)
 
         def _process_model_after_weight_loading(self, model, **kwargs):
             self._model = None
+            self.pre_quantized = True
             missing = [name for name in self.converted if model.get_submodule(name).qweight is None]
             if missing:
                 raise RuntimeError(f"the checkpoint has no weight for {len(missing)} quantized layers, e.g. {missing[0]}")

@@ -30,7 +30,8 @@ else:
     OURS = AUTO_QUANTIZER_MAPPING["gemma"]
 
     class Upstream(UPSTREAM):
-        """transformers' own quantizer, given a table with the scales of the checkpoint: it is made for one per row."""
+        """transformers' own quantizer, given a table with the scales of the checkpoint: it is made for one per row,
+        and a newer loader (5.23, not 5.15) refuses more."""
 
         def _process_model_before_weight_loading(self, model, **kwargs):
             super()._process_model_before_weight_loading(model, **kwargs)
