@@ -11728,12 +11728,16 @@ pub(crate) fn gelu_tanh(x: &Tensor) -> candle_core::Result<Tensor> {
     }
 }
 
-/// `a * b` for two contiguous `f32` host tensors of one shape, or where one of them is
-/// a single value: one rounding an element, as the kernel of `aten.mul.Tensor` does.
-/// `None` for any other pair.
+/// `a * b` for two `f32` host tensors of one shape, or where one of them is a single
+/// value: one rounding an element, as the kernel of `aten.mul.Tensor` does. `None` for
+/// any other pair, and where the first is strided, whose strides the result would take.
 pub(crate) fn product(a: &Tensor, b: &Tensor) -> candle_core::Result<Option<Tensor>> {
     use candle_core::{CpuStorage, Storage};
     const UNIT: usize = 512;
+    if !a.is_contiguous() {
+        return Ok(None);
+    }
+    let b = &b.contiguous()?;
     let (a, b) = if a.elem_count() == 1 { (b, a) } else { (a, b) };
     if a.dims() != b.dims() && (b.elem_count() != 1 || b.rank() > a.rank()) {
         return Ok(None);

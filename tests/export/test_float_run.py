@@ -101,6 +101,12 @@ def test_a_run_answers_as_its_steps():
             want = _tail(torch, _operands(torch, 2, rows))
             have, counters = _replayed(torch, trace, _operands(torch, 2, rows))
             _same(torch, have, want, f"{rows} rows")
+            # The layer's own input is a part of a table with one for every layer.
+            o = _operands(torch, 2, rows)
+            o[1] = torch.stack((o[1], o[1]), dim=2)[:, :, 1]
+            assert rows == 1 or not o[1].is_contiguous()
+            have, counters = _replayed(torch, trace, o)
+            _same(torch, have, want, f"{rows} rows, a strided input of the layer")
             assert counters["float_runs"] == 1 and counters["fused_fallbacks"] == 0, counters
             assert counters["dispatched"] == 0 and counters["fused_rms_norm"] == 3 and counters["quantized_linear"] == 1, counters
 
