@@ -4891,7 +4891,7 @@ impl PyCaptureTrace {
             if blhd {
                 crate::sdpa_metal::OUT_BLHD.with(|c| c.set(true));
             }
-            self.issue(py, &mut env, index, kind)?;
+            self.issue(py, &mut env, index, kind).inspect_err(|err| self.note_where(py, &env, index, err))?;
             // Not taken (an ineligible call): nothing may inherit the request.
             // A stale flag would still give the right values, transposed strides.
             #[cfg(target_vendor = "apple")]
@@ -4912,6 +4912,26 @@ impl PyCaptureTrace {
         }
 
         Ok(env)
+    }
+
+    /// Adds to `err`, as a note, the node it came from and its operands' layouts:
+    /// an operator's own message says neither, and a replay has no Python frame.
+    fn note_where(&self, py: Python<'_>, env: &Env, index: usize, err: &PyErr) {
+        let node = &self.nodes[index];
+        let mut operands = Vec::new();
+        for arg in &node.args {
+            for_each_ref(arg, &mut |r| {
+                let Ok(value) = env.get(py, r) else { return };
+                let of = |name: &str| value.call_method0(name).map(|v| v.to_string()).unwrap_or_default();
+                let shape = value.getattr("shape").map(|v| v.to_string()).unwrap_or_default();
+                operands.push(format!("{shape} with strides {}", of("stride")));
+            });
+        }
+        let note = format!(
+            "torch._C capture: in the replay, at node {index} of {} ({}), whose operands are [{}]",
+            self.nodes.len(), node.op, operands.join("; ")
+        );
+        let _ = err.value(py).call_method1("add_note", (note,));
     }
 
     /// One recorded node, issued: its operands read out of `env`, the kernel

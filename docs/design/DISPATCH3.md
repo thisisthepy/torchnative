@@ -83,31 +83,27 @@ tensor method, `bootstrap.py`'s own helpers, arrives at the entry, so nothing
 user-visible escapes the consult. The vulkan, mps and meta branches of
 `aten_dispatch` are all downstream of it and are reached exactly as before.
 
-### 1.2 The gate is torch's own flag, and it is one attribute read
+### 1.2 The gate is this thread's own, and it is two thread-local reads
 
 The ordinary path, every golden case, every eager forward, every
-`loss.backward()`: pays **one module attribute read and a branch not taken**:
+`loss.backward()`: pays **thread-local reads and a branch not taken**
+(`functional.rs::modes_active`). A mode is active on a thread when
 
-```rust
-module.getattr(intern!(py, "_is_in_torch_dispatch_mode"))
-```
+* its mode stack holds one (`bootstrap.py::_install_mode_stack` mirrors the
+  stack's length into Rust whenever it changes, however the mode was pushed);
+* one of its modes is running its handler, which has taken that mode off the
+  stack for the length of the call; or
+* `PreDispatch` is in its include set, which `torch/_ops.py` writes on the
+  thread that pushes a pre-dispatch mode. The stack itself is one for the
+  process, there and here.
 
-That is `torch/utils/_python_dispatch.py`'s module global, set in
-`TorchDispatchMode.__enter__` and restored in `__exit__`. Reading torch's own
-bookkeeping rather than keeping a second copy means the two cannot drift.
+Until #586 the gate was `torch/utils/_python_dispatch.py`'s module global
+`_is_in_torch_dispatch_mode`. Upstream's C++ does not dispatch by it, and with
+two threads it was wrong both ways: a graph recorded on one thread while another
+was tracing was recorded decomposed, and a mode's exit on one thread put back a
+flag that hid the mode the other thread was still in.
 
-The alternative, calling `_len_torch_dispatch_stack()` per dispatch, is a
-Python call on the hottest line in the crate, and it would still be *wrong*
-on its own, because that function does not count infra modes here (§4.1).
-
-The cost of the choice, said as a cost: a mode installed by calling
-`torch._C._push_on_torch_dispatch_stack` directly, without the context
-manager, does not set that flag and is not seen. Upstream's C++ does not use
-the flag for dispatch. Nothing in the vendored tree installs a mode that way,
-and `TorchDispatchMode.__enter__` is the only documented route, so this is a
-difference recorded rather than a hazard hidden.
-
-Both module handles are cached in `OnceLock`s filled by `cached_module`, which
+Module handles are cached in `OnceLock`s filled by `cached_module`, which
 **does not remember a failure**: the first dispatch of a process can happen
 while `import torch` is still running, and caching that would disable the mode
 stack for the life of the interpreter.

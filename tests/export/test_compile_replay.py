@@ -933,6 +933,106 @@ def test_a_repeated_unsqueeze_is_made_once_unless_a_write_reaches_it():
     print("ok   compile_replay: a repeated unsqueeze is made once, and not across a write")
 
 
+def test_a_view_recorded_over_an_operator_s_layout_replays_over_a_fused_kernel_s():
+    """Issue #586: attention lays its result out as its query is, and the fused rotary
+    embedding makes that query row-major where the operators keep the transposed strides. A
+    program that then took a `view` recorded one the replay's layout does not have, and the
+    replay raised "view size is not compatible"."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(0)
+
+    def attend(x, k, v, cos, sin):
+        q = _rope(torch, x.view(1, 14, 9, 64).transpose(1, 2), cos, sin)
+        out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return out.transpose(1, 2).view(1, 14, -1).view(14, -1) * 2.0
+
+    args = [torch.randn(1, 14, 576), torch.randn(1, 9, 14, 64), torch.randn(1, 9, 14, 64),
+            torch.randn(1, 1, 14, 64), torch.randn(1, 1, 14, 64)]
+    with torch.no_grad():
+        want = attend(*args)
+        torch._C._capture_begin(args, in_place=True)
+        trace = torch._C._capture_end([attend(*args)])
+        torch._C._capture_replay_counters(reset=True)
+        (have,) = trace.replay(args)
+    assert torch._C._capture_replay_counters()["fused_rope"] == 1, "nothing was fused, so nothing was tested"
+    assert torch.equal(have, want)
+    print("ok   compile_replay: a view recorded over an operator's layout replays over a fused kernel's")
+
+
+def test_what_another_thread_traces_changes_nothing_that_is_recorded_here():
+    """Issue #586: whether an operator is decomposed for an observer was read from process-wide
+    state, so a graph recorded while another thread was inside a dispatch mode, or while any
+    functional tensor was alive, became another program. And a mode's exit in one thread put
+    back a flag that switched off the mode the other thread was still in."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    import threading
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Seen(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.ops = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            self.ops.append(str(func))
+            return func(*args, **(kwargs or {}))
+
+    x, w = torch.randn(1, 5, 8), torch.randn(8, 8)
+
+    def recorded():
+        with torch.no_grad():
+            torch._C._capture_begin([x, w], in_place=True)
+            out = torch.matmul(x, w).transpose(0, 1).contiguous().reshape(5, -1)
+            return [n["op"] for n in torch._C._capture_end([out]).nodes]
+
+    alone = recorded()
+    assert "aten.matmul.default" in alone, alone
+    kept = torch._to_functional_tensor(torch.ones(2))
+    assert recorded() == alone, "a functional tensor the program never touches changed the record"
+    del kept
+
+    entered, leave, left, seen, failed = (threading.Event(), threading.Event(), threading.Event(), Seen(), [])
+
+    def other():
+        try:
+            with seen:
+                entered.set()
+                assert leave.wait(30)
+                torch.ones(2).neg()
+        except BaseException as exc:
+            failed.append(exc)
+        finally:
+            entered.set()
+            left.set()
+
+    # This thread's mode is entered first and left while the other's is still on.
+    first = Seen()
+    first.__enter__()
+    thread = threading.Thread(target=other)
+    thread.start()
+    assert entered.wait(30)
+    first.__exit__(None, None, None)
+    try:
+        here = recorded()
+    finally:
+        leave.set()
+        assert left.wait(30)
+        thread.join(30)
+    assert not failed, failed
+    assert here == alone, (here, alone)
+    assert "aten.neg.default" in seen.ops, "a mode left in one thread was switched off in the other: %s" % seen.ops
+    assert recorded() == alone, "a mode that has ended still changes the record"
+    print("ok   compile_replay: another thread's modes and functional tensors change nothing recorded here")
+
+
 def test_without_the_mode_an_in_place_operator_is_still_refused():
     got = _imports()
     if got is None:
