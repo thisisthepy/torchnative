@@ -41,7 +41,7 @@ import _skip
 
 _FORMATS = ("q4_0", "q8_0", "q4_k")
 # rows: below four, one four-row group and 1 or 3 more, below one tile, one tile + 1, a prefill that is not a tile multiple
-_ROWS = (2, 3, 4, 5, 7, 17, 130)
+_ROWS = (2, 3, 4, 5, 6, 7, 11, 17, 130)
 # out features: no 4-column group at all, then tails of 0, 1, 2 and 3 columns after two groups
 _COLS = (3, 8, 9, 10, 11)
 
@@ -104,6 +104,24 @@ def test_the_rows_kernel_is_the_one_this_cpu_has():
     if "asimddp" in flags and os.environ.get("TORCHNATIVE_INTERLEAVE") != "0":
         want = "smmla" if "i8mm" in flags and os.environ.get("TORCHNATIVE_I8MM") != "0" else "sdot"
     assert kernel == want, f"{kernel} runs and the CPU has {sorted(flags)}"
+
+
+def test_two_and_three_rows_go_through_the_kernel_of_this_cpu():
+    """The bits are the same whichever kernel runs, so the one that ran says its name (#623).
+    With TORCHNATIVE_EXPECT_ROWS_KERNEL set, any other is a failure, and so is none."""
+    _no_dequantize_all()
+    expected = os.environ.get("TORCHNATIVE_EXPECT_ROWS_KERNEL") or _C._quantized_rows_kernel()
+    if expected == "ggml":
+        expected = "none"  # it takes every row by itself
+    rnd = random.Random(623)
+    for fmt in ("q4_0", "q8_0"):
+        qw = _C._quantize(_dense([rnd.gauss(0.0, 0.05) for _ in range(4 * 64)], [4, 64]), fmt)
+        for m in (1, 2, 3, 4, 6, 7, 8, 11):
+            _C._quantized_few_rows_kernel()  # what ran before is not what is asked
+            _C._quantized_linear(_dense([rnd.gauss(0.0, 1.3) for _ in range(m * 64)], [m, 64]), qw, None)
+            got = _C._quantized_few_rows_kernel()
+            want = expected if m % 4 in (2, 3) else "none"
+            assert got == want, f"{fmt}, {m} rows: {got} ran, not {want}"
 
 
 def _check_rows(fmt, rows=_ROWS, cols=_COLS):
