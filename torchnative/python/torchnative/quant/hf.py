@@ -620,6 +620,12 @@ class GemmaQuantizedLinear(QuantizedLinear):
         known = _GEMMA_FORMATS.get(layer.num_bits)
         return known is not None and layer.in_features % known[1] == 0
 
+    def map(self, path, offset):
+        """Leave the packed weight in its file: the kernel multiplies from there."""
+        self.qweight = torch._C._PackedIntegers(path, offset, (self.out_features, self.in_features), self.num_bits, False)
+        self.format = f"{self.num_bits} bits, in the file"
+        del self._parameters["weight"]
+
     def adopt(self, weight):
         """Take the packed weight, some rows at a time and never unpacked."""
         import io
@@ -788,8 +794,10 @@ def _gemma_quantizer(base):
                     if reason or f"{name}.weight" in tied or not GemmaQuantizedLinear.takes(module):
                         self.left.append(name)
                     else:
-                        model.set_submodule(name, GemmaQuantizedLinear(module))
+                        ours = GemmaQuantizedLinear(module)
+                        model.set_submodule(name, ours)
                         self.converted.append(name)
+                        self._map_packed(name, ours, stored)
             if self.left:
                 reason = reason or "their widths, bits or a tied weight do not fit into blocks without loss"
                 logger.warning(
@@ -813,6 +821,19 @@ def _gemma_quantizer(base):
                     and module.embedding_dim * module.num_bits % 8 == 0):
                 module.map(path, offset)
                 self.mapped.append(name)
+
+        def _map_packed(self, name, module, stored):
+            """A layer whose input has a range, without which there are no integers to multiply by."""
+            path, offset, dtype, shape = stored.get(f"{name}.weight", (None, 0, None, None))
+            scale_path, scale_offset, scale_dtype, _ = stored.get(f"{name}.input_activation_scale", (None, 0, None, None))
+            if (path and scale_dtype == "F32" and dtype in ("U8", "I8") and shape == tuple(module.weight.shape)
+                    and torch._C._PackedIntegers.multiplies_fast()):
+                with open(scale_path, "rb") as file:
+                    file.seek(scale_offset)
+                    if not any(file.read(4)):
+                        return
+                module.map(path, offset)
+                self.mapped.append(f"{name}.weight")
 
         def _map_linear(self, model, name, module, stored):
             """A layer that is stored in bfloat16 and would be widened to twice its bytes."""

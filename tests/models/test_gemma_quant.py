@@ -41,6 +41,7 @@ else:
     UNPACK = {2: gemma_quant._unpack_int2, 4: gemma_quant._unpack_int4, 8: lambda packed, _: packed}
 
 VOCABULARY = 300
+MULTIPLIES_FAST = torch._C._PackedIntegers.multiplies_fast()
 
 
 def test_right_shift():
@@ -175,7 +176,7 @@ def gemma_test_a_loaded_model_answers_as_with_transformers_layers():
         for name, module in ours.named_modules():
             if isinstance(module, hf.GemmaQuantizedLinear):
                 packed = state[f"{name}.weight"]
-                assert torch.equal(torch._C._dequantize(module.qweight),
+                assert torch.equal(torch._C._quantized_embedding(torch.arange(module.out_features), module.qweight),
                                    UNPACK[module.num_bits](packed, module.in_features).to(torch.float32)), name
         assert ours.hf_quantizer.pre_quantized and not ours.hf_quantizer.is_serializable
         prompt = torch.tensor([[1, 17, 40, 3, 250, 9, 77]])
@@ -232,8 +233,10 @@ def gemma_test_tables_and_a_bfloat16_layer_stay_in_the_file():
         save_file(state, path, metadata={"format": "pt"})
         ours = load(folder, OURS)
         mapped = ours.hf_quantizer.mapped
-        assert sorted(mapped) == [
-            "model.embed_tokens.embedding_quantized", "model.embed_tokens_per_layer.embedding_quantized", name], mapped
+        tables = ["model.embed_tokens.embedding_quantized", "model.embed_tokens_per_layer.embedding_quantized"]
+        layers = [f"{layer}.weight" for layer in ours.hf_quantizer.converted] if MULTIPLIES_FAST else []
+        assert sorted(mapped) == sorted([*tables, name, *layers]), mapped
+        ours.to("cpu")
         assert not set(mapped) & {key for key, _ in ours.named_parameters()}
         projection = ours.model.per_layer_model_projection
         assert torch._C._quantized_format(projection.qweight) == "bf16"
@@ -283,6 +286,35 @@ def test_packed_integers():
             except ValueError:
                 continue
             raise AssertionError(f"{arguments[1:]} was taken")
+
+
+def test_packed_integers_multiply_as_their_blocks_do():
+    """Exactly: every count of rows takes another way through the kernel."""
+    zero, step = torch.tensor(0.0), torch.tensor(0.031)
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "weight")
+        for bits, width, rows in ((4, 32, 5), (4, 160, 37), (4, 2560, 600), (2, 256, 37), (2, 768, 33), (8, 32, 18), (8, 96, 37),
+                                  (8, 2560, 40)):
+            stored = torch.randint(0, 256, (rows, width * bits // 8), dtype=torch.uint8)
+            stored[0], stored[1] = 0, 255  # the ends of the range of 2 and 4 bits
+            stored[2] = 128  # and of 8
+            with open(path, "wb") as file:
+                file.write(b"12345" + stored.numpy().tobytes())
+            packed = torch._C._PackedIntegers(path, 5, (rows, width), bits, False)
+            table = torch._C._quantized_embedding(torch.arange(rows), packed).to(torch.float64)
+            scale, bias = torch.rand(rows, 1), torch.randn(rows)
+            for count in (1, 2, 3, 4, 5, 8, 17):
+                x = torch.randn(count, width) * 2
+                x[0] = -100  # -128 after the rounding
+                integers = (x / step).round().clamp(-128, 127).to(torch.float64)
+                wanted = (integers @ table.T).to(torch.float32) * (step * scale.flatten()) + bias
+                got = torch._C._quantized_linear_srq(x, packed, step, scale, zero, bias)
+                assert torch.equal(got, wanted), (bits, width, rows, count)
+        try:
+            torch._C._quantized_linear_srq(x, packed, zero, scale, zero, None)
+        except ValueError:
+            return
+        raise AssertionError("an input without a range was multiplied")
 
 
 def gemma_test_what_does_not_fit_runs_in_transformers_layers_and_is_said():

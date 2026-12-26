@@ -639,9 +639,15 @@ fn floats(op: &str, name: &str, t: &PyTensorBase, len: Option<usize>) -> PyResul
 pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Py<PyAny>> {
     const OP: &str = "torch._C._quantized_linear_srq";
     let arg = |i: usize| -> PyResult<PyTensorBase> { Ok(args.get_item(i)?.extract()?) };
-    let (input, weight) = (arg(0)?, arg(1)?);
-    let q = weight.qtensor(OP)?;
-    let (out_features, in_features) = q.shape().dims2().map_err(|e| candle_err(OP, e))?;
+    let (input, weight) = (arg(0)?, args.get_item(1)?);
+    let packed = weight.cast::<crate::packed::PackedIntegers>().ok().map(|packed| packed.get());
+    let weight: Option<PyTensorBase> = if packed.is_none() { Some(weight.extract()?) } else { None };
+    let q = weight.as_ref().map(|weight| weight.qtensor(OP)).transpose()?;
+    let (out_features, in_features) = match (packed, q) {
+        (Some(packed), _) => packed.dims(),
+        (None, Some(q)) => q.shape().dims2().map_err(|e| candle_err(OP, e))?,
+        (None, None) => unreachable!("one of them is the weight"),
+    };
     let dims = input.tensor()?.dims().to_vec();
     if dims.last() != Some(&in_features) {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -656,11 +662,25 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
     let bias = if bias.is_none() { None } else { Some(floats(OP, "the bias", &bias.extract()?, Some(out_features))?) };
 
     let (product, scale) = if input_scale == 0.0 {
+        let Some(q) = q else {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{OP}: packed integers are multiplied by integers, and the input has no scale"
+            )));
+        };
         (candle_core::Tensor::from_vec(x, dims.as_slice(), &Device::Cpu).and_then(|x| multiply(q, &x)), 1.0)
     } else {
         // `as i8` clamps to -128..=127.
         let x: Vec<i8> = x.iter().map(|&x| (x / input_scale).round_ties_even() as i8).collect();
-        (multiply_integers(q, &x, &dims), input_scale)
+        let product = match (packed, q) {
+            (None, Some(q)) => multiply_integers(q, &x, &dims),
+            (packed, _) => {
+                let mut dims = dims.clone();
+                *dims.last_mut().unwrap() = out_features;
+                let out = packed.map(|packed| packed.multiply(&x)).unwrap_or_default();
+                candle_core::Tensor::from_vec(out, dims, &Device::Cpu)
+            }
+        };
+        (product, input_scale)
     };
     let product = product.map_err(|e| candle_err(OP, e))?;
     let shape = product.dims().to_vec();
