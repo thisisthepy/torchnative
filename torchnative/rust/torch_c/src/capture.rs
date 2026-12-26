@@ -3489,6 +3489,13 @@ fn join_runs(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], r
             _ => None,
         })
         .collect();
+    // The first node folded into each fused kernel: a run has all of a kernel or none.
+    let mut first: Vec<usize> = (0..kinds.len()).collect();
+    for (inner, kind) in kinds.iter().enumerate() {
+        if let Kind::Inner(to) = kind {
+            first[*to] = first[*to].min(inner);
+        }
+    }
     let mut at = 0;
     while at < kinds.len() {
         let start = at;
@@ -3499,7 +3506,7 @@ fn join_runs(py: Python<'_>, trace: &PyCaptureTrace, consumers: &[Vec<usize>], r
                 Kind::Inner(to) => to,
                 _ => at,
             };
-            if (at..runs_at).any(|inner| !matches!(kinds[inner], Kind::Inner(to) if to == runs_at)) {
+            if first[runs_at] < at || (at..runs_at).any(|inner| !matches!(kinds[inner], Kind::Inner(to) if to == runs_at)) {
                 break;
             }
             let step = {

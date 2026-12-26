@@ -132,13 +132,13 @@ def test_heads_and_their_rotation_join_a_run():
     if torch is None:
         return
 
-    def heads(o, angles):
-        x, n0 = o[0], o[2]
+    def heads(o, angles, apart=False):
+        x, n0, weight = o[0], o[2], o[2][:16]
         rows = x.shape[1]
         out = []
         for scale in (1.0, 2.0):
             h = (x * n0).view(1, rows, 4, 16)
-            h = h * torch.pow(h.pow(2).mean(-1, keepdim=True) + 1e-6, -0.5) * n0[:16]
+            h = h * torch.pow(h.pow(2).mean(-1, keepdim=True) + 1e-6, -0.5) * (o[3][:16] if apart else weight)
             cos, sin = angles[0].unsqueeze(2), angles[1].unsqueeze(2)
             h = h * cos + torch.cat((-h[..., 8:], h[..., :8]), dim=-1) * sin
             out.append(torch.softmax(h.transpose(1, 2), -1) * scale)
@@ -148,16 +148,18 @@ def test_heads_and_their_rotation_join_a_run():
         return _operands(torch, seed, rows), [torch.rand(1, rows, 16), torch.rand(1, rows, 16)]
 
     with torch.no_grad():
-        for rows in (1, 5):
+        for rows, apart in ((1, False), (5, False), (5, True)):
             o, angles = operands(1, rows)
             torch._C._capture_begin(o + angles, in_place=True)
-            trace = torch._C._capture_end(heads(o, angles))
+            trace = torch._C._capture_end(heads(o, angles, apart))
             report = trace.fusion()
-            assert report["float_runs"] == 1 and report["fused_rope"] == 2 and report["same"] >= 2, report
+            assert report["fused_rope"] == 2 and report["same"] >= 2, report
+            # With another node between those of the norm, no run may start inside the norm.
+            assert apart or report["float_runs"] == 1, report
             o, angles = operands(2, rows)
             have, counters = _replayed(torch, trace, o + angles)
-            _same(torch, have, heads(o, angles), f"{rows} rows")
-            assert counters["float_runs"] == 1 and counters["fused_rope"] == 2, counters
+            _same(torch, have, heads(o, angles, apart), f"{rows} rows, apart {apart}")
+            assert counters["float_runs"] == report["float_runs"] and counters["fused_rope"] == 2, counters
             assert counters["same"] >= 2 and counters["fused_fallbacks"] == 0, counters
 
 
