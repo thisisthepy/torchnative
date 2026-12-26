@@ -771,6 +771,25 @@ def test_keys_past_a_minus_inf_mask_tail_are_skipped_bit_for_bit():
         ref = got
 
 
+def test_keys_a_sliding_window_left_behind_are_skipped_bit_for_bit():
+    """In front of the first key some row keeps. -1e30 skips nothing and weighs 0 too; a NaN
+    in a skipped value shows that it is not read."""
+    s, d = 144, 16
+    for l, h, hk, first in [(1, 9, 3, 70), (1, 4, 4, 143), (5, 6, 2, 20), (40, 4, 2, 90), (128, 9, 3, 3)]:
+        q, k = _dense(_lcg(h * l * d, 90 + l), (1, h, l, d)), _dense(_lcg(hk * s * d, 91 + l), (1, hk, s, d))
+        values = _lcg(hk * s * d, 92 + l)
+        got = []
+        for fill in (float("-inf"), -1e30):
+            mask = [fill if j < min(first + i, s - 1) else 0.0 for i in range(l) for j in range(s)]
+            out, lse = _sdpa(q, k, _dense(values, (1, hk, s, d)), _dense(mask, (1, 1, l, s)))
+            got.append((_bits(_flat(out)), _bits(_flat(lse))))
+            if fill == -1e30:
+                break
+            holed = [float("nan") if at // d % s < first else x for at, x in enumerate(values)]
+            assert _bits(_flat(_sdpa(q, k, _dense(holed, (1, hk, s, d)), _dense(mask, (1, 1, l, s)))[0])) == got[0][0]
+        assert got[0] == got[1], (l, h, hk, first)
+
+
 def test_an_all_minus_inf_mask_reads_every_key_and_answers_nan():
     q = _dense(_lcg(4 * 8, 83), (1, 4, 1, 8))
     k = _dense(_lcg(2 * 12 * 8, 84), (1, 2, 12, 8))
