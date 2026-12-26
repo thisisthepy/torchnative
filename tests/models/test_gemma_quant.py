@@ -28,6 +28,15 @@ else:
     UPSTREAM = AUTO_QUANTIZER_MAPPING["gemma"]
     from torchnative.quant import hf
     OURS = AUTO_QUANTIZER_MAPPING["gemma"]
+
+    class Upstream(UPSTREAM):
+        """transformers' own quantizer, given a table with the scales of the checkpoint: it is made for one per row."""
+
+        def _process_model_before_weight_loading(self, model, **kwargs):
+            super()._process_model_before_weight_loading(model, **kwargs)
+            table = model.model.embed_tokens_per_layer
+            table.embedding_scale = torch.nn.Parameter(torch.empty(table.num_embeddings, 4, device="meta"), requires_grad=False)
+
     UNPACK = {2: gemma_quant._unpack_int2, 4: gemma_quant._unpack_int4, 8: lambda packed, _: packed}
 
 VOCABULARY = 300
@@ -58,7 +67,8 @@ def layer(bits, width, rows=37, calibrated=True, bias=False):
     module.weight_scale.data = torch.rand(rows, 1) * 0.01 + 0.0001
     if calibrated:
         module.input_activation_scale.data = torch.tensor(0.031)
-        module.output_activation_scale.data = torch.tensor(0.0007 * width ** 0.5)
+        spread = module(torch.randn(1, 64, width)).std()  # the scale is still 0 here: not rounded
+        module.output_activation_scale.data = spread * 4 / 127
     return module
 
 
@@ -92,8 +102,8 @@ def gemma_test_a_layer_answers_as_that_of_transformers():
             assert relative(ours(many), module(many)) < 0.015 and error < 0.015, (bits, bias, error)
             module = layer(bits, width, bias=bias)
             ours = converted(module)
-            steps = (ours(one) - module(one)).abs().max() / module.output_activation_scale
-            assert steps < 8, (bits, bias, float(steps))  # of the 256 that the output is rounded to
+            error = relative(ours(one), module(one))
+            assert error < 0.03, (bits, bias, error)  # both are rounded to 256 steps
             assert ours(one.to(torch.bfloat16)).dtype == torch.bfloat16
 
 
@@ -150,7 +160,7 @@ def generate(model, prompt, count=20):
 def gemma_test_a_loaded_model_answers_as_with_transformers_layers():
     with tempfile.TemporaryDirectory() as folder:
         state = checkpoint(folder)
-        upstream, ours = load(folder, UPSTREAM), load(folder, OURS)
+        upstream, ours = load(folder, Upstream), load(folder, OURS)
         kinds = {name: type(module).__name__ for name, module in ours.named_modules()}
         assert kinds["lm_head"] == kinds["model.layers.0.mlp.up_proj"] == "GemmaQuantizedLinear"
         assert not any(kind == "QuantizedLinear" for kind in kinds.values()), kinds
@@ -172,7 +182,7 @@ def gemma_test_a_loaded_model_answers_as_with_transformers_layers():
 def gemma_test_the_table_is_unpacked_only_where_it_is_read():
     with tempfile.TemporaryDirectory() as folder:
         checkpoint(folder)
-        upstream, ours = load(folder, UPSTREAM), load(folder, OURS)
+        upstream, ours = load(folder, Upstream), load(folder, OURS)
         table, whole = ours.model.embed_tokens.weight, upstream.model.embed_tokens.weight
         assert (table.shape, table.dtype, table.device) == (whole.shape, whole.dtype, whole.device)
         assert torch.equal(table[3, :], whole[3, :]) and torch.equal(table[3], whole[3]) and torch.equal(table[3, 5:9], whole[3, 5:9])
@@ -194,7 +204,7 @@ def gemma_test_what_does_not_fit_runs_in_transformers_layers_and_is_said():
     try:
         with tempfile.TemporaryDirectory() as folder:
             checkpoint(folder, hidden=96)  # 2-bit blocks hold 256 values
-            upstream, ours = load(folder, UPSTREAM), load(folder, OURS)
+            upstream, ours = load(folder, Upstream), load(folder, OURS)
             assert type(ours.lm_head) is gemma_quant.QuantizedLinear
             assert isinstance(ours.model.layers[0].mlp.down_proj, hf.GemmaQuantizedLinear)
             assert len([m for m in messages if "lm_head" in m and "1 of " in m]) == 1, messages

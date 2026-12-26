@@ -686,11 +686,24 @@ def _gemma_quantizer(base):
     class PackedEmbedding(gemma_quant.QuantizedEmbedding):
         weight = property(_PackedTable)
 
+        def adopt(self, scale):
+            """Take the scales, of which a row may have several, one for each stretch of its values.
+
+            transformers' forward applies them, but its loader refuses the checkpoint for
+            them: the layer is made for one. Gemma 4 E4B has 42, one for each of its layers.
+            """
+            rows, stretches = scale.shape
+            if rows != self.num_embeddings or self.embedding_dim % stretches:
+                raise ValueError(f"scales of shape {tuple(scale.shape)} for a table of {tuple(self.weight.shape)}")
+            self.embedding_scale = torch.nn.Parameter(scale, requires_grad=False)
+            self.embedding_scale._is_hf_initialized = True
+
     class TorchnativeGemmaQuantizer(base):
         def __init__(self, quantization_config, **kwargs):
             super().__init__(quantization_config, **kwargs)
             self.converted, self.left, self.adopted = [], [], set()
             self._devices = {"cpu"}
+            self._model = None  # while it is loaded
 
         def validate_environment(self, *args, **kwargs):
             super().validate_environment(*args, **kwargs)
@@ -721,18 +734,24 @@ def _gemma_quantizer(base):
                     f"transformers' own code, which unpacks the whole weight in every forward ({reason}), "
                     f"e.g. {self.left[0]}"
                 )
-            # The loader hands the tensors over one at a time only to a quantizer that converts them.
-            self.pre_quantized = not self.converted
+            self._model = model
 
         def param_needs_quantization(self, model, param_name, **kwargs):
             module, tensor_name = get_module_from_name(model, param_name)
-            return tensor_name == "weight" and isinstance(module, GemmaQuantizedLinear)
+            return (tensor_name == "weight" and isinstance(module, GemmaQuantizedLinear)
+                    or tensor_name == "embedding_scale" and isinstance(module, PackedEmbedding))
 
-        def get_quantize_ops(self):
-            return _QuantizeOnLoad(self)
+        def get_new_dtype(self, converter, param, dtype):
+            # The loader gives an operation only to tensors that a quantizer makes out of
+            # a dense checkpoint, and casts those to the dtype of the model. This is
+            # where it asks about each tensor of a quantized checkpoint before it reads it.
+            if self.param_needs_quantization(self._model, converter.target_patterns[0]):
+                converter.quantization_operation = _QuantizeOnLoad(self)
+                return None
+            return super().get_new_dtype(converter, param, dtype)
 
         def _process_model_after_weight_loading(self, model, **kwargs):
-            self.pre_quantized = True
+            self._model = None
             missing = [name for name in self.converted if model.get_submodule(name).qweight is None]
             if missing:
                 raise RuntimeError(f"the checkpoint has no weight for {len(missing)} quantized layers, e.g. {missing[0]}")
