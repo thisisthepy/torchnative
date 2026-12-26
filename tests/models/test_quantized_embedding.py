@@ -18,7 +18,7 @@ sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "te
 import torch
 import _skip
 from _memory import charged
-from torchnative.compile import attach_to_module
+from torchnative.compile import attach_to_module, in_background, static_cache
 from torchnative.quant import QuantizedEmbedding, QuantizedLinear, quantize_, storage_bytes
 from transformers import LlamaConfig, LlamaForCausalLM
 from transformers.cache_utils import StaticCache
@@ -196,6 +196,16 @@ def test_a_buffer_beside_the_table_is_still_initialised():
         table = got.get_input_embeddings()
         assert isinstance(table, QuantizedEmbedding) and table.embed_scale.item() == made.get_input_embeddings().embed_scale.item() == 8
         assert torch.equal(table(ids), torch._C._dequantize(table.qweight)[ids] * 8)
+        # Its forward asks the table for its dtype, which must not break the graph.
+        quick = in_background(got)
+        background = quick.torchnative_compile["background"]
+        assert background.wait(120), background.error
+        stats = background.engine.stats
+        made, missed = stats["translate"], stats.get("missed", 0)
+        ask = lambda m, cache: m.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=6,
+                                          min_new_tokens=6, do_sample=False, pad_token_id=0)
+        assert torch.equal(ask(quick, static_cache(got.config, 64)), ask(got, static_cache(got.config, 64)))
+        assert (stats["translate"], stats.get("missed", 0), stats["resume_wrapped"]) == (made, missed, 0), stats
 
 
 def test_a_moved_model_reads_its_rows_on_the_cpu():
