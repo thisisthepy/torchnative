@@ -62,6 +62,8 @@ mod sdpa_metal;
 mod sdpa_decode;
 mod host_alloc;
 mod half_linear;
+#[cfg(target_arch = "aarch64")]
+mod tanh_lanes;
 mod host_rows;
 mod decoder_layer;
 mod skinny_gemm;
