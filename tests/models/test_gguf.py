@@ -1008,6 +1008,44 @@ def test_from_pretrained_gguf_keeps_blocks_in_quantized_linear_per_layer():
     )
 
 
+def test_what_upstream_leaves_out_of_a_gemma4_file_is_read():
+    """Three values of the file that transformers 5.23 drops, each of which made E4B answer nonsense."""
+    out = _run_door_script(r"""
+import json, os, sys
+sys.path.append(os.environ["TN_GGUF_SITE"])
+import types
+import torch
+import torchnative.gguf.hf as door
+
+config = types.SimpleNamespace(num_kv_shared_layers=0, final_logit_softcapping=None, hidden_size_per_layer_input=256)
+file = {"general.architecture": "gemma4", "gemma4.attention.shared_kv_layers": 18, "gemma4.final_logit_softcapping": 30.0}
+door._complete_config(config, file, given={"final_logit_softcapping"})
+first = dict(vars(config))
+door._complete_config(config, file)
+other = types.SimpleNamespace()
+door._complete_config(other, {"general.architecture": "qwen3", "qwen3.final_logit_softcapping": 1.0})
+
+from transformers import Qwen3Config, Qwen3ForCausalLM
+class Scaled(Qwen3ForCausalLM):
+    def __init__(self, config):
+        super().__init__(config)
+        self.register_buffer("scalar", torch.ones(1))
+upstream = door.get_gguf_hf_weights_map
+door.get_gguf_hf_weights_map = lambda *a, **k: {**upstream(*a, **k), "blk.0.layer_output_scale": "scalar"}
+value = torch.tensor([0.25])
+door.load_tensor = lambda f, name, **k: value
+info = types.SimpleNamespace(kind="dense", shape=(1,), ggml_type=0, format=None)
+f = types.SimpleNamespace(metadata={"general.architecture": "qwen3"}, version=3, path="x",
+                          tensors={"blk.0.layer_output_scale.weight": info, "nobody.weight": info})
+small = Qwen3Config(vocab_size=8, hidden_size=8, intermediate_size=8, num_hidden_layers=1, num_attention_heads=1, num_key_value_heads=1, head_dim=8)
+state, report = door.state_dict_from_gguf(f, Scaled, small)
+print(json.dumps({"first": first, "then": vars(config), "other": vars(other), "state": {k: v.tolist() for k, v in state.items()}, "unmapped": report.unmapped}))
+""", "-")
+    assert out["first"] == {"num_kv_shared_layers": 18, "final_logit_softcapping": None, "hidden_size_per_layer_input": 256}, out
+    assert out["then"]["final_logit_softcapping"] == 30.0 and out["other"] == {}, out
+    assert out["state"] == {"scalar": [0.25]} and out["unmapped"] == ["nobody.weight"], out
+
+
 def test_an_untied_block_lm_head_is_kept_by_the_flag_and_loaded_dense_when_skipped():
     """A block-quantised `output.weight` never reaches `nn.Parameter` as a block carrier (issue #175).
 

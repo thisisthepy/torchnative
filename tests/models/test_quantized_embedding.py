@@ -170,6 +170,34 @@ def test_a_checkpoint_with_a_tied_head_loads_as_one_table():
         assert default.lm_head.weight is default.get_input_embeddings().weight
 
 
+def test_a_buffer_beside_the_table_is_still_initialised():
+    """Gemma's `embed_scale` is in no checkpoint: transformers sets it, and left at 0 it makes every row 0."""
+    from safetensors.torch import save_file
+    from torchnative.quant import TorchnativeConfig
+    try:
+        from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+    except ImportError:
+        _skip.skip("this transformers has no Gemma 4")
+        return
+    config = Gemma4TextConfig(
+        vocab_size=96, vocab_size_per_layer_input=96, hidden_size=64, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=32, hidden_size_per_layer_input=32,
+        layer_types=["sliding_attention", "full_attention"], pad_token_id=0, tie_word_embeddings=True,
+    )
+    ids = torch.tensor([[1, 2, 95, 7]])
+    with tempfile.TemporaryDirectory() as home, torch.no_grad():
+        torch.manual_seed(5)
+        made = Gemma4ForCausalLM(config).eval()
+        made.config.save_pretrained(home)
+        save_file({k: v.contiguous() for k, v in made.state_dict().items() if k != "lm_head.weight"},
+                  os.path.join(home, "model.safetensors"), metadata={"format": "pt"})
+        got = Gemma4ForCausalLM.from_pretrained(
+            home, dtype=torch.float32, quantization_config=TorchnativeConfig(format="q8_0", modules_to_not_convert=[])).eval()
+        table = got.get_input_embeddings()
+        assert isinstance(table, QuantizedEmbedding) and table.embed_scale.item() == made.get_input_embeddings().embed_scale.item() == 8
+        assert torch.equal(table(ids), torch._C._dequantize(table.qweight)[ids] * 8)
+
+
 def test_a_moved_model_reads_its_rows_on_the_cpu():
     if not torch.backends.mps.is_available():
         _skip.skip("needs an MPS device")
