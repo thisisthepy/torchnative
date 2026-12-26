@@ -99,6 +99,14 @@ pub(crate) fn split_out<F: Fn(usize, &mut [f32]) + Sync>(out: &mut [f32], unit: 
     });
 }
 
+/// `_C._pool_spin(n)`: how often an idle worker looks for work before it sleeps.
+/// A switch for measuring; the value until now is returned.
+#[pyfunction]
+#[pyo3(name = "_pool_spin")]
+fn pool_spin(looks: u32) -> u32 {
+    candle_core::utils::SPIN_LIMIT.swap(looks, Ordering::Relaxed)
+}
+
 /// `_C._row_threads_counters()`: how many of the calls above were split, for a
 /// test to bracket. Process-wide, never reset.
 #[pyfunction]
@@ -112,5 +120,6 @@ fn row_threads_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(pool_spin, m)?)?;
     m.add_function(wrap_pyfunction!(row_threads_counters, m)?)
 }

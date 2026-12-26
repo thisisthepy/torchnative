@@ -5618,3 +5618,34 @@ index 52b7f79..76ecbf9 100644
 +        release_alias(&mut self.alias)
 +    }
 +}
+diff --git a/src/utils.rs b/src/utils.rs
+index 3f9b85a..6dd098c 100644
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -132,7 +132,6 @@ impl BarrierPool {
+                         let slot = &inner.slots[tid];
+                         let mut gen = 0usize;
+ 
+-                        const SPIN_LIMIT: u32 = 10_000;
+                         loop {
+                             // Spin briefly then park, waiting for next work item.
+                             let mut spins = 0u32;
+@@ -146,7 +145,7 @@ impl BarrierPool {
+                                     return;
+                                 }
+                                 spins += 1;
+-                                if spins < SPIN_LIMIT {
++                                if spins < SPIN_LIMIT.load(Ordering::Relaxed) {
+                                     spin_loop();
+                                 } else {
+                                     // Park deposits a token; unpark() before park() returns immediately — no race.
+@@ -299,6 +298,9 @@ impl Drop for BarrierPool {
+     }
+ }
+ 
++/// How often an idle worker looks for work before it sleeps (torchnative).
++pub static SPIN_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10_000);
++
+ static BARRIER_POOL: OnceLock<BarrierPool> = OnceLock::new();
+ 
+ /// Persistent barrier pool
