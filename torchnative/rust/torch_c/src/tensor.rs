@@ -1428,8 +1428,13 @@ impl PyTensorBase {
         }
     }
 
-    /// **The whole candle buffer this tensor's layout addresses**, as
-    /// little-endian bytes, with the identity of that buffer.
+    /// **The whole candle buffer this tensor's layout addresses**: where it is
+    /// (`None` if it holds nothing), how many bytes it is, and its identity.
+    ///
+    /// An address and no copy: a trace asks every tensor it meets for its
+    /// storage and reads none of them, and a copy of each made a compile with a
+    /// cache for 8,192 tokens take 3 GB more than the model (issue #586). The
+    /// address is good for as long as the caller holds a clone of the tensor.
     ///
     /// Not `to_le_bytes`, and the difference is the entire point. That function
     /// reads *the view* -- row-major, `numel` elements, offset and stride
@@ -1441,7 +1446,7 @@ impl PyTensorBase {
     /// were lies about its own payload -- readable, silently wrong, which is
     /// the failure shape docs/models/CKPT.md §4 and §5 are both about.
     ///
-    /// The second return value is the address of candle's `Storage` inside its
+    /// The last return value is the address of candle's `Storage` inside its
     /// `Arc<RwLock<_>>`. Two tensors that share a buffer -- `x` and `x.t()`,
     /// `x` and `x[1]` -- give the same number, and that is what lets a save
     /// preserve storage sharing across a copy (`storage.rs::origin`). It is an
@@ -1456,7 +1461,7 @@ impl PyTensorBase {
     /// `bfloat16` weight could be saved. `to_le_bytes` itself is left alone: it
     /// is `from_le_bytes`'s inverse for `aten.view.dtype`, and changing what
     /// that op accepts is a separate decision with its own golden cases.
-    pub fn storage_snapshot(&self, op: &str) -> PyResult<(Vec<u8>, usize)> {
+    pub fn storage_snapshot(&self, op: &str) -> PyResult<(Option<usize>, usize, usize)> {
         let tensor = self.tensor()?;
         if !tensor.device().is_cpu() {
             return Err(not_implemented(format!(
@@ -1477,37 +1482,17 @@ impl PyTensorBase {
                 "{op}: torch._C shim can read the storage of a CPU tensor only"
             )));
         };
-        macro_rules! pour {
-            ($v:expr, $ty:ty) => {{
-                let v = $v;
-                let mut out = Vec::with_capacity(v.len() * std::mem::size_of::<$ty>());
-                for x in v.iter() {
-                    out.extend_from_slice(&x.to_le_bytes());
-                }
-                out
-            }};
-        }
-        macro_rules! pour_bits {
-            ($v:expr) => {{
-                let v = $v;
-                let mut out = Vec::with_capacity(v.len() * 2);
-                for x in v.iter() {
-                    out.extend_from_slice(&x.to_bits().to_le_bytes());
-                }
-                out
-            }};
-        }
-        let bytes = match cpu {
-            CpuStorage::U8(v) => v.clone(),
-            CpuStorage::U32(v) => pour!(v, u32),
-            CpuStorage::I8(v) => pour!(v, i8),
-            CpuStorage::I16(v) => pour!(v, i16),
-            CpuStorage::I32(v) => pour!(v, i32),
-            CpuStorage::I64(v) => pour!(v, i64),
-            CpuStorage::BF16(v) => pour_bits!(v),
-            CpuStorage::F16(v) => pour_bits!(v),
-            CpuStorage::F32(v) => pour!(v, f32),
-            CpuStorage::F64(v) => pour!(v, f64),
+        let elements = match cpu {
+            CpuStorage::U8(v) => v.len(),
+            CpuStorage::U32(v) => v.len(),
+            CpuStorage::I8(v) => v.len(),
+            CpuStorage::I16(v) => v.len(),
+            CpuStorage::I32(v) => v.len(),
+            CpuStorage::I64(v) => v.len(),
+            CpuStorage::BF16(v) => v.len(),
+            CpuStorage::F16(v) => v.len(),
+            CpuStorage::F32(v) => v.len(),
+            CpuStorage::F64(v) => v.len(),
             _ => {
                 return Err(not_implemented(format!(
                     "{op}: torch._C shim cannot read the raw bytes of a \
@@ -1518,21 +1503,22 @@ impl PyTensorBase {
                 )))
             }
         };
+        let nbytes = elements * tensor.dtype().size_in_bytes();
         // The one thing that would make a saved file quietly wrong: a byte
         // count that is not a whole number of the elements `storage_offset`
         // and `stride` are counted in. Both are element counts against
         // `tag.itemsize()`, so a disagreement between candle's element width
         // and the torch tag's would produce a readable, misaligned file.
         let width = self.tag.itemsize();
-        if width != 0 && bytes.len() % width != 0 {
+        if width != 0 && nbytes % width != 0 {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "{op}: torch._C shim internal error -- {} storage bytes is not \
                  a whole number of torch.{} elements ({width} bytes each)",
-                bytes.len(),
+                nbytes,
                 self.tag.name()
             )));
         }
-        Ok((bytes, identity))
+        Ok((cpu_bytes_address(storage), nbytes, identity))
     }
 
     /// **Rebinding, not writing.** The wrapper stops pointing at one candle
@@ -3473,21 +3459,17 @@ impl PyTensorBase {
         }
     }
 
-    /// `tensor.untyped_storage()` -- **a snapshot, where upstream lends.**
+    /// `tensor.untyped_storage()` -- **the tensor's own bytes, to read only.**
     ///
     /// `torch/_tensor.py:311 _typed_storage` calls this on every tensor of
     /// every `torch.save`, and `torch/serialization.py`'s `persistent_id`
     /// turns what comes back into one `data/N` record. It is the mirror of
     /// `set_`, which is the *load* side's one non-aliasing point (see its
     /// docstring): upstream hands out the storage a tensor is a view of, and
-    /// this hands out a copy of it, because candle owns its buffer and has no
-    /// way to lend it as a `StorageBase`.
+    /// this hands out a window onto the same memory that refuses to be written
+    /// through. It was a copy until #586, and the names still say snapshot.
     ///
-    /// Copying is safe *here* in a way it is not on the load side, and the
-    /// asymmetry is worth naming since docs/models/CKPT.md §4 spent a section on the
-    /// other direction. Saving reads and never writes, so a snapshot taken
-    /// while the tensor is alive has exactly the bytes the tensor has. What a
-    /// copy cannot carry by itself is *identity* -- and identity is load
+    /// What such a handle cannot carry by itself is *identity* -- and identity is load
     /// bearing here, because `torch.save` decides how many records to write by
     /// comparing storages. That is what `storage.rs::origin` is for: the
     /// snapshot is tagged with the address of the candle buffer it came from,
@@ -3573,16 +3555,11 @@ impl PyTensorBase {
                 return crate::storage::functional(py, nbytes, id, self.device_label());
             }
         }
-        let (bytes, origin) = self.storage_snapshot("TensorBase.untyped_storage")?;
+        let (address, nbytes, origin) = self.storage_snapshot("TensorBase.untyped_storage")?;
         // Where the bytes live, and the tensor that keeps them there
         // (`storage.rs`, `PyStorageBase::lent`).
-        let tensor = self.tensor()?;
-        let lent = {
-            let (guard, _) = tensor.storage_and_layout();
-            cpu_bytes_address(&guard)
-        }
-        .map(|address| (address, tensor.clone()));
-        crate::storage::snapshot(py, bytes, origin, lent)
+        let tensor = self.tensor()?.clone();
+        crate::storage::snapshot(py, nbytes, origin, address.map(|address| (address, tensor)))
     }
 
     /// `tensor.storage_offset()` -- the first element of this view inside its
