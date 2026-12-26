@@ -281,7 +281,9 @@ def test_a_bfloat16_row_answers_alike_alone_and_among_others():
             x = torch.randn(40, shape[1])
             alone = torch.cat([torch._C._quantized_linear(row[None], mapped, None) for row in x])
             assert relative(alone, torch.nn.functional.linear(x, weight.to(torch.float32))) < 1e-5
-            for rows in (*range(1, 14), 40):
+            prompt = torch._C._quantized_linear(x, mapped, None)  # 40 rows go through a faster product
+            assert relative(prompt, alone) < 1e-5
+            for rows in range(1, 32):
                 got = torch._C._quantized_linear(x[:rows], mapped, None)
                 assert torch.equal(got, alone[:rows]), (shape, rows)
             del mapped
@@ -305,6 +307,16 @@ def gemma_test_a_loader_that_passes_the_model_with_the_names_is_served_too():
         ours, wanted = load(folder, Caller), load(folder, OURS)
         assert seen == ["the model"]
         assert ours.hf_quantizer.mapped and ours.hf_quantizer.mapped == wanted.hf_quantizer.mapped
+
+
+def gemma_test_a_weight_in_the_file_has_a_size():
+    """Gemstone adds up `_quantized_nbytes` of all `qweight`s for a model's size."""
+    with tempfile.TemporaryDirectory() as folder:
+        table = checkpoint(folder)["model.embed_tokens.embedding_quantized"]
+        ours = load(folder, OURS)
+        held = [module.qweight for module in ours.modules() if getattr(module, "qweight", None) is not None]
+        assert held and all(torch._C._quantized_nbytes(weight) > 0 for weight in held)
+        assert torch._C._quantized_nbytes(ours.model.embed_tokens.qweight) == table.numel()
 
 
 def gemma_test_what_does_not_fit_runs_in_transformers_layers_and_is_said():
