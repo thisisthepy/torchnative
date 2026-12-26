@@ -382,8 +382,9 @@ def replay_stats(reset=False):
 _REPLAY_INT_RECORDS = 16
 
 #: Records made from the blend of two (`CaptureTrace.blend`) one graph keeps,
-#: the oldest dropped first: each is a few milliseconds to make again.
-_REPLAY_BLENDED = 64
+#: the oldest dropped first: each is a few milliseconds to make again, and about
+#: 2 MB for a model of 42 layers. In a chat nearly every prompt has a new length.
+_REPLAY_BLENDED = 16
 
 
 def _fit(a, b, n_a, n_b, n):

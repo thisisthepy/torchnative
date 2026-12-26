@@ -230,6 +230,20 @@ def test_a_call_it_was_not_made_for_runs_uncompiled():
         background.stop()
 
 
+def test_a_chat_of_many_lengths_holds_few_records():
+    model = _llama(0)
+    with _place(model) as (_, graphs):
+        _start(model, graphs)[1].stop()
+        fast, background = _start(model, graphs)
+        assert background.kept
+        for n in range(5, 45):
+            _ask(fast, n, past_key_values=static_cache(model.config, 128))
+        held = [len(graph.known) for graph in background.engine.kept.graphs]
+        assert max(held) == 16, held
+        assert torch.equal(_ask(fast, 5, past_key_values=static_cache(model.config, 128)), _ask(model, 5))  # dropped, made again
+        background.stop()
+
+
 def test_a_condition_is_read_and_never_run():
     read = kept._Reader().read
     loc = {"kwargs": {"x": torch.zeros(3, 8)}}

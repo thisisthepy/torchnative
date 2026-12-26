@@ -518,6 +518,8 @@ class KeptGraph:
         import torch
         from transformers.cache_utils import StaticCache
 
+        from . import _REPLAY_BLENDED
+
         kwargs = loc["kwargs"]
         cache = kwargs.get("past_key_values")
         if (type(cache) is not StaticCache or cache.offloading
@@ -562,7 +564,7 @@ class KeptGraph:
             sizes = (*[a for a in args if type(a) is int], *[layer.max_cache_len for layer in _holding(cache)],
                      *[t.shape for t in tensors])
             if sizes not in self.known:
-                if len(self.known) >= 64:
+                if len(self.known) >= _REPLAY_BLENDED:
                     self.known.popitem(last=False)
                 self.known[sizes] = self._record(args) if all(holds(loc) for holds in self.sized) else "a condition on sizes"
         except (AttributeError, KeyError, IndexError, TypeError) as error:  # a place this call has not
