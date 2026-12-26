@@ -54,10 +54,14 @@ impl PackedIntegers {
         (self.rows, self.cols)
     }
 
-    /// Whether this CPU has the instruction that a product is fast with.
+    /// What multiplies several rows here: `smmla`, `sdot`, or `plain` code, which is slow.
     #[staticmethod]
-    fn multiplies_fast() -> bool {
-        dot_product()
+    fn kernel() -> &'static str {
+        match (matrix_product(), dot_product()) {
+            (true, _) => "smmla",
+            (_, true) => "sdot",
+            _ => "plain",
+        }
     }
 
     /// Itself: nothing in it changes.
@@ -146,6 +150,34 @@ impl PackedIntegers {
         out
     }
 
+    /// `multiply` of floats: they are not rounded to 8 bits, but to steps of a 16256th
+    /// of the largest value of their row, `128 * high + low` with 8 bits in each.
+    pub(crate) fn multiply_floats(&self, x: &[f32]) -> Vec<f32> {
+        const LARGEST: f32 = 127.0 * 128.0;
+        let mut halves = vec![0i8; 2 * x.len()];
+        let mut steps = Vec::with_capacity(x.len() / self.cols);
+        for (halves, x) in halves.chunks_exact_mut(2 * self.cols).zip(x.chunks_exact(self.cols)) {
+            let largest = x.iter().fold(0f32, |largest, x| largest.max(x.abs()));
+            // A value that is no number has to be seen in the result.
+            let finite = largest.is_finite() && !x.iter().any(|x| x.is_nan());
+            let step = if !finite { f32::NAN } else if largest == 0.0 { 1.0 } else { largest / LARGEST };
+            let (high, low) = halves.split_at_mut(self.cols);
+            for ((x, high), low) in x.iter().zip(high).zip(low) {
+                let value = (x / step).round_ties_even() as i32;
+                *high = ((value + 64) >> 7) as i8;
+                *low = (value - ((value + 64) >> 7) * 128) as i8;
+            }
+            steps.push(step);
+        }
+        let sums = self.multiply(&halves);
+        let mut out = Vec::with_capacity(sums.len() / 2);
+        for (sums, step) in sums.chunks_exact(2 * self.rows).zip(steps) {
+            let (high, low) = sums.split_at(self.rows);
+            out.extend(high.iter().zip(low).map(|(high, low)| (128.0 * high + low) * step));
+        }
+        out
+    }
+
     /// Two rows of the table by each of [`AT_ONCE`] rows of `x`, woven as `multiply` does it.
     #[cfg(target_arch = "aarch64")]
     fn pairs(&self, rows: &[u8], x: &[i8]) -> [[i32; 2]; AT_ONCE] {
@@ -175,6 +207,9 @@ impl PackedIntegers {
                     (2, AT_ONCE) => neon::sums::<2, 4, AT_ONCE, 1>(row, x),
                     (4, AT_ONCE) => neon::sums::<4, 2, AT_ONCE, 2>(row, x),
                     (8, AT_ONCE) => neon::sums::<8, 1, AT_ONCE, 4>(row, x),
+                    (2, 2) => neon::sums::<2, 4, 2, 1>(row, x),
+                    (4, 2) => neon::sums::<4, 2, 2, 2>(row, x),
+                    (8, 2) => neon::sums::<8, 1, 2, 4>(row, x),
                     (2, _) => neon::each::<2, 4, 2>(row, x),
                     (4, _) => neon::each::<4, 2, 4>(row, x),
                     _ => neon::each::<8, 1, 8>(row, x),
@@ -227,9 +262,17 @@ fn dot_product() -> bool {
     false
 }
 
+/// `TORCHNATIVE_I8MM=0` turns it off, as for blocks.
 fn matrix_product() -> bool {
     #[cfg(target_arch = "aarch64")]
-    return dot_product() && std::arch::is_aarch64_feature_detected!("i8mm");
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *ON.get_or_init(|| {
+            dot_product()
+                && std::arch::is_aarch64_feature_detected!("i8mm")
+                && !matches!(std::env::var("TORCHNATIVE_I8MM").as_deref(), Ok("0"))
+        });
+    }
     #[cfg(not(target_arch = "aarch64"))]
     false
 }

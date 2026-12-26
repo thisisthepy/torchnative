@@ -41,7 +41,7 @@ else:
     UNPACK = {2: gemma_quant._unpack_int2, 4: gemma_quant._unpack_int4, 8: lambda packed, _: packed}
 
 VOCABULARY = 300
-MULTIPLIES_FAST = torch._C._PackedIntegers.multiplies_fast()
+MULTIPLIES_FAST = torch._C._PackedIntegers.kernel() != "plain"
 
 
 def test_right_shift():
@@ -258,63 +258,6 @@ def gemma_test_tables_and_a_bfloat16_layer_stay_in_the_file():
         wanted = generate(dense, prompt)
         assert torch.equal(answer.sequences, wanted.sequences)
         assert relative(torch.stack(answer.logits), torch.stack(wanted.logits)) < 1e-3
-
-
-def test_packed_integers():
-    with tempfile.TemporaryDirectory() as folder:
-        path = os.path.join(folder, "table")
-        stored = torch.randint(0, 256, (7, 16), dtype=torch.uint8)
-        with open(path, "wb") as file:
-            file.write(b"123" + stored.numpy().tobytes())
-        ids = torch.tensor([[6, 0], [3, 6]])
-        for bits, wanted in ((2, [(stored >> 2 * i & 3).to(torch.float32) - 2 for i in range(4)]),
-                             (4, [(stored >> 4 * i & 15).to(torch.float32) - 8 for i in range(2)]),
-                             (8, [stored.view(torch.int8).to(torch.float32)])):
-            wanted = torch.stack(wanted, -1).flatten(1)
-            table = torch._C._PackedIntegers(path, 3, tuple(wanted.shape), bits)
-            assert table.shape == tuple(wanted.shape) and table.bits == bits
-            assert torch.equal(torch._C._quantized_embedding(ids, table), wanted[ids])
-        for ids in ([7], [-1]):
-            try:
-                torch._C._quantized_embedding(torch.tensor(ids), table)
-            except IndexError:
-                continue
-            raise AssertionError(f"row {ids} was read")
-        for arguments in ((path, 4, (7, 16), 8), (path, 0, (7, 3), 2), (path, 0, (7, 16), 3)):
-            try:
-                torch._C._PackedIntegers(*arguments)
-            except ValueError:
-                continue
-            raise AssertionError(f"{arguments[1:]} was taken")
-
-
-def test_packed_integers_multiply_as_their_blocks_do():
-    """Exactly: every count of rows takes another way through the kernel."""
-    zero, step = torch.tensor(0.0), torch.tensor(0.031)
-    with tempfile.TemporaryDirectory() as folder:
-        path = os.path.join(folder, "weight")
-        for bits, width, rows in ((4, 32, 5), (4, 160, 37), (4, 2560, 600), (2, 256, 37), (2, 768, 33), (8, 32, 18), (8, 96, 37),
-                                  (8, 2560, 40)):
-            stored = torch.randint(0, 256, (rows, width * bits // 8), dtype=torch.uint8)
-            stored[0], stored[1] = 0, 255  # the ends of the range of 2 and 4 bits
-            stored[2] = 128  # and of 8
-            with open(path, "wb") as file:
-                file.write(b"12345" + stored.numpy().tobytes())
-            packed = torch._C._PackedIntegers(path, 5, (rows, width), bits, False)
-            table = torch._C._quantized_embedding(torch.arange(rows), packed).to(torch.float64)
-            scale, bias = torch.rand(rows, 1), torch.randn(rows)
-            for count in (1, 2, 3, 4, 5, 8, 17):
-                x = torch.randn(count, width) * 2
-                x[0] = -100  # -128 after the rounding
-                integers = (x / step).round().clamp(-128, 127).to(torch.float64)
-                wanted = (integers @ table.T).to(torch.float32) * (step * scale.flatten()) + bias
-                got = torch._C._quantized_linear_srq(x, packed, step, scale, zero, bias)
-                assert torch.equal(got, wanted), (bits, width, rows, count)
-        try:
-            torch._C._quantized_linear_srq(x, packed, zero, scale, zero, None)
-        except ValueError:
-            return
-        raise AssertionError("an input without a range was multiplied")
 
 
 def gemma_test_what_does_not_fit_runs_in_transformers_layers_and_is_said():

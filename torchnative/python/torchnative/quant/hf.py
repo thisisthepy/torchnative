@@ -823,15 +823,9 @@ def _gemma_quantizer(base):
                 self.mapped.append(name)
 
         def _map_packed(self, name, module, stored):
-            """A layer whose input has a range, without which there are no integers to multiply by."""
             path, offset, dtype, shape = stored.get(f"{name}.weight", (None, 0, None, None))
-            scale_path, scale_offset, scale_dtype, _ = stored.get(f"{name}.input_activation_scale", (None, 0, None, None))
-            if (path and scale_dtype == "F32" and dtype in ("U8", "I8") and shape == tuple(module.weight.shape)
-                    and torch._C._PackedIntegers.multiplies_fast()):
-                with open(scale_path, "rb") as file:
-                    file.seek(scale_offset)
-                    if not any(file.read(4)):
-                        return
+            if (path and dtype in ("U8", "I8") and shape == tuple(module.weight.shape)
+                    and torch._C._PackedIntegers.kernel() != "plain"):
                 module.map(path, offset)
                 self.mapped.append(f"{name}.weight")
 

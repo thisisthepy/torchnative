@@ -662,12 +662,16 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
     let bias = if bias.is_none() { None } else { Some(floats(OP, "the bias", &bias.extract()?, Some(out_features))?) };
 
     let (product, scale) = if input_scale == 0.0 {
-        let Some(q) = q else {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "{OP}: packed integers are multiplied by integers, and the input has no scale"
-            )));
+        let product = match (packed, q) {
+            (None, Some(q)) => candle_core::Tensor::from_vec(x, dims.as_slice(), &Device::Cpu).and_then(|x| multiply(q, &x)),
+            (packed, _) => {
+                let mut dims = dims.clone();
+                *dims.last_mut().unwrap() = out_features;
+                let out = packed.map(|packed| packed.multiply_floats(&x)).unwrap_or_default();
+                candle_core::Tensor::from_vec(out, dims, &Device::Cpu)
+            }
         };
-        (candle_core::Tensor::from_vec(x, dims.as_slice(), &Device::Cpu).and_then(|x| multiply(q, &x)), 1.0)
+        (product, 1.0)
     } else {
         // `as i8` clamps to -128..=127.
         let x: Vec<i8> = x.iter().map(|&x| (x / input_scale).round_ties_even() as i8).collect();
