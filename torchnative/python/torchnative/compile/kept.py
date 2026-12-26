@@ -139,8 +139,12 @@ _ANSWERED = re.compile(
     r"|utils_device\.CURRENT_DEVICE == None|torch\._functorch\.aot_autograd\.utils\.top_saved_tensors_hooks ids == None"
     r"|(not |len\()?(G\[|L\['func'\]|dict\(type\()|not L\['args'\]$"
     r"|L\['kwargs'\]\['past_key_values'\]\.layers\[\d+\]\.device == device\(type='cpu'\)$"
+    # Classes of modules are in the key.
+    r"|type\(L\['self'\]\S*\) is type\(L\['self'\]\S*\)$"
     # Names of modules and of the config are in the key, those of the arguments in `KeptGraph.call`.
     r"|list\(dict\.keys\("
+    # What names no argument at all: the modules of the same versions.
+    r"|(?!.*\bL\[).*\bG\['"
     # Hooks: `KeptGraph.fits` allows transformers' own for hidden states, which a kept graph returns itself.
     r"|.*\._output_capturing_hooks_installed\b|.*\._forward(_pre)?_hooks\b"
 )
@@ -177,8 +181,9 @@ def _conditions(manager):
 # Values
 # ---------------------------------------------------------------------------
 
-def _pack(value):
-    """A literal of a record as JSON. Lists hold a letter first, so that no two kinds look alike."""
+def _pack(value, names={}):
+    """A literal of a record as JSON. Lists hold a letter first, so that no two kinds look alike.
+    `names` says where in the model a weight hangs that is no tensor (`_names`)."""
     import torch
 
     kind = type(value)
@@ -187,7 +192,7 @@ def _pack(value):
     if kind is float:
         return value if math.isfinite(value) else ["f", repr(value)]
     if kind in (list, tuple):
-        return ["l" if kind is list else "t", *map(_pack, value)]
+        return ["l" if kind is list else "t", *(_pack(v, names) for v in value)]
     if kind is torch._C.CaptureValue:
         return [value.kind[0], value.index, value.output] if value.output else [value.kind[0], value.index]
     if kind is torch.device:
@@ -195,10 +200,12 @@ def _pack(value):
     for letter, wanted in (("y", torch.dtype), ("m", torch.memory_format), ("s", torch.layout)):
         if isinstance(value, wanted):
             return [letter, str(value).removeprefix("torch.")]
+    if id(value) in names:
+        return ["w", *names[id(value)]]
     raise NotKept(f"a record holds a {kind.__module__}.{kind.__qualname__}")
 
 
-def _unpack(value):
+def _unpack(value, model):
     import torch
 
     if type(value) is not list:
@@ -207,7 +214,12 @@ def _unpack(value):
     if letter in ("i", "c", "n"):
         return torch._C._capture_value({"i": "input", "c": "const", "n": "node"}[letter], *rest)
     if letter in ("l", "t"):
-        return [_unpack(v) for v in rest] if letter == "l" else tuple([_unpack(v) for v in rest])
+        return [_unpack(v, model) for v in rest] if letter == "l" else tuple([_unpack(v, model) for v in rest])
+    if letter == "w":
+        held = vars(model.get_submodule(rest[0]))[rest[1]]
+        if not _is_packed(held):
+            raise NotKept(f"{rest[0]}.{rest[1]} is no packed weight")
+        return held
     if letter == "f":
         return {"inf": math.inf, "-inf": -math.inf, "nan": math.nan}[rest[0]]
     if letter == "d":
@@ -239,7 +251,7 @@ def _pack_trace(trace, names):
         "inputs": [_meta(d) for d in graph["placeholders"]],
         "constants": [[name, *_meta(d)] for name, d in zip(constants, graph["constants"])],
         "nodes": [
-            [n["op"], [_pack(a) for a in n["args"]], {k: _pack(v) for k, v in n["kwargs"].items()},
+            [n["op"], [_pack(a, names) for a in n["args"]], {k: _pack(v, names) for k, v in n["kwargs"].items()},
              [None if o is None else _meta(o) for o in n["outputs"]], n["sequence"]]
             for n in graph["nodes"]
         ],
@@ -254,25 +266,33 @@ def _unpack_trace(data, model):
         "placeholders": [_unmeta(m) for m in data["inputs"]],
         "constants": [_unmeta(m[1:]) for m in data["constants"]],
         "nodes": [
-            {"op": op, "args": [_unpack(a) for a in args], "kwargs": {k: _unpack(v) for k, v in kwargs.items()},
+            {"op": op, "args": [_unpack(a, model) for a in args], "kwargs": {k: _unpack(v, model) for k, v in kwargs.items()},
              "outputs": [None if o is None else _unmeta(o) for o in outputs], "sequence": sequence}
             for op, args, kwargs, outputs, sequence in data["nodes"]
         ],
-        "outputs": [_unpack(v) for v in data["outputs"]],
+        "outputs": [_unpack(v, model) for v in data["outputs"]],
     }
     constants = [getattr(model.get_submodule(name[0]), name[1]) for name, *_ in data["constants"]]
     return torch._C._capture_restore(graph, constants, in_place=data["in_place"])
 
 
+def _is_packed(value):
+    """Whether this is a weight whose integers stay in the model's file, which is no tensor."""
+    import torch
+
+    kind = getattr(torch._C, "_PackedIntegers", None)
+    return kind is not None and type(value) is kind
+
+
 def _names(model):
-    """Where each tensor hangs that a module holds outside its parameters and buffers (packed weights)."""
+    """Where each weight of the model hangs, by `id`."""
     import torch
 
     return {
         id(value): [name, key]
         for name, module in model.named_modules()
         for key, value in (*module._parameters.items(), *module._buffers.items(), *vars(module).items())
-        if isinstance(value, torch.Tensor)
+        if isinstance(value, torch.Tensor) or _is_packed(value)
     }
 
 
@@ -341,9 +361,15 @@ def _read_answer(data):
 # A graph
 # ---------------------------------------------------------------------------
 
-_IN_CALL = re.compile(r"L\['kwargs'\]")
+_LAYER = r"L\['kwargs'\]\['past_key_values'\]\.layers\[(\d+)\]"
+#: The parts of a call that are read for every token, with where they are.
+_WEIGHT = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.(_parameters|_buffers)\['([^']+)'\]")
+_ATTRIBUTE = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.([A-Za-z]\w*) (==|is) ([^\[\]()]+)")
+_NO_WEIGHT = re.compile(_WEIGHT.pattern + " is None")
+_ONE_OBJECT = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.(\w+) is L\['self'\]((?:\._modules\['[^']+'\])*)\.(\w+)")
+_IN_LAYER = re.compile(_LAYER + r"\.(\w+)(?:\.size\(\)\[(\d+)\])?")
 #: Depends on sizes and strides alone, and not on those of a tensor that `fits` does not look at.
-_OF_SIZES = re.compile(r"\.(size|stride)\(\)")
+_OF_SIZES = re.compile(r"L\['kwargs'\].*\.(size|stride)\(\)")
 
 
 def _flat(kwargs, cache_name="past_key_values"):
@@ -403,11 +429,34 @@ class KeptGraph:
         self.model = model
         self.call, self.layers = data["call"], data["layers"]
         read = _Reader()
-        self.places = [read.read(p) for p in data["places"]]
-        self.sized, self.always, model_only = [], [], []
+        # Most places and conditions name a module, and the modules are found once: `fits` looks whether
+        # each still has the modules inside that it had.
+        def module(path):
+            return model.get_submodule(".".join(re.findall(r"'([^']+)'", path)))
+
+        self.width, self.weights, self.in_layers, self.elsewhere = len(data["places"]), [], [], []
+        for at, text in enumerate(data["places"]):
+            if found := _WEIGHT.fullmatch(text):
+                self.weights.append((at, getattr(module(found[1]), found[2]), found[3]))
+            elif found := _IN_LAYER.fullmatch(text):
+                self.in_layers.append((at, int(found[1]), found[2], None if found[3] is None else int(found[3])))
+            else:
+                self.elsewhere.append((at, read.read(text)))
+        self.sized, self.always, self.equal, self.same, self.none, self.one = [], [], [], [], [], []
         for text in data["conditions"]:
-            of_sizes = _IN_CALL.search(text) and _OF_SIZES.search(text) and "._base" not in text
-            (self.sized if of_sizes else self.always).append(read.read(text))
+            if found := _ATTRIBUTE.fullmatch(text):
+                value = read.read(found[4])({})
+                (self.equal if found[3] == "==" else self.same).append((module(found[1]), found[2], value))
+            elif found := _NO_WEIGHT.fullmatch(text):
+                self.none.append((getattr(module(found[1]), found[2]), found[3]))
+            elif found := _ONE_OBJECT.fullmatch(text):
+                self.one.append((module(found[1]), found[2], module(found[3]), found[4]))
+            elif re.fullmatch(_LAYER + r"\.is_initialized == True", text):
+                pass  # `fits` asks each layer
+            elif _OF_SIZES.search(text) and "._base" not in text or re.fullmatch(_LAYER + r"\.max_cache_len != \d+", text):
+                self.sized.append(read.read(text))
+            else:
+                self.always.append(read.read(text))
         self.answer = _read_answer(data["answer"])
         records = []
         for r in data["records"]:
@@ -423,8 +472,9 @@ class KeptGraph:
                 raise NotKept("a blend without its corners")
             state["blend"] = tuple(where), (corners, x, y)
         self.held = _replay_backend(None, (), state).held
-        # The model's own hooks run around its forward, and with it.
-        self.modules, self.process = list(model.modules())[1:], _process()
+        self.modules, self.process, self.training = list(model.modules()), _process(), data["training"]
+        self.tree = [(m._modules, dict(m._modules)) for m in self.modules if m._modules]
+        self.inside = self.modules[1:]  # the model's own hooks run around its forward, and with it
         if self.process[0] or self.process[1] or self.process[3]:
             raise NotKept("hooks on all modules, or attention functions of the user's own")
         self.known = collections.OrderedDict()  # the sizes of a call -> its record, or None
@@ -437,7 +487,7 @@ class KeptGraph:
         kwargs = loc["kwargs"]
         cache = kwargs.get("past_key_values")
         if (type(cache) is not StaticCache or cache.offloading or len(cache.layers) != self.layers
-                or vars(cache).keys() & _METHODS or loc["args"]):
+                or vars(cache).keys() & _METHODS or loc["args"] or loc["self"] is not self.model):
             return None
         for layer in cache.layers:
             if type(layer) is not StaticLayer or not layer.is_initialized or vars(layer).keys() & _METHODS:
@@ -462,15 +512,20 @@ class KeptGraph:
         if len({id(t) for t in tensors}) != len(tensors) or not all(t.is_contiguous() for t in tensors):
             return None
         if (torch.is_grad_enabled() or torch.is_autocast_enabled("cpu") or torch._C._len_torch_function_stack()
-                or self.model.training or any(m.training or m._forward_hooks or m._forward_pre_hooks
-                                              for m in self.modules) and not self._only_capturing()
+                or [m.training for m in self.modules] != self.training or not self._only_capturing()
                 or _process() != self.process):
             return None
         try:
-            if not all(holds(loc) for holds in self.always):
+            if (any(now != then for now, then in self.tree)
+                    or any([getattr(module, name) != value for module, name, value in self.equal])
+                    or any([getattr(module, name) is not value for module, name, value in self.same])
+                    or any([held[key] is not None for held, key in self.none])
+                    or any([getattr(a, x) is not getattr(b, y) for a, x, b, y in self.one])
+                    or not all([holds(loc) for holds in self.always])):
                 return None
-            args = [place(loc) for place in self.places]
-            sizes = (tuple(a for a in args if type(a) is int), *(tuple(t.shape) for t in tensors))
+            args = self._inputs(loc, cache.layers)
+            sizes = (*[a for a in args if type(a) is int], *[layer.max_cache_len for layer in cache.layers],
+                     *[t.shape for t in tensors])
             if sizes not in self.known:
                 if len(self.known) >= 64:
                     self.known.popitem(last=False)
@@ -480,11 +535,23 @@ class KeptGraph:
         held = self.known[sizes]
         return None if held is None else (args, held)
 
+    def _inputs(self, loc, layers):
+        args = [None] * self.width
+        for at, held, key in self.weights:
+            args[at] = held[key]
+        for at, layer, name, dim in self.in_layers:
+            value = getattr(layers[layer], name)
+            args[at] = value if dim is None else value.shape[dim]
+        for at, place in self.elsewhere:
+            args[at] = place(loc)
+        return args
+
     def _only_capturing(self):
-        """Whether no module trains, and transformers' hooks for hidden states are the only ones."""
-        return not any(m.training or m._forward_pre_hooks for m in self.modules) and all(
+        """Whether transformers' hooks for hidden states are the only ones on the modules inside."""
+        return not any(m._forward_hooks or m._forward_pre_hooks for m in self.inside) or not any(
+            m._forward_pre_hooks for m in self.inside) and all(
             getattr(hook, "__module__", "") == "transformers.utils.output_capturing"
-            for m in self.modules for hook in m._forward_hooks.values())
+            for m in self.inside for hook in m._forward_hooks.values())
 
     def _record(self, args):
         """The record for these inputs, if it describes each of them."""
@@ -631,6 +698,7 @@ class Keeping:
             records = [record(key, parts(held)) for key, held in state["records"].items()]
         return {
             "places": places, "conditions": _conditions(manager), "call": _call_of(kwargs), "layers": len(cache.layers),
+            "training": [m.training for m in self.model.modules()],
             "blend": blend, "records": records, "answer": _pack_answer(answer, cache, inputs, outs),
         }
 
@@ -681,6 +749,8 @@ def _shape_of(model):
             if isinstance(value, torch.Tensor):
                 small = value.detach().tolist() if value.numel() <= 16 and value.dtype != torch.bfloat16 else None
                 held.append([key, list(value.shape), str(value.dtype), str(value.device), repr(small)])
+            elif _is_packed(value):  # its place in the file follows from the file and the config
+                held.append([key, "packed"])
         found.append([name, type(module).__module__, type(module).__qualname__, held])
     return found
 
