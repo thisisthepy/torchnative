@@ -126,6 +126,7 @@ def test_a_checkpoint_with_a_tied_head_loads_as_one_table():
 def test_a_moved_model_reads_its_rows_on_the_cpu():
     if not torch.backends.mps.is_available():
         _skip.skip("needs an MPS device")
+        return
     model = _model()
     quantize_(model, "q8_0")
     ids = torch.tensor([[1, 2, 258, 7]])
