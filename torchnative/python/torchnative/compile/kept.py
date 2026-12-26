@@ -477,10 +477,15 @@ class KeptGraph:
         self.inside = self.modules[1:]  # the model's own hooks run around its forward, and with it
         if self.process[0] or self.process[1] or self.process[3]:
             raise NotKept("hooks on all modules, or attention functions of the user's own")
-        self.known = collections.OrderedDict()  # the sizes of a call -> its record, or None
+        self.known = collections.OrderedDict()  # the sizes of a call -> its record, or why there is none
 
     def fits(self, loc):
         """The inputs and the record for a call, or None when this graph is not for it."""
+        found = self.look(loc)
+        return None if type(found) is str else found
+
+    def look(self, loc):
+        """As `fits`, with the reason in place of None."""
         import torch
         from transformers.cache_utils import StaticCache, StaticLayer
 
@@ -488,52 +493,54 @@ class KeptGraph:
         cache = kwargs.get("past_key_values")
         if (type(cache) is not StaticCache or cache.offloading or len(cache.layers) != self.layers
                 or vars(cache).keys() & _METHODS or loc["args"] or loc["self"] is not self.model):
-            return None
+            return "another cache"
         for layer in cache.layers:
             if type(layer) is not StaticLayer or not layer.is_initialized or vars(layer).keys() & _METHODS:
-                return None
+                return "another layer of the cache"
         at = 0
         for name, value in _flat(kwargs):
             if at == len(self.call):
-                return None
+                return "more arguments"
             want = self.call[at]
             at += 1
             if tuple(want[0]) != name:
-                return None
+                return f"the argument {name}"
             if want[1] == "tensor":
                 if not isinstance(value, torch.Tensor) or str(value.dtype) != want[2]:
-                    return None
+                    return f"the type of {name}"
             elif type(value).__name__ != want[2] or value != want[3]:
-                return None
+                return f"the value of {name}"
         if at != len(self.call):
-            return None
+            return "fewer arguments"
         tensors = _tensors(kwargs, cache)
         # No two arguments may be one tensor, and each lies in memory in the order of its sizes.
         if len({id(t) for t in tensors}) != len(tensors) or not all(t.is_contiguous() for t in tensors):
-            return None
-        if (torch.is_grad_enabled() or torch.is_autocast_enabled("cpu") or torch._C._len_torch_function_stack()
-                or [m.training for m in self.modules] != self.training or not self._only_capturing()
-                or _process() != self.process):
-            return None
+            return "how a tensor lies in memory"
+        if torch.is_grad_enabled() or torch.is_autocast_enabled("cpu") or torch._C._len_torch_function_stack():
+            return "the mode of the thread"
+        if [m.training for m in self.modules] != self.training or not self._only_capturing() or _process() != self.process:
+            return "training, or hooks"
         try:
-            if (any(now != then for now, then in self.tree)
-                    or any([getattr(module, name) != value for module, name, value in self.equal])
+            if any(now != then for now, then in self.tree):
+                return "other modules"
+            if (any([getattr(module, name) != value for module, name, value in self.equal])
                     or any([getattr(module, name) is not value for module, name, value in self.same])
                     or any([held[key] is not None for held, key in self.none])
-                    or any([getattr(a, x) is not getattr(b, y) for a, x, b, y in self.one])
-                    or not all([holds(loc) for holds in self.always])):
-                return None
+                    or any([getattr(a, x) is not getattr(b, y) for a, x, b, y in self.one])):
+                return "an attribute of a module"
+            if not all([holds(loc) for holds in self.always]):
+                return f"condition {[holds(loc) for holds in self.always].index(False)} of the others"
             args = self._inputs(loc, cache.layers)
             sizes = (*[a for a in args if type(a) is int], *[layer.max_cache_len for layer in cache.layers],
                      *[t.shape for t in tensors])
             if sizes not in self.known:
                 if len(self.known) >= 64:
                     self.known.popitem(last=False)
-                self.known[sizes] = self._record(args) if all(holds(loc) for holds in self.sized) else None
-        except (AttributeError, KeyError, IndexError, TypeError):  # a place this call has not
-            return None
+                self.known[sizes] = self._record(args) if all(holds(loc) for holds in self.sized) else "a condition on sizes"
+        except (AttributeError, KeyError, IndexError, TypeError) as error:  # a place this call has not
+            return f"{type(error).__name__}: {error}"
         held = self.known[sizes]
-        return None if held is None else (args, held)
+        return held if type(held) is str else (args, held)
 
     def _inputs(self, loc, layers):
         args = [None] * self.width
@@ -559,7 +566,7 @@ class KeptGraph:
 
         held = self.held(tuple((i, a) for i, a in enumerate(args) if type(a) is int))
         if held is None:
-            return None
+            return "sizes that no record holds for"
         trace = held[0] if type(held) is tuple else held.trace
         tensors = [a for a in args if type(a) is not int]
         want = trace.guards
@@ -567,7 +574,7 @@ class KeptGraph:
             isinstance(t, torch.Tensor) and list(t.shape) == w["shape"] and str(t.dtype) == w["dtype"] and str(t.device) == w["device"]
             for t, w in zip(tensors, want)
         ):
-            return None
+            return "an input that differs from its record"
         return held
 
     def run(self, found, cache):
@@ -664,9 +671,9 @@ class Keeping:
         data = json.loads(json.dumps(self._data(manager, state, places, loc["kwargs"], cache, inputs, outs, answer), allow_nan=False))
         again = KeptGraph(data, self.model)
         call = dict(loc, kwargs=dict(loc["kwargs"], past_key_values=beside))
-        found = again.fits(call)
-        if found is None:
-            raise NotKept("a graph read back does not take the call it was made from")
+        found = again.look(call)
+        if type(found) is str:
+            raise NotKept(f"a graph read back does not take the call it was made from: {found}")
         if not _same(answer, again.run(found, beside)) or not _same_cache(cache, beside):
             raise NotKept("a graph read back gives another answer")
         self.graphs[id(manager)] = data
