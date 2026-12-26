@@ -1034,6 +1034,66 @@ def test_what_another_thread_traces_changes_nothing_that_is_recorded_here():
     print("ok   compile_replay: another thread's modes and functional tensors change nothing recorded here")
 
 
+def test_a_static_cache_s_mask_is_made_as_wide_as_the_cache_is_filled_bit_equal():
+    """A static cache's mask has a column for every token there is room for. Made whole, a
+    turn of 1,000 tokens in a room of 40,960 cost 160 MB and 0.2 s, and each token a pass
+    over the whole width in every layer."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    attend = torch.nn.functional.scaled_dot_product_attention
+    torch.manual_seed(0)
+
+    def two_layers(q, k, v, keep):
+        out = attend(q, k, v, attn_mask=keep)
+        return out + attend(q * 0.5, k, v, attn_mask=keep)
+
+    def shown(q, k, v, keep):  # the additive mask is read by something else too
+        mask = torch.where(keep, 0.0, torch.scalar_tensor(float("-inf")))
+        return attend(q, k, v, attn_mask=mask) + mask[..., :1].exp()
+
+    def counted(fn, args):
+        with torch.no_grad():
+            torch._C._capture_begin(args, in_place=True)
+            trace = torch._C._capture_end([fn(*args)])
+            want = fn(*args)
+            torch._C._capture_replay_counters(reset=True)
+            (have,) = trace.replay(args)
+        nan = want.isnan()
+        assert torch.equal(have.isnan(), nan)
+        assert torch.equal(torch.where(nan, 0.0, have), torch.where(nan, 0.0, want))
+        return torch._C._capture_replay_counters()["narrow_masks"]
+
+    room = 200
+    k, v = torch.randn(1, 4, room, 16), torch.randn(1, 4, room, 16)
+    for rows, filled in ((1, 1), (1, 70), (5, 64), (40, 130), (3, room)):
+        q = torch.randn(1, 4, rows, 16)
+        ends = torch.arange(filled - rows, filled)[:, None] if filled >= rows else torch.zeros(rows, 1)
+        keep = (torch.arange(room)[None] <= ends)[None, None]
+        assert counted(two_layers, [q, k, v, keep]) == 1, (rows, filled)
+        assert counted(shown, [q, k, v, keep]) == 0
+        # One row that keeps nothing (NaN), and a mask that keeps nothing at all.
+        holed = keep.clone()
+        holed[..., 0, :] = False
+        assert counted(two_layers, [q, k, v, holed]) == (rows > 1), (rows, filled)
+    # A kernel that does not know the narrow mask gets it whole.
+    was = torch._C._shim_sdpa_reference()
+    torch._C._shim_sdpa_reference(True)
+    try:
+        assert counted(two_layers, [q, k, v, keep]) == 1
+    finally:
+        torch._C._shim_sdpa_reference(was)
+    try:  # a program's own mask of another width stays an error
+        attend(q, k, v, attn_mask=keep[..., :50])
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("a mask narrower than the keys was taken")
+    print("ok   compile_replay: a static cache's mask is made as wide as it is filled, bit-equal")
+
+
 def test_without_the_mode_an_in_place_operator_is_still_refused():
     got = _imports()
     if got is None:

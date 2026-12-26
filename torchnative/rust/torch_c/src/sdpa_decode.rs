@@ -165,6 +165,69 @@ fn group_tiles() -> bool {
     *ON.get_or_init(|| !matches!(std::env::var("TORCHNATIVE_SDPA_DECODE_GROUP_TILES").as_deref(), Ok("0")))
 }
 
+thread_local! {
+    static NARROW_MASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, a mask may have fewer columns than there are keys: the ones it
+/// lacks are `-inf`. Only a replay holds it, for the masks it makes itself
+/// (`mask_from_bool`); a program's own mask of another width stays an error.
+pub(crate) struct NarrowMasks(bool);
+
+impl NarrowMasks {
+    pub(crate) fn allow() -> Self {
+        NarrowMasks(NARROW_MASKS.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for NarrowMasks {
+    fn drop(&mut self) {
+        NARROW_MASKS.with(|c| c.set(self.0));
+    }
+}
+
+/// `where(keep, 0.0, -inf)` as `float32`, up to the last column any row keeps:
+/// a static cache's mask is as wide as the cache has room, and all but the
+/// filled part is `-inf` in every row. `None` for a condition that is not a
+/// contiguous rank-4 host tensor of bytes, or that keeps nothing.
+pub(crate) fn mask_from_bool(keep: &Tensor) -> Option<candle_core::Result<Tensor>> {
+    let (b, h, l, s) = keep.dims4().ok()?;
+    if keep.dtype() != DType::U8 || !keep.device().is_cpu() || keep.elem_count() == 0 {
+        return None;
+    }
+    let (guard, layout) = keep.storage_and_layout();
+    let (start, end) = layout.contiguous_offsets()?;
+    let Storage::Cpu(CpuStorage::U8(data)) = &*guard else { return None };
+    let data = &data[start..end];
+    let mut width = 0;
+    for row in data.chunks_exact(s) {
+        // The empty tail in blocks, then the byte.
+        let mut tail = &row[width..];
+        while tail.len() >= 64 && tail[tail.len() - 64..].iter().fold(0, |a, &x| a | x) == 0 {
+            tail = &tail[..tail.len() - 64];
+        }
+        width += tail.iter().rposition(|&x| x != 0).map_or(0, |at| at + 1);
+    }
+    if width == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b * h * l * width);
+    for row in data.chunks_exact(s) {
+        out.extend(row[..width].iter().map(|&x| if x != 0 { 0.0f32 } else { f32::NEG_INFINITY }));
+    }
+    Some(Tensor::from_vec(out, (b, h, l, width), &Device::Cpu))
+}
+
+/// A mask of `NarrowMasks` at the full width `s`, for a kernel that knows no other.
+pub(crate) fn full_width(mask: &Tensor, s: usize) -> Option<candle_core::Result<Tensor>> {
+    let (b, h, l, width) = mask.dims4().ok()?;
+    if !NARROW_MASKS.with(|c| c.get()) || width == s || mask.dtype() != DType::F32 {
+        return None;
+    }
+    let rest = Tensor::full(f32::NEG_INFINITY, (b, h, l, s - width), mask.device());
+    Some(rest.and_then(|rest| Tensor::cat(&[mask, &rest], 3)))
+}
+
 pub fn routed() -> bool {
     true
 }
@@ -253,9 +316,9 @@ fn mask_strides(
             let full = [b, h, l, s];
             let mut strides = [0usize; 4];
             for axis in 0..4 {
-                if dims[axis] == 1 {
+                if dims[axis] == 1 && !(axis == 3 && s > 1 && NARROW_MASKS.with(|c| c.get())) {
                     strides[axis] = 0;
-                } else if dims[axis] == full[axis] {
+                } else if dims[axis] == full[axis] || (axis == 3 && dims[3] < s && NARROW_MASKS.with(|c| c.get())) {
                     strides[axis] = st[axis];
                 } else {
                     return None;
@@ -283,7 +346,8 @@ pub fn try_attend(
 ) -> Option<candle_core::Result<(Tensor, Tensor)>> {
     let mask_strides = mask_strides(q, k, v, mask, scale, is_causal)?;
     let (b, h, l, d) = q.dims4().ok()?;
-    let (_, hk, s, _) = k.dims4().ok()?;
+    let (_, hk, mut s, _) = k.dims4().ok()?;
+    let mask_width = mask.map_or(s, |m| m.dims()[3]);
     let (qs, ks, vs_) = (q.layout().stride(), k.layout().stride(), v.layout().stride());
 
     // The storage read guards live in this frame until the kernel has run;
@@ -312,6 +376,11 @@ pub fn try_attend(
     }
     let mask = match (mask_data, mask_strides) {
         (Some(data), Some(st)) => {
+            // A narrow mask's missing columns are masked for every row: those keys
+            // are not read, as with `mask_extent`.
+            if st[3] != 0 {
+                s = s.min(mask_width);
+            }
             let need = (b - 1) * st[0] + (h - 1) * st[1] + (l - 1) * st[2] + (s - 1) * st[3] + 1;
             if data.len() < need {
                 return None;

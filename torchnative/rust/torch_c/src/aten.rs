@@ -10572,6 +10572,15 @@ fn sdpa_flash_cpu(
         }
     }
 
+    // A replay's narrow mask that the kernel above did not take.
+    let attn_mask = match attn_mask {
+        Some(mask) => match crate::sdpa_decode::full_width(mask.tensor()?, key.tensor()?.dims()[2]) {
+            Some(full) => Some(PyTensorBase::new(full.map_err(|e| candle_err(OP, e))?)?),
+            None => Some(mask),
+        },
+        None => None,
+    };
+
     let widen = |t: &Tensor| t.fast_to(acc).and_then(|t| t.contiguous());
     let q = widen(query.tensor()?).map_err(|e| candle_err(OP, e))?;
     let k_wide = widen(key.tensor()?).map_err(|e| candle_err(OP, e))?;
@@ -11855,6 +11864,19 @@ pub(crate) fn view_chain(
         at = next;
     }
     Ok(Some(crate::tensor::promote(py, finish(py, at, TorchDType::Float32)?)?))
+}
+
+/// Attention's additive mask from the boolean one, as wide as it keeps
+/// anything (`sdpa_decode::mask_from_bool`); `None` where that takes no such
+/// mask, and with grad mode on.
+pub(crate) fn attention_mask(py: Python<'_>, keep: &PyTensorBase) -> PyResult<Option<Py<PyAny>>> {
+    if crate::tensor::grad_enabled_flag() || keep.tag() != TorchDType::Bool {
+        return Ok(None);
+    }
+    let Ok(keep) = keep.tensor() else { return Ok(None) };
+    let Some(mask) = crate::sdpa_decode::mask_from_bool(keep) else { return Ok(None) };
+    let mask = mask.map_err(|e| candle_err("aten.where.ScalarSelf (attention mask)", e))?;
+    Ok(Some(crate::tensor::promote(py, finish(py, mask, TorchDType::Float32)?)?))
 }
 
 /// `a + b` for two dense, contiguous `float32` host tensors of one shape, with
