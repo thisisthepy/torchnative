@@ -153,10 +153,10 @@ def checkpoint(folder, bits_of_head=2, hidden=256):
     return state
 
 
-def load(folder, quantizer, dtype=torch.float32):
+def load(folder, quantizer, dtype=torch.float32, **how):
     AUTO_QUANTIZER_MAPPING["gemma"] = quantizer
     try:
-        return transformers.Gemma4ForCausalLM.from_pretrained(folder, dtype=dtype, local_files_only=True).eval()
+        return transformers.Gemma4ForCausalLM.from_pretrained(folder, dtype=dtype, local_files_only=True, **how).eval()
     finally:
         AUTO_QUANTIZER_MAPPING["gemma"] = OURS
 
@@ -246,6 +246,14 @@ def gemma_test_tables_and_a_bfloat16_layer_stay_in_the_file():
             assert relative(projection(x), torch.nn.functional.linear(x, wide)) < 1e-5, rows
         prompt = torch.tensor([[1, 17, 40, 3, 250, 9, 77]])
         answer = generate(ours, prompt)
+        # The text part of a larger model, whose names the caller changes.
+        whole = {f"model.language_model.{key}" if not key.startswith("lm_head") else key: value
+                 for key, value in state.items()}
+        save_file({**whole, "model.vision_tower.other.weight": torch.zeros(3)}, path, metadata={"format": "pt"})
+        text = load(folder, OURS, key_mapping={r"^model\.language_model\.": "model."})
+        assert sorted(text.hf_quantizer.mapped) == sorted(mapped), text.hf_quantizer.mapped
+        assert torch.equal(torch.stack(generate(text, prompt).logits), torch.stack(answer.logits))
+        save_file(state, path, metadata={"format": "pt"})
         half = load(folder, OURS, torch.bfloat16)
         assert type(half.model.per_layer_model_projection) is torch.nn.Linear
         ids = torch.tensor([[5, 0, 299]])
