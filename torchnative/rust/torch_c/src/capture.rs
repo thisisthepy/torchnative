@@ -2358,6 +2358,9 @@ pub(crate) enum Kind {
     /// grouped-query repeat of a cache (`c[:, :, None].expand(..).reshape(..)`):
     /// run with the caches themselves, which the kernel indexes by group.
     GqaSdpa(GqaSdpa),
+    /// `where(keep, 0.0, -inf)` read only as attention's mask: made up to the
+    /// last column any row keeps (`sdpa_decode::mask_from_bool`), from `.0`.
+    MaskFromBool(Ref),
     /// The same pure call as node `.0` (`CSE_OPS`, same operands, no write
     /// reaching either): its results are node `.0`'s, and nothing runs.
     Same(usize),
@@ -2506,6 +2509,8 @@ pub(crate) struct Plan {
     /// Of `view_only`: nodes folded into the last of their chain.
     pub(crate) folded_views: usize,
     pub(crate) gqa_sdpa: usize,
+    /// Attention masks made only as wide as they keep anything.
+    pub(crate) narrow_masks: usize,
     pub(crate) view_only: usize,
     /// Nodes that are another node's pure call repeated (`Kind::Same`).
     pub(crate) same: usize,
@@ -2676,6 +2681,14 @@ impl PyCaptureTrace {
                 Slot::Other => None,
             },
         }
+    }
+
+    /// Is this `scalar_tensor(-inf)`?
+    fn is_negative_infinity(&self, py: Python<'_>, reference: Ref) -> bool {
+        let Ref::Node { node, output: 0 } = reference else { return false };
+        let node = &self.nodes[node];
+        node.op == "aten.scalar_tensor.default"
+            && matches!(arg_at(node, 0, "s"), Some(Arg::Literal(v)) if v.bind(py).extract::<f64>().is_ok_and(|v| v == f64::NEG_INFINITY))
     }
 }
 
@@ -3299,7 +3312,44 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
             Err(reason) => layer_refusals.push(format!("decoder layer at node {start}: {reason}")),
         }
     }
-    Plan { folded, layers, layer_refusals, kinds, refusals, fused, fused_silu_mul, fused_rope, fused_kv_append, folded_views, gqa_sdpa, view_only, same, blhd, fast_adds, maybe_noop_to }
+    // The mask of a static cache: as wide as its room, `-inf` past what it holds.
+    let mut narrow_masks = 0usize;
+    for at in 0..n {
+        let node = &nodes[at];
+        if node.op != "aten.where.ScalarSelf" || !matches!(kinds[at], Kind::Plain) || returned[at] || written[at] {
+            continue;
+        }
+        let zero = matches!(arg_at(node, 1, "self"), Some(Arg::Literal(v)) if v.bind(py).extract::<f64>().is_ok_and(|v| v == 0.0));
+        let host = |r: Ref, dtype: TorchDType, rank: usize| {
+            trace.meta_of(r).is_some_and(|m| m.dtype == dtype && m.device.starts_with("cpu") && m.shape.len() == rank)
+        };
+        let (Some(keep), Some(other)) = (value_of(arg_at(node, 0, "condition")), value_of(arg_at(node, 2, "other"))) else { continue };
+        if !zero || !host(keep, TorchDType::Bool, 4) || !host(Ref::Node { node: at, output: 0 }, TorchDType::Float32, 4)
+            || !trace.is_negative_infinity(py, other)
+        {
+            continue;
+        }
+        // Read by nothing but attention, as its mask; the repeats of this call too.
+        let twins = (0..n).filter(|&i| i == at || matches!(kinds[i], Kind::Same(first) if first == at));
+        let only_masks = twins.into_iter().all(|t| {
+            !returned[t] && !written[t] && consumers[t].iter().all(|&c| {
+                let reader = &nodes[c];
+                let mut reads = 0;
+                for a in reader.args.iter().chain(reader.kwargs.iter().map(|(_, a)| a)) {
+                    for_each_ref(a, &mut |r| reads += usize::from(r == (Ref::Node { node: t, output: 0 })));
+                }
+                reader.op == "aten._scaled_dot_product_flash_attention_for_cpu.default"
+                    && reads == 1
+                    && value_of(arg_at(reader, 5, "attn_mask")) == Some(Ref::Node { node: t, output: 0 })
+            })
+        });
+        if only_masks {
+            kinds[at] = Kind::MaskFromBool(keep);
+            narrow_masks += 1;
+        }
+    }
+
+    Plan { folded, layers, layer_refusals, kinds, refusals, fused, fused_silu_mul, fused_rope, fused_kv_append, folded_views, gqa_sdpa, narrow_masks, view_only, same, blhd, fast_adds, maybe_noop_to }
 }
 
 /// The decoder layer whose first norm is the `RmsNorm` at `start`, as its nodes
@@ -4107,6 +4157,7 @@ static REPLAY_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static REPLAY_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_QUANTIZED_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_NARROW_MASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_VIEW_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -4177,6 +4228,7 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("gqa_sdpa", take(&REPLAY_GQA_SDPA))?;
     out.set_item("same", take(&REPLAY_SAME))?;
     out.set_item("view_copies", take(&REPLAY_VIEW_COPIES))?;
+    out.set_item("narrow_masks", take(&REPLAY_NARROW_MASKS))?;
     out.set_item("quantized_linear", take(&REPLAY_QUANTIZED_LINEAR))?;
     // Whole layers; their parts are in the counts above too.
     out.set_item("decoder_layers", take(&REPLAY_LAYERS))?;
@@ -4255,6 +4307,7 @@ impl PyCaptureTrace {
         out.set_item("fused_rope", plan.fused_rope)?;
         out.set_item("fused_kv_append", plan.fused_kv_append)?;
         out.set_item("gqa_sdpa", plan.gqa_sdpa)?;
+        out.set_item("narrow_masks", plan.narrow_masks)?;
         out.set_item("same", plan.same)?;
         out.set_item("folded_into_fused", folded - plan.folded_views)?;
         out.set_item("folded_views", plan.folded_views)?;
@@ -4264,7 +4317,7 @@ impl PyCaptureTrace {
         // Kernels a replay issues: every node, less the ones folded away. Of
         // those, `view_only` skip the dispatcher.
         out.set_item("issued", self.nodes.len() - folded)?;
-        out.set_item("through_dispatcher", self.nodes.len() - (folded - plan.folded_views) - plan.same - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope - plan.fused_kv_append)?;
+        out.set_item("through_dispatcher", self.nodes.len() - (folded - plan.folded_views) - plan.same - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope - plan.fused_kv_append - plan.narrow_masks)?;
         out.set_item("refusals", PyList::new(py, plan.refusals.iter())?)?;
         // Layers whose kernels above run as one call.
         out.set_item("decoder_layers", plan.layers)?;
@@ -4672,6 +4725,25 @@ impl PyCaptureTrace {
                 };
                 env.nodes[index] = slots;
             }
+            Some(Kind::MaskFromBool(keep)) => {
+                let started = REPLAY_PROFILE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(std::time::Instant::now);
+                let made = match env.get(py, *keep)?.cast::<PyTensorBase>() {
+                    Ok(keep) => crate::aten::attention_mask(py, &keep.borrow())?,
+                    Err(_) => None,
+                };
+                env.nodes[index] = match made {
+                    Some(mask) => {
+                        REPLAY_NARROW_MASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(started) = started {
+                            profile_add("fused.attention_mask", started);
+                        }
+                        vec![mask]
+                    }
+                    None => self.exec_node(py, env, index, false)?,
+                };
+            }
             Some(Kind::GqaSdpa(fused)) => {
                 // The attention operator itself, as recorded, handed the
                 // caches: no fallback is needed, since every path of the
@@ -4889,6 +4961,7 @@ impl PyCaptureTrace {
         // The plan is a replay's: a trace read back for `backward` keeps every
         // node's own result and is issued node by node.
         let plan = release.then(|| self.plan(py));
+        let _narrow = plan.is_some_and(|p| p.narrow_masks > 0).then(crate::sdpa_decode::NarrowMasks::allow);
         let (mut held, mut held_peak) = (0usize, 0usize);
         for index in 0..self.nodes.len() {
             let kind = plan.map(|p| &p.kinds[index]);
