@@ -33,6 +33,10 @@ _PROMPTS = ((5, 64), (9, 96), (13, 96), (9, 128), (13, 128), (20, 160))
 # has at most three tokens, with 3 two. So for each room the number of tokens in a check is
 # seen to change, whatever is accepted (issue #623). With 2 the last check has one token.
 _DRAFTED = (9, 4, 3)
+# At least so many tokens are drafted during the compile, whatever the drafter is set to. With two, a
+# check has two or three tokens, and a third length is what shows that records hold for all (#639). Not more than three:
+# transformers 5.15.1 fails in the drafter's own `generate` when four are wrong.
+_DRAFTS = 3
 
 
 # How long after a call the thread still waits: the next token's call follows at once.
@@ -308,11 +312,23 @@ def _twin(model):
     return copy.deepcopy(model, memo)
 
 
+def _eager(drafter):
+    """`drafter` with settings of its own, for at least `_DRAFTS` tokens at a time."""
+    if drafter is None:
+        return None
+    eager = copy.copy(drafter)
+    eager.generation_config = config = copy.deepcopy(drafter.generation_config)
+    config.num_assistant_tokens = max(getattr(config, "num_assistant_tokens", None) or 0, _DRAFTS)
+    config.num_assistant_tokens_schedule, config.assistant_confidence_threshold = "constant", 0
+    return eager
+
+
 class BackgroundCompile:
     """The state of one `in_background` call: `ready`, `error`, `wait()`, `busy()`, `stop()`."""
 
     def __init__(self, model, engine, assistant_model=None, cache_dir=None):
         self.model, self.engine, self.assistant_model, self.cache_dir = model, engine, assistant_model, cache_dir
+        self.drafter = _eager(assistant_model)
         self.kept = False  # whether the graphs were read from `cache_dir`
         self.error = None
         self.layers = {}  # layer -> the shape, dtype and device of its keys and values (`_note_sizes`)
@@ -371,7 +387,7 @@ class BackgroundCompile:
                     torch._dynamo.config.recompile_limit += 8
                     for at, (length, room) in enumerate(_PROMPTS):
                         for steps in (*_DRAFTED, 2) if at in (0, 1, 3) else _DRAFTED:
-                            self._converse(torch, length, room, steps, assistant_model=self.assistant_model)
+                            self._converse(torch, length, room, steps, assistant_model=self.drafter)
                 if folder is not None and not self._stop.is_set():
                     self._keep(torch, folder)
         except Exception as error:  # the model goes on uncompiled
@@ -422,7 +438,7 @@ class BackgroundCompile:
 
         keeping = self.engine.keeping = kept.Keeping(self.model)
         try:
-            for drafter in ({}, {"assistant_model": self.assistant_model}) if self.assistant_model is not None else ({},):
+            for drafter in ({}, {"assistant_model": self.drafter}) if self.assistant_model is not None else ({},):
                 for steps in (*_DRAFTED, 2) if drafter else (3,):
                     self._converse(torch, *_PROMPTS[1], steps, **drafter)
             made = sum(map(len, self.engine.entries.values()))
@@ -452,7 +468,7 @@ class BackgroundCompile:
             if self.assistant_model is not None:
                 # The first call that asks for hidden states puts transformers' hooks on the layers,
                 # under a lock, which no graph can hold.
-                self._converse(torch, *_PROMPTS[0], 2, assistant_model=self.assistant_model)
+                self._converse(torch, *_PROMPTS[0], 2, assistant_model=self.drafter)
         finally:
             self.engine.watching = None
 

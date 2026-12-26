@@ -93,6 +93,8 @@ class _Reader:
             if type(node.func) is ast.Name and node.func.id == "hasattr" and len(node.args) == 2:
                 held, name = self._node(node.args[0]), self._constant(node.args[1])
                 return lambda loc: hasattr(held(loc), name)
+            if type(node.func) is ast.Name and node.func.id == "set" and not node.args:
+                return lambda loc: set()  # how Python writes an empty one
             if ast.unparse(node.func) == "set.__contains__" and len(node.args) == 2:
                 held, key = self._node(node.args[0]), self._constant(node.args[1])
                 return lambda loc: key in held(loc)

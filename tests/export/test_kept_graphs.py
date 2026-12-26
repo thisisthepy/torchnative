@@ -105,7 +105,10 @@ def test_packed_weights_are_found_by_name():
 def test_a_drafters_checks_and_windows_are_kept_too():
     pair = _gemma()
     if pair is not None:
-        _second_start(pair[0], _drafting(pair[1], 3))
+        # Two at a time: a check has two or three tokens, too few lengths to know that a record holds for all.
+        drafter = _drafting(pair[1], 2)
+        _second_start(pair[0], drafter)
+        assert drafter.generation_config.num_assistant_tokens == 2
 
 
 def _rewrite(path, change):
@@ -232,8 +235,9 @@ def test_a_condition_is_read_and_never_run():
     loc = {"kwargs": {"x": torch.zeros(3, 8)}}
     assert read("L['kwargs']['x'].size()[1] == 2*4")(loc) and not read("9 <= L['kwargs']['x'].size()[1]")(loc)
     assert read("not hasattr(L['kwargs']['x'], 'nothing')")(loc)
+    assert read("L['seen'] == set()")({"seen": set()}) and not read("L['seen'] == set()")({"seen": {1}})
     for text in ("__import__('os')", "L['kwargs']['x'].__reduce__()", "L.__init__", "open('x')", "(lambda: 1)()",
-                 "[a for a in L]", "torch.load", "L['kwargs']['x'].numpy()", "L[L]", "1 if L else 2", "x", "1 +", "f'{L}'"):
+                 "[a for a in L]", "set(L)", "torch.load", "L['kwargs']['x'].numpy()", "L[L]", "1 if L else 2", "x", "1 +", "f'{L}'"):
         try:
             read(text)
         except kept.NotKept:
