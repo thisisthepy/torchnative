@@ -6,7 +6,6 @@ memory until the load ends, so what is checked here is the memory the process is
 charged with, besides the contents and that a write never reaches the file.
 """
 
-import ctypes
 import os
 import subprocess
 import sys
@@ -15,26 +14,13 @@ import tempfile
 os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
 
 import _skip
+from _memory import charged as _charged
 
 _REPO_ROOT = str(next(p for p in __import__("pathlib").Path(__file__).resolve().parents
                       if (p / "AGENTS.md").is_file()))
 _VENDOR_DIR = os.path.join(_REPO_ROOT, "torchnative", "python")
 _MB = 1024 * 1024
 _SIZE = 256 * _MB
-
-
-def _charged():
-    """Bytes of memory that are this process's own: not the pages of a file it has mapped."""
-    if sys.platform == "darwin":
-        class Usage(ctypes.Structure):
-            # rusage_info_v0: a uuid, seven counters, ri_phys_footprint, two times.
-            _fields_ = [("uuid", ctypes.c_uint8 * 16), ("counters", ctypes.c_uint64 * 7),
-                        ("footprint", ctypes.c_uint64), ("times", ctypes.c_uint64 * 2)]
-        usage = Usage()
-        assert ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 0, ctypes.byref(usage)) == 0
-        return usage.footprint
-    with open("/proc/self/status") as f:
-        return next(int(line.split()[1]) * 1024 for line in f if line.startswith("RssAnon"))
 
 
 def _write(path):

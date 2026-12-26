@@ -16,6 +16,16 @@
 //!
 //! It is the crate's allocator on Android only; elsewhere the C library already
 //! keeps such buffers.
+//!
+//! # Zeroed memory on Apple systems takes no pages until it is written
+//!
+//! A `StaticCache` is zeroed for as many tokens as a session may reach, and
+//! most of it is never written (issue #586). Fresh memory from the kernel is zero
+//! without being touched, but Apple's `calloc` also serves a large request from a
+//! block freed before, and then writes every byte of it: a second session in a
+//! room of 40,000 tokens took 2.4 GB for 8 layers of cache. `Untouched` maps new
+//! pages over such a block instead. The other systems return large blocks to the
+//! kernel when they are freed.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
@@ -238,6 +248,64 @@ unsafe impl GlobalAlloc for Reusing {
 #[cfg(target_os = "android")]
 #[global_allocator]
 static ALLOCATOR: Reusing = Reusing::new();
+
+/// The system's allocator, but for zeroed requests of `Untouched::MIN` bytes or more.
+#[cfg(target_vendor = "apple")]
+pub struct Untouched;
+
+#[cfg(target_vendor = "apple")]
+impl Untouched {
+    const MIN: usize = 4 * 1024 * 1024;
+    /// The largest page of any Apple system.
+    const PAGE: usize = 16 * 1024;
+}
+
+// SAFETY: every block comes from `System` and goes back to it with its own layout.
+#[cfg(target_vendor = "apple")]
+unsafe impl GlobalAlloc for Untouched {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        extern "C" {
+            fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        }
+        if layout.size() < Self::MIN {
+            return unsafe { System.alloc_zeroed(layout) };
+        }
+        let at = unsafe { System.alloc(layout) };
+        if at.is_null() {
+            return at;
+        }
+        // The whole pages inside the block; its ends are written.
+        let (start, end) = (at as usize, at as usize + layout.size());
+        let (first, last) = (start.next_multiple_of(Self::PAGE), end / Self::PAGE * Self::PAGE);
+        // SAFETY: the range lies inside a block that belongs to this call alone.
+        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANON.
+        unsafe {
+            if mmap(first as *mut u8, last - first, 1 | 2, 0x0002 | 0x0010 | 0x1000, -1, 0) as usize != first {
+                at.write_bytes(0, layout.size());
+                return at;
+            }
+            at.write_bytes(0, first - start);
+            (last as *mut u8).write_bytes(0, end - last);
+        }
+        at
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(at, layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        unsafe { System.realloc(at, layout, size) }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[global_allocator]
+static ALLOCATOR: Untouched = Untouched;
 
 #[cfg(test)]
 mod tests {

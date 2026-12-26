@@ -21,7 +21,8 @@ sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "te
 import torch
 
 import _skip
-from torchnative.compile import _all_engines, in_background
+from _memory import charged
+from torchnative.compile import _all_engines, in_background, replay_stats
 from transformers import LlamaConfig, LlamaForCausalLM
 from transformers.cache_utils import DynamicCache, StaticCache
 
@@ -75,6 +76,37 @@ def test_answers_before_during_and_after_are_those_of_the_plain_model():
         assert engine.stats["translate"] == made and engine.stats.get("missed", 0) == missed, engine.stats
         assert engine.stats["hit"] == hits + 8 * len(prompts), "a step did not use a graph"
         background.stop()
+
+
+def test_a_large_room_costs_nothing_and_no_size_is_recorded_for_a_caller():
+    # A session without a token limit has room for the whole context. When such a call
+    # was recorded, it took a copy of the room for every layer: 18 GB in Qwen3-0.6B (#586).
+    if sys.platform not in ("darwin", "linux", "android"):
+        _skip.skip(f"no reading of the process's own memory on {sys.platform}")
+        return
+    mb = 1024 * 1024
+    plain = _model("q4_0")
+    prompts = _prompts()[:2]  # short ones: the mask is prompt times room, once for all layers
+    want = {ids.shape[1]: _ask(plain, ids) for ids in prompts}
+    fast = in_background(plain)
+    assert _state(fast)[0].wait(300), _state(fast)[0].error
+    before = replay_stats()
+    # Two layers of 24 MB; the second room fits in the memory of the first. The first may
+    # leave the C library with the freed masks, 40 MB; with records it was 165.
+    for room, most in ((200_000, 100), (190_000, 24), (333, 24), (200_000, 24)):
+        for ids in prompts:
+            start = charged()
+            cache = StaticCache(config=plain.config, max_cache_len=room)
+            answer = _ask(fast, ids, cache=cache)
+            assert torch.equal(answer, want[ids.shape[1]]), f"another answer in a room of {room}"
+            more = torch.cat([answer, ids], dim=1)
+            _ask(fast, more, cache=cache)
+            grown = charged() - start
+            assert grown < most * mb, f"{grown / mb:.0f} MB more in a room of {room}"
+            del cache
+    after = replay_stats()
+    assert after["captured"] == before["captured"] and after["eager"] == before["eager"], (before, after)
+    assert after["blended"] > before["blended"] and not after["reasons"], after["reasons"]
 
 
 def test_the_given_model_is_not_changed_and_shares_the_weights():
