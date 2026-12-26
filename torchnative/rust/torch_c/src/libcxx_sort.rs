@@ -424,10 +424,46 @@ fn pop_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: 
     }
 }
 
+/// What `pop_heap` until the heap is empty leaves of a heap of equal elements.
+///
+/// Every comparison is false, so a pop moves the leftmost path (0, 1, 3, 7, ...) up by
+/// one, puts the last element at its end, and the top in the last one's place: the path
+/// is a queue. A row after top-k is almost all `-inf` and ends here (#609).
+fn pop_equal_heap<T: Copy>(v: &mut [T]) {
+    let mut path = std::collections::VecDeque::with_capacity(usize::BITS as usize);
+    let mut end = 0; // the last position of the path
+    let mut at = 0;
+    while at < v.len() {
+        path.push_back(v[at]);
+        end = at;
+        at = 2 * at + 1;
+    }
+    for last in (0..v.len()).rev() {
+        if last == end {
+            end /= 2; // the parent, on a leftmost path
+        } else {
+            path.push_back(v[last]);
+        }
+        v[last] = path.pop_front().expect("the path has at least the top");
+    }
+}
+
 fn sort_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, c: &mut C) {
     let mut last = last;
     let mut n = last - first;
+    if n < 2 {
+        return;
+    }
+    let mut least = v[first];
+    for x in &v[first + 1..last] {
+        if c(x, &least) {
+            least = *x;
+        }
+    }
     while n > 1 {
+        if !c(&least, &v[first]) {
+            return pop_equal_heap(&mut v[first..last]);
+        }
         pop_heap(v, first, last, c, n);
         last -= 1;
         n -= 1;
@@ -468,6 +504,8 @@ fn introsort<T: Copy, C: FnMut(&T, &T) -> bool>(
 ) {
     const LIMIT: usize = 24;
     const NINTHER: usize = 128;
+    // A pivot that nothing in the range comes before, when the last partition found one.
+    let mut least: Option<T> = None;
     loop {
         let len = last - first;
         match len {
@@ -522,7 +560,14 @@ fn introsort<T: Copy, C: FnMut(&T, &T) -> bool>(
             first = partition_eq_left(v, first, last, c);
             continue;
         }
-        let (mut i, already) = partition_eq_right(v, first, last, c);
+        // As small as `least`: the partition would look at the whole range and change nothing.
+        let (mut i, already) = match &least {
+            Some(l) if !c(l, &v[first]) => (first, true),
+            _ => partition_eq_right(v, first, last, c),
+        };
+        if i == first {
+            least = Some(v[i]);
+        }
         if already {
             let fs = insertion_sort_incomplete(v, first, i, c);
             if insertion_sort_incomplete(v, i + 1, last, c) {
@@ -738,4 +783,42 @@ pub fn nth_element<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], nth: usize, l
         return;
     }
     nth_element_range(v, 0, nth, n, less);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The short cut for a heap of equal elements against the pops it stands for.
+    #[test]
+    fn a_heap_of_equal_elements_empties_as_pops_do() {
+        for n in 0..600usize {
+            let mut quick: Vec<(i32, usize)> = (0..n).map(|j| (0, j)).collect();
+            let mut slow = quick.clone();
+            pop_equal_heap(&mut quick);
+            let less = &mut |a: &(i32, usize), b: &(i32, usize)| a.0 < b.0;
+            for last in (2..=n).rev() {
+                pop_heap(&mut slow, 0, last, less, last);
+            }
+            assert_eq!(quick, slow, "{n} elements");
+        }
+    }
+
+    /// A row after top-k is almost all one value. Its order was read from the
+    /// transcription before the short cuts (#609); the comparisons are what they save.
+    #[test]
+    fn a_row_of_almost_equal_elements_is_sorted_as_before_and_quickly() {
+        let n = 50_000;
+        let mut row: Vec<(i32, usize)> =
+            (0..n).map(|j| (if j % 1237 == 5 { (j * 7919 % 101) as i32 } else { -1 }, j)).collect();
+        let mut compared = 0;
+        sort(&mut row, &mut |a, b| {
+            compared += 1;
+            a.0 < b.0
+        });
+        assert!(row.windows(2).all(|w| w[0].0 <= w[1].0));
+        let hash = row.iter().fold(0xcbf29ce484222325u64, |h, p| (h ^ p.1 as u64).wrapping_mul(0x100000001b3));
+        assert_eq!(hash, 0x0f97ec8c6a3032df);
+        assert!(compared < 10 * n, "{compared} comparisons");
+    }
 }

@@ -104,6 +104,15 @@ pub(crate) struct TensorWant {
     strides: Py<PyTuple>,
 }
 
+/// The items as iteration gives them. `OrderedDict` keeps an order of its own, which
+/// `PyDict_Items` does not know.
+fn items_in_order<'py>(dict: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyList>> {
+    if dict.is_exact_instance_of::<PyDict>() {
+        return Ok(dict.items());
+    }
+    dict.call_method0(pyo3::intern!(dict.py(), "items"))?.try_iter()?.collect::<PyResult<Vec<_>>>().and_then(|v| PyList::new(dict.py(), v))
+}
+
 impl Op {
     /// Whether it puts a value of its own on the stack.
     pub(crate) fn is_accessor(&self) -> bool {
@@ -637,12 +646,15 @@ impl PyGuardPlan {
                         let Ok(dict) = v.cast::<PyDict>() else {
                             return Ok(None);
                         };
-                        lists.push(dict.items());
+                        lists.push(items_in_order(dict)?);
                         None
                     }
                     Op::KeyAt(index) | Op::ValueAt(index) => {
-                        let Some(items) = lists.last() else {
-                            return Ok(None);
+                        // Without a list the settled part asks for this one item.
+                        let items = match (lists.last(), v.cast::<PyDict>()) {
+                            (Some(items), _) => items.clone(),
+                            (None, Ok(dict)) => items_in_order(dict)?,
+                            _ => return Ok(None),
                         };
                         let Ok(pair) = items.get_item(*index) else {
                             return Ok(None);

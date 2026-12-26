@@ -7,6 +7,7 @@ guard reads is tried here, each against a plan made on the spot, which has
 settled nothing and walks everything.
 """
 
+import collections
 import gc
 import json
 import os
@@ -93,6 +94,9 @@ class World:
         m.config = types.SimpleNamespace(heads=8000, name="tiny")
         m.table = {"alpha": 10000, "beta": 20000}
         m.closed = ns["closing"](m.config)
+        m.blocks = {"0": Module(), "1": Module()}
+        m.ordered = collections.OrderedDict(first=30000, second=40000)
+        m.pairs = {"pair": (m.closed.__closure__[0],)}
         m.slots = ns["Slots"]()
         m.slots.a = m.config
         self.library = types.ModuleType("library")
@@ -135,6 +139,14 @@ class World:
         ops += [(DICT_ITEM, "config"), (ATTR, "heads"), _equal(m.config.heads), (UP,), (UP,)]
         ops += [(DICT_ITEM, "table"), (SHAPE, id(dict), 2), (ITEMS,), (KEY_AT, 0), _equal("alpha"), (UP,),
                 (VALUE_AT, 1), _equal(20000), (UP,), (END_ITEMS,), (UP,)]
+        # `ModuleList`: each entry by its position, with guards on the module.
+        ops += [(DICT_ITEM, "blocks"), (SHAPE, id(dict), 2), (ITEMS,)]
+        for i, sub in enumerate(m.blocks.values()):
+            ops += [(KEY_AT, i), _equal(str(i)), (UP,), (VALUE_AT, i), (TYPE, id(cls)), (OWN,), (DICT_ITEM, "depth"), _equal(sub.depth), (UP,), (UP,), (UP,)]
+        ops += [(END_ITEMS,), (UP,)]
+        ops += [(DICT_ITEM, "ordered"), (ITEMS,), (KEY_AT, 0), _equal("first"), (UP,), (VALUE_AT, 1), _equal(40000), (UP,), (END_ITEMS,), (UP,)]
+        ops += [(DICT_ITEM, "pairs"), (ITEMS,), (VALUE_AT, 0), (TUPLE_ITEM, 0), (ATTR, "cell_contents"), (ATTR, "heads"), _equal(m.config.heads),
+                (UP,), (UP,), (UP,), (UP,), (END_ITEMS,), (UP,)]
         ops += [(DICT_ITEM, "closed"), (CODE,), (IS, id(m.closed.__code__)), (UP,), (OF_FUNCTION, "__closure__"), (LEN, 1),
                 (TUPLE_ITEM, 0), (ATTR, "cell_contents"), (ATTR, "heads"), _equal(m.config.heads), (UP,), (UP,), (UP,), (UP,), (UP,)]
         ops += [(DICT_ITEM, "slots"), (ATTR, "a"), (IS, id(m.config)), (UP,), (UP,)]
@@ -222,6 +234,17 @@ def _changes():
         ("a plain object's attribute", model(lambda m: setattr(m.config, "heads", 1))),
         ("a plain object replaced", model(lambda m: setattr(m, "config", types.SimpleNamespace(heads=1)))),
         ("a dictionary's value", model(lambda m: m.table.__setitem__("beta", 1))),
+        ("a block replaced", model(lambda m: m.blocks.__setitem__("1", types.SimpleNamespace(depth=7000)))),
+        ("a block replaced by an equal one, same", model(lambda m: m.blocks.__setitem__("1", type(m)()))),
+        ("an attribute of a block", model(lambda m: setattr(m.blocks["1"], "depth", 1))),
+        ("a class of a block", model(lambda m: twin(m.blocks["0"]))),
+        ("a __dict__ of a block replaced", model(lambda m: setattr(m.blocks["0"], "__dict__", {"depth": 1}))),
+        ("blocks in another order", run("a = m.blocks.pop('0'); m.blocks['0'] = a")),
+        ("a block more", run("m.blocks['2'] = m.blocks['0']")),
+        ("blocks cleared", run("m.blocks.clear()")),
+        ("an ordered dictionary's order", run("m.ordered.move_to_end('first')")),
+        ("an ordered dictionary's value", run("m.ordered['second'] = 1")),
+        ("a cell under a dictionary's value", model(cell)),
         ("a dictionary's order", run("a = m.table.pop('alpha'); m.table['alpha'] = a")),
         ("a cell's contents", model(cell)),
         ("a slot", model(lambda m: setattr(m.slots, "a", None))),
@@ -581,7 +604,7 @@ def run_model(steps=40):
     from transformers.cache_utils import StaticCache
 
     torch.manual_seed(0)
-    cfg = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+    cfg = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=8,
                       num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=128)
     model = LlamaForCausalLM(cfg).eval()
     known = len(C._all_engines)
@@ -611,7 +634,7 @@ def run_model(steps=40):
         assert skipped >= steps * 0.9, f"only {skipped} of {steps} tokens left the settled guards out"
         left, total = max((plan._settled()[2], len(plan)) for plan in held if plan._settled()[1])
         # What stays is the place and class of each module, and what is new in each call.
-        assert left * 2 < total, f"{left} of {total} operations are still done for each token"
+        assert left * 4 < total, f"{left} of {total} operations are still done for each token"
 
         # The part left out is still guarded, in the model as in the tests above.
         def translated():

@@ -471,7 +471,9 @@ impl<'py> Finder<'_, 'py> {
                 index = end;
             } else if let Op::Items = op {
                 let end = self.past_items(index, range.end);
-                self.left(place, index..end);
+                if !self.items(v, index + 1..end - 1, place)? {
+                    self.left(place, index..end);
+                }
                 index = end;
             } else {
                 if let Op::Distinct(set) = op {
@@ -481,6 +483,53 @@ impl<'py> Finder<'_, 'py> {
                 }
                 index += 1;
             }
+        }
+        Ok(true)
+    }
+
+    /// The guards on the keys and values of `v` by position, `range` being what
+    /// is between `Items` and `EndItems`. False where all of it must be left.
+    ///
+    /// An exact `dict` keeps its keys and their order until one is added or
+    /// removed, which is always reported. An `OrderedDict` can be reordered
+    /// without a report.
+    fn items(&mut self, v: &Bound<'py, PyAny>, range: Range<usize>, place: &Place) -> PyResult<bool> {
+        let plan = self.plan;
+        let Ok(dict) = v.cast_exact::<PyDict>() else {
+            return Ok(false);
+        };
+        let held: Vec<_> = dict.iter().collect();
+        let mut at = range.start;
+        while at < range.end {
+            match plan.op(at) {
+                Op::KeyAt(k) | Op::ValueAt(k) if held.get(*k).is_some_and(|(key, _)| plain_key(key)) => at = plan.end(at),
+                _ => return Ok(false),
+            }
+        }
+        self.watch(dict, None)?;
+        let mut at = range.start;
+        while at < range.end {
+            let end = plan.end(at);
+            let child = match plan.op(at) {
+                Op::ValueAt(k) => {
+                    self.watch(dict, Some(&held[*k].0))?;
+                    &held[*k].1
+                }
+                Op::KeyAt(k) => &held[*k].0,
+                _ => return Ok(false),
+            };
+            let next = match self.object(child) {
+                Some(k) => Place { base: Base::Object(k), path: Vec::new() },
+                None => {
+                    let mut next = place.clone();
+                    next.path.push(at);
+                    next
+                }
+            };
+            if !self.below(child, at + 1..end, &next)? {
+                return Ok(false);
+            }
+            at = end;
         }
         Ok(true)
     }
@@ -628,6 +677,11 @@ impl<'py> Finder<'_, 'py> {
                 // A method keeps its function for life.
                 at(v) == self.function
                     || (at(v) == self.plan.method.0 && at(&v.getattr(self.plan.method.1.bind(self.py))?) == self.function)
+            }
+            // Another tuple there is reported, and a closure cannot be set.
+            Op::Attr(name) if v.get_type_ptr() as usize == self.function => {
+                let name = name.bind(self.py);
+                name == "__defaults__" || name == "__kwdefaults__" || name == "__code__" || name == "__closure__"
             }
             Op::Attr(name) => self.fixed_attribute(name.bind(self.py), v, child)?,
             _ => false,

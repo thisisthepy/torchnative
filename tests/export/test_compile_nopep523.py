@@ -329,6 +329,36 @@ def test_negative_control_always_true_guards_break_branch_equality():
         dg.RootGuardManager.check = orig_check
 
 
+def test_the_graph_used_last_is_asked_first():
+    """Issue #609: a token's call asked the guards of every newer graph first, and
+    each that fails is walked twice. As upstream's cache, the one that held is in front."""
+    from torchnative.compile import Engine
+
+    def f(x, twice):
+        return x * 2 if twice else x + 1
+
+    eng, x = Engine("eager"), torch.ones(3)
+    first, second = (x, True), (x, False)
+    for args in (first, second):
+        assert torch.equal(eng.run(f, args, {}), f(*args))
+    asked = []
+
+    class Asked:
+        def __init__(self, name, guards):
+            self.name, self.guards = name, guards
+
+        def check(self, frame):
+            asked.append(self.name)
+            return self.guards.check(frame)
+
+    held = eng.entries[f.__code__]
+    held[:] = [(Asked(name, guards), fn) for name, (guards, fn) in zip(("second", "first"), held)]
+    for args in (first, first, first, second, second):
+        assert torch.equal(eng.run(f, args, {}), f(*args))
+    assert asked == ["second", "first", "first", "first", "first", "second", "second"], asked
+    assert eng.stats["translate"] == 2 and len(held) == 2, eng.stats
+
+
 def test_recompile_limit_enforced_through_eval_frame_cache_entries():
     """Verify recompile_limit stops compilation and falls back to eager via cache entries."""
     import torch._dynamo.config as dc
@@ -653,6 +683,10 @@ def _main():
         (
             "test_negative_control_always_true_guards_break_branch_equality",
             test_negative_control_always_true_guards_break_branch_equality,
+        ),
+        (
+            "test_the_graph_used_last_is_asked_first",
+            test_the_graph_used_last_is_asked_first,
         ),
         (
             "test_recompile_limit_enforced_through_eval_frame_cache_entries",

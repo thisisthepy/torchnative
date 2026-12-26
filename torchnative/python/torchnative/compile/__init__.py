@@ -839,7 +839,8 @@ class Engine:
             self._causes = _CauseRecorder(self.cb._inner_convert)
             self.cb._inner_convert = self._causes
         self._last_cause = None
-        self.entries = {}  # code -> [(guard_manager, newfn)]
+        self.entries = {}  # code -> [(guard_manager, newfn)], the one used last in front
+        self._ordering = threading.Lock()  # of a list in `entries`
         self.frame_state = {}  # code -> frame_state dict
         self.seen = None  # the values Dynamo saw change, per code (`_ensure_resume_patch`)
         # Codes Dynamo answered with SKIP or RUN_ONLY for all future frames
@@ -980,7 +981,8 @@ class Engine:
         loc = self._locals(fn, args, kwargs)
         ents = self.entries.get(code, ())
 
-        for gm, newfn in ents:
+        for at, entry in enumerate(tuple(ents)):  # another thread may add one or change the order
+            gm, newfn = entry
             if self.swaps:
                 with self.unswapped():  # guards ID_MATCH G[...].__code__ of inlined helpers
                     ok = gm.check(loc)
@@ -988,6 +990,13 @@ class Engine:
                 ok = gm.check(loc)
             if ok:
                 self.stats["hit"] += 1
+                if at:
+                    # As upstream's cache: the next token asks for the same graph, and a
+                    # graph whose guards fail costs more than one whose guards hold (#609).
+                    with self._ordering:
+                        if entry in ents:
+                            ents.remove(entry)
+                            ents.insert(0, entry)
                 return newfn(*args, **kwargs)
 
         if self.translator is not None and self.translator != threading.get_ident():
@@ -1066,7 +1075,8 @@ class Engine:
             fn.__closure__,
         )
         newfn.__kwdefaults__ = fn.__kwdefaults__
-        self.entries.setdefault(code, []).insert(0, (gc_res.guard_manager, newfn))
+        with self._ordering:
+            self.entries.setdefault(code, []).insert(0, (gc_res.guard_manager, newfn))
         return newfn(*args, **kwargs)
 
     def _translate(self, frame, fs, static=False):
