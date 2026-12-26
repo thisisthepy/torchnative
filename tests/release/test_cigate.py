@@ -35,6 +35,7 @@ the workflow as text and YAML.
 import importlib.util
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -252,8 +253,10 @@ def test_the_macos_job_runs_the_ios_example_in_the_simulator_on_shard_3():
 
     The step runs once (shard 3), after the gate, even when the gate is red, and the script's
     exit code is the step's. The script checks out the three repositories at develop and prints
-    their SHAs, says it switches to Maven Central coordinates once they are published, and passes
-    only on a COMMON_TASK line whose ids agree with upstream's.
+    their SHAs, says the three are consumed from mavenLocal only (owner, 2026-12-11: no Maven
+    Central publishing; the organization is over Central's monthly file limit until 2027-01-01)
+    with no plan to switch to Central, and passes only on a COMMON_TASK line whose ids agree with
+    upstream's.
 
     Able to fail: drop the step, run it on every shard or before the gate, swallow its exit code,
     drop a checkout or the SHA print, or let a run that does not agree pass, and one assertion is
@@ -280,7 +283,8 @@ def test_the_macos_job_runs_the_ios_example_in_the_simulator_on_shard_3():
     assert "https://github.com/thisisthepy/$name" in script, "the checkouts are not thisisthepy's"
     assert "--branch develop" in script and ".ci/" in script, "the three are not checked out at develop under .ci/"
     assert "rev-parse HEAD" in script, "the three SHAs are not printed"
-    assert "Maven Central" in script, "no note that the step switches to Maven Central coordinates"
+    assert "mavenLocal only" in script and "2026-12-11" in script, "no note that the three come from mavenLocal only"
+    assert "once they are published" not in script, "the script still plans a switch to Maven Central"
     assert "set -euo pipefail" in script
     assert '"agrees_with_upstream": true' in script, "a run that disagrees would pass"
 
@@ -313,6 +317,123 @@ def test_the_ios_example_step_has_a_pinned_uv_before_it_publishes_to_maven_local
     assert re.fullmatch(r"\d+\.\d+\.\d+", str(step.get("with", {}).get("version", ""))), step.get("with")
     script = EXAMPLES_IOS.read_text()
     assert not re.search(r"pip install\b.*\buv\b", script), "the script installs its own unpinned uv"
+
+
+EXAMPLES_PIN = REPO / ".github" / "scripts" / "examples_pin.py"
+EXAMPLES = (REPO / "examples" / "android", REPO / "examples" / "ios")
+
+
+def _pin_fixture(tmp, python_version, suffix, pin, gate, toolchain_version="1.0.0", toolchain_pin="1.0.0"):
+    pm = pathlib.Path(tmp) / "python-multiplatform"
+    pm.mkdir()
+    (pm / "gradle.properties").write_text(
+        f"pythonVersion={python_version}\nlibraryVersionSuffix={suffix}\n")
+    tc = pathlib.Path(tmp) / "toolchain"
+    tc.mkdir()
+    (tc / "gradle.properties").write_text(f"toolchainVersion={toolchain_version}\npackpackVersion=1.0.0\n")
+    ex = pathlib.Path(tmp) / "example"
+    (ex / "gradle").mkdir(parents=True)
+    (ex / "gradle" / "libs.versions.toml").write_text(
+        f'[versions]\npython-multiplatform = "{pin}"\ntoolchain = "{toolchain_pin}"\n')
+    (ex / "gradle.properties").write_text(
+        "kotlin.code.style=official\n" + (f"typedpython.gate={gate}\n" if gate is not None else ""))
+    return pm, tc, ex
+
+
+def _run_pin(pm, tc, *examples):
+    return subprocess.run([sys.executable, str(EXAMPLES_PIN), str(pm), str(tc), *map(str, examples)],
+                          capture_output=True, text=True)
+
+
+def test_the_examples_pin_check_refuses_a_version_python_multiplatform_does_not_publish():
+    """Run 48639743677 (#484's CI, 2026-12-11): python-multiplatform develop moved from
+    3.15.0-alpha03 to the stable 3.15.0 (its ce30c131, #377), the step published 3.15.0 to
+    mavenLocal, and examples/ios still asked for 3.15.0-alpha03; Gradle said only "plugin was not
+    found", 20 minutes into the step. `examples_pin.py` compares each example's pin with the
+    version the checkout publishes (`pythonVersion`, plus `-libraryVersionSuffix` when that is not
+    empty), and the toolchain plugin's `typedpython.gate` with the same version (the toolchain's
+    default gate is a separate constant that moves on its own), and refuses by name.
+
+    Able to fail: ignore the suffix rule, skip the gate, or exit 0 on a mismatch, and one case
+    below is red. What it cannot see: whether that version builds; the step is that check.
+    """
+    gate = "org.thisisthepy:python-multiplatform-ksp:"
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0-alpha03", gate + "3.15.0-alpha03")
+        r = _run_pin(pm, tc, ex)
+        assert r.returncode != 0, r.stdout
+        assert "3.15.0-alpha03" in r.stderr and "'3.15.0'" in r.stderr, r.stderr
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "alpha03", "3.15.0-alpha03", gate + "3.15.0-alpha03")
+        r = _run_pin(pm, tc, ex)
+        assert r.returncode == 0, r.stderr
+        assert "3.15.0-alpha03" in r.stdout, r.stdout
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate + "3.15.0-alpha03")
+        r = _run_pin(pm, tc, ex)
+        assert r.returncode != 0 and "typedpython.gate" in r.stderr, (r.returncode, r.stderr)
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", None)
+        r = _run_pin(pm, tc, ex)
+        assert r.returncode != 0 and "typedpython.gate" in r.stderr, (r.returncode, r.stderr)
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate + "3.15.0")
+        r = _run_pin(pm, tc, ex)
+        assert r.returncode == 0, r.stderr
+
+
+def test_the_examples_pin_check_refuses_a_toolchain_version_the_checkout_does_not_publish():
+    """The same failure one plugin over (2026-12-12): toolchain develop (f873a2b, its #159)
+    publishes 1.0.0, and both examples pinned 1.0.0-alpha, which the step no longer puts in
+    mavenLocal. `examples_pin.py` compares each example's `toolchain` pin with the toolchain
+    checkout's `toolchainVersion` and refuses by name.
+
+    Able to fail: skip the toolchain pin, or read another property, and a case below is red.
+    What it cannot see: whether the plugin at that version builds the app; the step is that check.
+    """
+    gate = "org.thisisthepy:python-multiplatform-ksp:3.15.0"
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate, "1.0.0", "1.0.0-alpha")
+        r = _run_pin(pm, tc, ex)
+        assert r.returncode != 0, r.stdout
+        assert "toolchain" in r.stderr and "1.0.0-alpha" in r.stderr and "'1.0.0'" in r.stderr, r.stderr
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+        pm, tc, ex = _pin_fixture(tmp, "3.15.0", "", "3.15.0", gate, "1.1.0", "1.1.0")
+        r = _run_pin(pm, tc, ex)
+        assert r.returncode == 0, r.stderr
+        assert "toolchain 1.1.0" in r.stdout, r.stdout
+
+
+def test_the_ios_example_checks_the_pins_before_it_publishes_and_the_examples_agree():
+    """The pin check runs right after the three checkouts and before the first Gradle publish,
+    on both examples, so a version mismatch stops the step in seconds by name. Both examples pin
+    the same python-multiplatform version, and each sets `typedpython.gate` to that version's
+    python-multiplatform-ksp (run 48639743677).
+
+    Able to fail: drop the call, move it after a publish, check one example only, or let the two
+    pins or a gate drift apart, and one assertion is red. What it cannot see: which version
+    python-multiplatform develop publishes today; the step's check is that.
+    """
+    import re
+    script = EXAMPLES_IOS.read_text()
+    lines = script.splitlines()
+    call = [i for i, line in enumerate(lines) if "examples_pin.py" in line and not line.lstrip().startswith("#")]
+    assert len(call) == 1, call
+    assert '"$ci/python-multiplatform" "$ci/toolchain"' in lines[call[0]], lines[call[0]]
+    for ex in ("examples/android", "examples/ios"):
+        assert ex in lines[call[0]], (ex, lines[call[0]])
+    clone = max(i for i, line in enumerate(lines) if "git clone" in line)
+    gradle = min(i for i, line in enumerate(lines) if "./gradlew" in line)
+    assert clone < call[0] < gradle, (clone, call[0], gradle)
+    pins = set()
+    for ex in EXAMPLES:
+        toml = (ex / "gradle" / "libs.versions.toml").read_text()
+        pin = re.search(r'^python-multiplatform = "([^"]+)"$', toml, re.M).group(1)
+        pins.add((pin, re.search(r'^toolchain = "([^"]+)"$', toml, re.M).group(1)))
+        props = (ex / "gradle.properties").read_text()
+        gate = re.findall(r"^typedpython\.gate=(.*)$", props, re.M)
+        assert gate == [f"org.thisisthepy:python-multiplatform-ksp:{pin}"], (ex.name, gate, pin)
+    assert len(pins) == 1, pins
 
 
 def test_the_ios_example_skips_the_global_deps_dlopen_before_importing_torch():
@@ -862,10 +983,15 @@ def test_the_android_build_job_cross_builds_with_and_without_executorch_and_chec
     # The checks run, on the executorch artefact, and nothing swallows them.
     # Both artefacts: the wheel's own link line (feature off) is 16 KB aligned
     # too since issue #352, so it is checked the same way.
+    # Since issue #21 a third: the build with the Qualcomm back end, whose SDK
+    # headers are fetched in the step and whose artefact is checked the same way.
     check = [s for s in steps if "android_so_check.py" in str(s.get("run", ""))]
-    assert len(check) == 2, check
+    assert len(check) == 3, check
     assert any("lib_C.executorch.so" in c["run"] for c in check), check
     assert any("lib_C.off.so" in c["run"] for c in check), check
+    (qnn,) = [c for c in check if "lib_C.qnn.so" in c["run"]]
+    assert "fetch_upstream.py --only qnn" in qnn["run"] and "--features executorch-qnn" in qnn["run"], qnn["run"]
+    assert "TORCHNATIVE_QNN_HEADERS" in qnn["run"], qnn["run"]
     for c in check:
         assert "|| true" not in c["run"] and "set +e" not in c["run"], c["run"]
     assert "llvm-strip" in runs and "stat -c %s" in runs, "the sizes are not printed"
@@ -950,6 +1076,69 @@ def _main():
              if name.startswith("test_") and callable(fn)]
     failures = _skip.run_tests(items, suite="test_cigate")
     return 1 if failures else 0
+
+
+def test_every_host_gets_a_flatc_it_can_run():
+    """CI run 51269411854: flatbuffers' only Linux release of v24.3.25 is x86-64, and an arm64
+    runner stopped in "Exec format error". arm64 Linux takes the one in ExecuTorch's wheel."""
+    sys.path.insert(0, str(REPO / "scripts" / "vendor"))
+    import fetch_upstream as FU
+    arm = FU.flatc_source("Linux", "aarch64")
+    assert "aarch64.whl" in arm[0] and arm[2].endswith("/flatc") and len(arm[1]) == 64, arm
+    pin = (REPO / ".github/scripts/gate-requirements-executorch.txt").read_text(encoding="utf-8")
+    version = arm[0].rsplit("/", 1)[1].split("-")[1]
+    assert f"executorch=={version}\n" in pin, (version, "the gate installs another executorch")
+    x86 = FU.flatc_source("Linux", "x86_64")
+    assert x86[0].endswith("/v24.3.25/Linux.flatc.binary.clang++-15.zip") and x86[2] == "flatc", x86
+    assert FU.flatc_source("Darwin", "arm64")[0].endswith("/Mac.flatc.binary.zip")
+    print("ok   cigate: arm64 Linux takes ExecuTorch's flatc, pinned; the other hosts take flatbuffers' own")
+
+
+def test_the_arm64_quant_input_runs_that_job_and_no_other():
+    """Issue #541: a quick look at `smmla` must not start the gate, and the gate must not depend on it."""
+    try:
+        import yaml
+    except ImportError:
+        _skip.skip("pyyaml is not installed in this interpreter")
+        return
+    jobs = yaml.safe_load((REPO / ".github/workflows/test.yml").read_text(encoding="utf-8"))["jobs"]
+    quick = jobs.pop("arm64-quant")
+    phone = jobs.pop("android-c")
+    assert "inputs.arm64_quant_only" not in phone["if"] and "arm64-quant" not in str(phone.get("needs")), phone
+    assert quick["if"] == "${{ inputs.arm64_quant_only && !inputs.android_c_only }}" and quick["runs-on"] == "ubuntu-24.04-arm", quick
+    for name, job in jobs.items():
+        needs = job.get("needs") or []
+        needs = [needs] if isinstance(needs, str) else needs
+        assert "arm64-quant" not in needs, name
+        off = "!inputs.arm64_quant_only" in str(job.get("if"))
+        assert off or ("vendor" in needs and "always()" not in str(job.get("if"))), name
+    assert "quant_rows.sh" in quick["steps"][-1]["run"], quick["steps"][-1]
+    print("ok   cigate: arm64_quant_only runs arm64-quant alone")
+
+
+def test_the_android_c_input_builds_for_the_phone_and_runs_no_other_job():
+    """Issue #505: a phone measurement's build must not start the gate, nor pass for it."""
+    try:
+        import yaml
+    except ImportError:
+        _skip.skip("pyyaml is not installed in this interpreter")
+        return
+    jobs = yaml.safe_load((REPO / ".github/workflows/test.yml").read_text(encoding="utf-8"))["jobs"]
+    phone = jobs.pop("android-c")
+    assert phone["if"] == "${{ inputs.android_c_only }}" and not phone.get("needs"), phone
+    for name, job in jobs.items():
+        needs = job.get("needs") or []
+        needs = [needs] if isinstance(needs, str) else needs
+        assert "android-c" not in needs, name
+        off = "!inputs.android_c_only" in str(job.get("if"))
+        assert off or ("vendor" in needs and "always()" not in str(job.get("if"))), name
+    abis = {row["abi"]: row for row in phone["strategy"]["matrix"]["include"]}
+    assert set(abis) == {"abi3", "cp315t"} and "--no-default-features" in abis["cp315t"]["flags"], abis
+    # The free-threaded prefix is the file the release pins.
+    publish = (REPO / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
+    pinned = re.search(r'echo "([0-9a-f]{64})  _dl/android.tar.gz"', publish).group(1)
+    assert pinned in str(phone["steps"]), "another Python than the release's"
+    print("ok   cigate: android_c_only runs android-c alone")
 
 
 if __name__ == "__main__":

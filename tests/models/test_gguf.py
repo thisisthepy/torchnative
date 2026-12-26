@@ -901,7 +901,10 @@ ids = torch.tensor([[1, 2, 3, 4]])
 with torch.no_grad():
     logits = model(input_ids=ids).logits
 
+table, head = model.get_input_embeddings(), model.get_output_embeddings()
 print(json.dumps({
+    "table": type(table).__name__,
+    "one_table": getattr(table, "qweight", table._parameters.get("weight")) is getattr(head, "qweight", head._parameters.get("weight")),
     "class": type(model).__module__ + "." + type(model).__name__,
     "dequantised": model.torchnative_gguf.dequantised,
     "kept_blocks": getattr(model.torchnative_gguf, "kept_blocks", []),
@@ -973,6 +976,8 @@ def test_from_pretrained_gguf_keeps_blocks_in_quantized_linear_per_layer():
         assert out["dequantised"] is False, (mode, out)
         assert out["logits_shape"][:2] == [1, 4] and out["logits_finite"], (mode, out)
         want_q = dict(base_q)
+        # The tied table is there once: as the file's blocks, or dense when `lm_head` is skipped (#584).
+        assert out["one_table"] and out["table"] == {"flag": "QuantizedEmbedding", "config": "Embedding"}[mode], (mode, out["table"])
         if mode == "flag":
             want_q["lm_head"] = ("token_embd.weight", "q8_0")
         assert set(out["q_layers"]) == set(want_q), (mode, sorted(out["q_layers"]), sorted(want_q))

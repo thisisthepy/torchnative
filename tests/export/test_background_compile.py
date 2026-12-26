@@ -1,0 +1,296 @@
+"""`torchnative.compile.in_background`: answers at once, faster when the graphs are ready (issue #582).
+
+A request must never wait for a compile and must never get another answer because
+of one: not while the thread is tracing, not with its graphs, not for a call it did
+not foresee.
+"""
+
+import contextlib
+import ctypes
+import gc
+import os
+import pathlib
+import sys
+import threading
+import time
+import weakref
+
+os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+_REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+sys.path[:0] = [str(_REPO_ROOT / "torchnative" / "python"), str(_REPO_ROOT / "tests" / "_support")]
+
+import torch
+
+import _skip
+from _memory import charged
+from torchnative.compile import _all_engines, attach_to_module, in_background, replay_stats
+from transformers import LlamaConfig, LlamaForCausalLM
+from transformers.cache_utils import DynamicCache, StaticCache
+
+
+def _model(fmt=None):
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(LlamaConfig(
+        vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, max_position_embeddings=512)).eval()
+    if fmt:
+        from torchnative.quant import quantize_
+
+        quantize_(model, fmt)
+    return model
+
+
+def _ask(model, ids, new=8, cache=None, **kw):
+    cache = cache if cache is not None else StaticCache(config=model.config, max_cache_len=ids.shape[1] + new)
+    return model.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=new,
+                          do_sample=False, eos_token_id=None, pad_token_id=0, **kw)
+
+
+def _state(model):
+    background = model.torchnative_compile["background"]
+    return background, background.engine
+
+
+def _prompts():
+    torch.manual_seed(3)
+    return [torch.randint(0, 128, (1, n)) for n in (3, 8, 21, 40)]
+
+
+def test_answers_before_during_and_after_are_those_of_the_plain_model():
+    for fmt in (None, "q4_0"):
+        plain = _model(fmt)
+        prompts = _prompts()
+        want = [_ask(plain, ids) for ids in prompts]
+        with _patience(2.0):
+            fast = in_background(plain)
+        background, engine = _state(fast)
+        asked = 0
+        while not background._done.is_set() or not asked:
+            assert torch.equal(_ask(fast, prompts[asked % 4]), want[asked % 4]), f"{fmt}: another answer during the compile"
+            asked += 1
+        assert background.ready, background.error
+        made, hits = engine.stats["translate"], engine.stats["hit"]
+        missed = engine.stats.get("missed", 0)
+        for ids, answer in zip(prompts, want):
+            assert torch.equal(_ask(fast, ids), answer), f"{fmt}: another answer with the graphs"
+        assert engine.stats["translate"] == made and engine.stats.get("missed", 0) == missed, engine.stats
+        assert engine.stats["hit"] == hits + 8 * len(prompts), "a step did not use a graph"
+        background.stop()
+
+
+def _kept_by_the_c_library():
+    """How much of the memory is freed blocks that glibc has not given back."""
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except AttributeError:
+        return "no malloc_trim here"
+    held = charged()
+    trim(0)
+    return f"{(held - charged()) / 2**20:.0f} MB of the process went with malloc_trim"
+
+
+def test_a_large_room_costs_nothing_and_no_size_is_recorded_for_a_caller():
+    # A session without a token limit has room for the whole context. When such a call
+    # was recorded, it took a copy of the room for every layer: 18 GB in Qwen3-0.6B (#586).
+    if sys.platform not in ("darwin", "linux", "android"):
+        _skip.skip(f"no reading of the process's own memory on {sys.platform}")
+        return
+    mb = 1024 * 1024
+    plain = _model("q4_0")
+    prompts = _prompts()[:2]  # short ones: the mask is prompt times room, once for all layers
+    want = {ids.shape[1]: _ask(plain, ids) for ids in prompts}
+    fast = in_background(plain)
+    assert _state(fast)[0].wait(300), _state(fast)[0].error
+    before = replay_stats()
+    # Two layers of 24 MB; the second room fits in the memory of the first. The first may
+    # leave the C library with the freed masks, 40 MB; with records it was 165.
+    for room, most in ((200_000, 100), (190_000, 24), (333, 24), (200_000, 24)):
+        for ids in prompts:
+            start = charged()
+            cache = StaticCache(config=plain.config, max_cache_len=room)
+            answer = _ask(fast, ids, cache=cache)
+            assert torch.equal(answer, want[ids.shape[1]]), f"another answer in a room of {room}"
+            more = torch.cat([answer, ids], dim=1)
+            _ask(fast, more, cache=cache)
+            grown = charged() - start
+            assert grown < most * mb, f"{grown / mb:.0f} MB more in a room of {room}; {_kept_by_the_c_library()}"
+            del cache
+    after = replay_stats()
+    assert after["captured"] == before["captured"] and after["eager"] == before["eager"], (before, after)
+    assert after["blended"] > before["blended"] and not after["reasons"], after["reasons"]
+
+
+def test_the_given_model_is_not_changed_and_shares_the_weights():
+    plain = _model()
+    before = {name: id(p) for name, p in plain.named_parameters()}
+    fast = in_background(plain)
+    background, engine = _state(fast)
+    assert "forward" not in vars(plain) and "generate" not in vars(plain) and not hasattr(plain, "torchnative_compile")
+    assert {name: id(p) for name, p in fast.named_parameters()} == before
+    # Another user of the model switches its attention meanwhile.
+    plain.config._attn_implementation = "eager"
+    assert background.wait(120), background.error
+    assert fast.config._attn_implementation == "sdpa"
+    background.stop()
+
+
+def test_a_call_nobody_foresaw_runs_uncompiled_and_compiles_nothing():
+    plain = _model()
+    fast = in_background(plain)
+    background, engine = _state(fast)
+    assert background.wait(120), background.error
+    made = engine.stats["translate"]
+    ids = _prompts()[1]
+    assert torch.equal(_ask(fast, ids, cache=DynamicCache(config=plain.config)), _ask(plain, ids, cache=DynamicCache(config=plain.config)))
+    pair = torch.cat([ids, ids.flip(1)])
+    assert torch.equal(_ask(fast, pair), _ask(plain, pair))
+    assert engine.stats["translate"] == made
+    assert engine.stats["missed"] > 0
+    background.stop()
+
+
+def test_a_failed_compile_leaves_a_model_that_answers():
+    plain = _model()
+
+    def refuse(gm, example_inputs):
+        raise RuntimeError("no such back end")
+
+    fast = in_background(plain, backend=refuse)
+    background, engine = _state(fast)
+    assert not background.wait(120) and background.error is not None
+    ids = _prompts()[0]
+    assert torch.equal(_ask(fast, ids), _ask(plain, ids))
+
+
+@contextlib.contextmanager
+def _patience(seconds):
+    """These tests ask without a pause, which the compile gives way to for a minute."""
+    import torchnative.compile.background as B
+
+    was, B._PATIENCE = B._PATIENCE, seconds
+    try:
+        yield B
+    finally:
+        B._PATIENCE = was
+
+
+def test_the_compile_rests_while_a_call_runs_and_finishes_under_calls_that_never_end():
+    with _patience(2.0) as B:
+        fast = in_background(_model())
+        background, engine = _state(fast)
+        steps, thread = [], background._thread.ident
+        rest = background._gate.rest
+        background._gate.rest = lambda: (rest(), steps.append(time.monotonic()))
+        while len(steps) < 100:
+            time.sleep(0.001)
+        with background.busy():
+            time.sleep(0.5)  # what was going on between two rests ends
+            seen = len(steps)
+            time.sleep(1.0)
+            assert len(steps) == seen, f"{len(steps) - seen} steps while a call ran"
+            assert background.wait(120), background.error  # the patience is over: it goes on
+        assert engine.gate is None and thread not in B._resting
+        background.stop()
+
+
+def test_models_of_one_class_compiled_after_and_beside_each_other_do_not_disturb_each_other():
+    """Issue #586: what Dynamo had seen change was kept per code object, so a model compiled
+    after one of the same class with another head size had its `scaling` for a changing float,
+    and every graph of it was refused and ran eagerly for good."""
+    def model(hidden, heads):
+        torch.manual_seed(hidden)
+        return LlamaForCausalLM(LlamaConfig(
+            vocab_size=64, hidden_size=hidden, intermediate_size=64, num_hidden_layers=2,
+            num_attention_heads=heads, num_key_value_heads=2, max_position_embeddings=512)).eval()
+
+    before = replay_stats()
+    first, *both = (model(*shape) for shape in ((64, 4), (48, 4), (80, 4)))
+    ready = []
+    for models in ([first], both):
+        made = [in_background(m) for m in models]
+        for m, fast in zip(models, made):
+            assert _state(fast)[0].wait(240), _state(fast)[0].error
+            ready.append((m, fast))
+    ids = torch.arange(1, 12)[None]
+    for m, fast in ready:
+        room = lambda: StaticCache(config=m.config, max_cache_len=40)  # noqa: E731
+        torch._C._capture_replay_counters(reset=True)
+        assert torch.equal(_ask(fast, ids, cache=room()), _ask(m, ids))
+        counts = torch._C._capture_replay_counters()
+        assert counts["fused_rope"] and not counts["view_copies"], f"a view is copied for each token: {counts}"
+    after = replay_stats()
+    assert after["refused"] == before["refused"], after["reasons"]
+    assert after["eager"] == before["eager"], "a graph ran without its record"
+    for _, fast in ready:
+        _state(fast)[0].stop()
+
+
+def test_two_compiles_trace_one_after_the_other():
+    """Dynamo reads guard values through names in one dict of the process. Two traces at once
+    took each other's: a compile failed, `'StaticCache' object has no attribute '_parameters'`."""
+    from torch._dynamo.convert_frame import compile_lock
+
+    traced = threading.Event()
+
+    def backend(gm, example_inputs):
+        traced.set()
+        return gm.forward
+
+    with compile_lock:  # another model is being traced
+        fast = in_background(_model(), backend=backend)
+        early = traced.wait(5)
+    background, _ = _state(fast)
+    assert background.wait(240), background.error
+    assert not early, "a trace went on beside another"
+    assert traced.is_set()
+    background.stop()
+
+
+def test_a_resting_compile_does_not_hold_up_a_compile_in_the_foreground():
+    """The thread rests with the one lock of all traces in its hand. An answer that has to
+    compile something else would wait for it, and it for the answer, a whole patience long."""
+    from torch._dynamo.convert_frame import compile_lock
+
+    fast = in_background(_model())
+    background, _ = _state(fast)
+    with background.busy():  # an answer is running
+        limit = time.monotonic() + 60
+        while compile_lock.acquire(blocking=False):  # until the thread rests inside a trace
+            compile_lock.release()
+            assert time.monotonic() < limit and not background._done.is_set()
+            time.sleep(0.001)
+        time.sleep(0.2)
+        assert not compile_lock.acquire(blocking=False), "the thread did not rest inside a trace"
+        started = time.monotonic()
+        other = attach_to_module(_model())
+        _ask(other, _prompts()[0], new=2)
+        took = time.monotonic() - started
+        assert other.torchnative_compile["engine"].stats["translate"], "nothing was compiled"
+        assert not background._done.is_set() and background._gate._left > 0
+    assert took < 30, f"a foreground compile waited: {took:.0f} s"
+    assert background.wait(240), background.error
+    background.stop()
+
+
+def test_stopping_frees_the_weights():
+    plain = _model()
+    weight = weakref.ref(plain.model.layers[0].mlp.up_proj)
+    fast = in_background(plain)
+    background, engine = _state(fast)
+    background.stop()
+    assert not background.ready
+    background._done.wait(120)
+    ids = _prompts()[0]
+    _ask(fast, ids)  # still answers
+    background._thread.join(10)
+    assert engine not in _all_engines
+    held = weakref.ref(fast)
+    del plain, fast, background, engine
+    gc.collect()
+    assert weight() is None and held() is None, "a stopped model is still held"
+
+
+if __name__ == "__main__":
+    only = sys.argv[1:]
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and (not only or any(o in n for o in only))]
+    raise SystemExit(1 if _skip.run_tests(tests, suite="test_background_compile") else 0)

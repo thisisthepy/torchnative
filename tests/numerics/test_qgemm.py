@@ -5,7 +5,10 @@ activation row, each one streaming the whole weight matrix. The tiled form
 (one parallel region, each worker walking every row for its own column range)
 reorders *which (row, column) pair is computed when*, never *how* one is: each
 output element is still one `vec_dot` over the same quantised blocks. So the
-claim is exact, not a tolerance:
+claim is exact, not a tolerance. On AArch64 the interleaved q4_0/q8_0 kernels also
+take four rows at a time, with `sdot` or, where the CPU has i8mm, `smmla` (issue
+#541); a single row always goes through `sdot`, so the same comparison holds all three
+to each other:
 
 * *rows*: `_quantized_linear(x)` for an `m`-row `x` equals, bit for bit, the
   `m` one-row calls `_quantized_linear(x[i:i+1])`, for q4_0, q8_0 and q4_k, at
@@ -21,17 +24,25 @@ claim (tests/bench/bench_llama_cpp.py), measured alone.
 """
 
 import os
+import platform
 import random
 import struct
+import subprocess
+import sys
+
+# This file's claims are about QMatMul. From 32 rows `_quantized_linear` takes
+# the dense route instead (issue #541, tests/numerics/test_qprefill.py), so the
+# route is pinned off before `_C` reads the setting.
+os.environ["TORCHNATIVE_QPREFILL_ROWS"] = "0"
 
 import _C
 import _skip
 
 _FORMATS = ("q4_0", "q8_0", "q4_k")
-# rows: 1 (gemv), below one tile, one tile + 1, a prefill that is not a tile multiple
-_ROWS = (2, 5, 17, 130)
-# out features: tails of 0, 1, 2 and 3 columns after the 4-column groups
-_COLS = (8, 9, 10, 11)
+# rows: below four, one four-row group and 1 or 3 more, below one tile, one tile + 1, a prefill that is not a tile multiple
+_ROWS = (2, 3, 4, 5, 7, 17, 130)
+# out features: no 4-column group at all, then tails of 0, 1, 2 and 3 columns after two groups
+_COLS = (3, 8, 9, 10, 11)
 
 
 def _dense(values, shape):
@@ -59,6 +70,39 @@ def _no_dequantize_all():
             f"{var} is set: candle would multiply by dequantised weights and this "
             "file would measure a dense matmul. Refusing rather than passing."
         )
+
+
+def _cpu_flags():
+    """What the operating system says this CPU has, or None where this file cannot ask."""
+    if platform.machine().lower() not in ("arm64", "aarch64"):
+        return set()
+    if sys.platform == "darwin":
+        names = {"asimddp": "FEAT_DotProd", "i8mm": "FEAT_I8MM"}
+        out = {}
+        for flag, name in names.items():
+            asked = subprocess.run(["sysctl", "-n", f"hw.optional.arm.{name}"], capture_output=True, text=True)
+            out[flag] = asked.stdout.strip() == "1"
+        return {flag for flag, there in out.items() if there}
+    if sys.platform == "linux":
+        with open("/proc/cpuinfo") as f:
+            return {w for line in f if line.startswith("Features") for w in line.split(":", 1)[1].split()}
+    return None
+
+
+def test_the_rows_kernel_is_the_one_this_cpu_has():
+    """The row tests below pass on whichever kernel runs, so this says which one did. With
+    TORCHNATIVE_EXPECT_ROWS_KERNEL set (CI's arm64 Linux job: `smmla`), any other is a failure."""
+    kernel = _C._quantized_rows_kernel()
+    flags = _cpu_flags()
+    expected = os.environ.get("TORCHNATIVE_EXPECT_ROWS_KERNEL")
+    print(f"    qgemm: several rows of q4_0 and q8_0 go through {kernel}")
+    assert expected in (None, "", kernel), f"expected {expected}, got {kernel}; the CPU has {sorted(flags or ())}"
+    if flags is None:
+        return
+    want = "ggml"
+    if "asimddp" in flags and os.environ.get("TORCHNATIVE_INTERLEAVE") != "0":
+        want = "smmla" if "i8mm" in flags and os.environ.get("TORCHNATIVE_I8MM") != "0" else "sdot"
+    assert kernel == want, f"{kernel} runs and the CPU has {sorted(flags)}"
 
 
 def _check_rows(fmt):
@@ -135,6 +179,27 @@ def test_lossless_operands_give_the_exact_integer_matmul():
                 )
     print(f"    qgemm: q4_0 and q8_0 lossless operands give the exact integer matmul "
           f"over m in {_ROWS} x n in {_COLS}")
+
+
+def test_the_blocks_come_back_unchanged_from_the_interleaved_storage():
+    """A CPU build with dotprod holds q4_0/q8_0 weights interleaved (issue #505);
+    the blob, the dense values and a run in between must not show it."""
+    rnd = random.Random(5050)
+    k = 96
+    for fmt, size in (("q4_0", 18), ("q8_0", 34)):
+        for n in (1, 3, 4, 5, 7, 8, 11):
+            blob = b"".join(
+                struct.pack("<e", rnd.uniform(-1, 1)) + rnd.randbytes(size - 2) for _ in range(n * k // 32)
+            )
+            q = _C._quantized_from_blob(blob, [n, k], fmt)
+            assert bytes(_C._quantized_blob(q)) == blob, f"{fmt} n={n}"
+            _C._quantized_linear(_dense([1.0] * k, [1, k]), q, None)
+            assert bytes(_C._quantized_blob(q)) == blob, f"{fmt} n={n} after a matmul"
+            rows = [
+                _flat(_C._dequantize(_C._quantized_from_blob(blob[i * size * 3:(i + 1) * size * 3], [1, k], fmt)))
+                for i in range(n)  # one row is never interleaved
+            ]
+            assert _bits(_flat(_C._dequantize(q))) == _bits([v for r in rows for v in r]), f"{fmt} n={n} dense"
 
 
 def _main():

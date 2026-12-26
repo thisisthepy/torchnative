@@ -71,9 +71,8 @@ received. Everything below is about the two things that happen in between.
 ## 2. Defect one: the `Python` dispatch key lived nowhere
 
 `torchnative/rust/torch_c/src/aten.rs`'s door consulted the **mode stack** and nothing
-else, `any_dispatch_mode_active` reads
-`torch.utils._python_dispatch._is_in_torch_dispatch_mode`, and when that is
-false the call goes straight to the dense path.
+else, `any_dispatch_mode_active` asks whether a mode is entered (on this thread,
+`docs/design/DISPATCH3.md` §1.2), and when none is the call goes straight to the dense path.
 
 That is not the whole of upstream's dispatcher. A tensor subclass that
 overrides `__torch_dispatch__` is dispatched to **by virtue of being in the

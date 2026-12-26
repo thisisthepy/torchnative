@@ -1857,6 +1857,8 @@ dependencies = [
  "float8",
  "gemm 0.19.0",
  "half",
+ "memmap2",
+ "objc2-metal",
  "pyo3",
 ]
 

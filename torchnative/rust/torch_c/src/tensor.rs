@@ -16,7 +16,7 @@ use std::sync::Arc;
 use candle_core::quantized::QTensor;
 use candle_core::{CpuStorage, DType, InplaceOp1, Layout, Tensor};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList, PyModule, PyTuple};
+use pyo3::types::{PyBytes, PyList, PyModule, PyTuple, PyType};
 use pyo3::IntoPyObjectExt;
 
 use crate::device::PyDevice;
@@ -1356,6 +1356,16 @@ impl PyTensorBase {
         }
     }
 
+    /// Whether `device_label` would say `cpu`, without making a label: a replay
+    /// asks this of every weight before each token.
+    pub(crate) fn is_on_cpu(&self) -> bool {
+        match &self.inner {
+            Repr::Dense(tensor) => tensor.device().is_cpu(),
+            Repr::Quantized(q) => q.device().is_cpu(),
+            _ => false,
+        }
+    }
+
     /// The device label, for either representation.
     ///
     /// For a dense tensor this is `PyDevice::from_candle`, with the lossy
@@ -1418,8 +1428,13 @@ impl PyTensorBase {
         }
     }
 
-    /// **The whole candle buffer this tensor's layout addresses**, as
-    /// little-endian bytes, with the identity of that buffer.
+    /// **The whole candle buffer this tensor's layout addresses**: where it is
+    /// (`None` if it holds nothing), how many bytes it is, and its identity.
+    ///
+    /// An address and no copy: a trace asks every tensor it meets for its
+    /// storage and reads none of them, and a copy of each made a compile with a
+    /// cache for 8,192 tokens take 3 GB more than the model (issue #586). The
+    /// address is good for as long as the caller holds a clone of the tensor.
     ///
     /// Not `to_le_bytes`, and the difference is the entire point. That function
     /// reads *the view* -- row-major, `numel` elements, offset and stride
@@ -1431,7 +1446,7 @@ impl PyTensorBase {
     /// were lies about its own payload -- readable, silently wrong, which is
     /// the failure shape docs/models/CKPT.md §4 and §5 are both about.
     ///
-    /// The second return value is the address of candle's `Storage` inside its
+    /// The last return value is the address of candle's `Storage` inside its
     /// `Arc<RwLock<_>>`. Two tensors that share a buffer -- `x` and `x.t()`,
     /// `x` and `x[1]` -- give the same number, and that is what lets a save
     /// preserve storage sharing across a copy (`storage.rs::origin`). It is an
@@ -1446,7 +1461,7 @@ impl PyTensorBase {
     /// `bfloat16` weight could be saved. `to_le_bytes` itself is left alone: it
     /// is `from_le_bytes`'s inverse for `aten.view.dtype`, and changing what
     /// that op accepts is a separate decision with its own golden cases.
-    pub fn storage_snapshot(&self, op: &str) -> PyResult<(Vec<u8>, usize)> {
+    pub fn storage_snapshot(&self, op: &str) -> PyResult<(Option<usize>, usize, usize)> {
         let tensor = self.tensor()?;
         if !tensor.device().is_cpu() {
             return Err(not_implemented(format!(
@@ -1467,37 +1482,17 @@ impl PyTensorBase {
                 "{op}: torch._C shim can read the storage of a CPU tensor only"
             )));
         };
-        macro_rules! pour {
-            ($v:expr, $ty:ty) => {{
-                let v = $v;
-                let mut out = Vec::with_capacity(v.len() * std::mem::size_of::<$ty>());
-                for x in v.iter() {
-                    out.extend_from_slice(&x.to_le_bytes());
-                }
-                out
-            }};
-        }
-        macro_rules! pour_bits {
-            ($v:expr) => {{
-                let v = $v;
-                let mut out = Vec::with_capacity(v.len() * 2);
-                for x in v.iter() {
-                    out.extend_from_slice(&x.to_bits().to_le_bytes());
-                }
-                out
-            }};
-        }
-        let bytes = match cpu {
-            CpuStorage::U8(v) => v.clone(),
-            CpuStorage::U32(v) => pour!(v, u32),
-            CpuStorage::I8(v) => pour!(v, i8),
-            CpuStorage::I16(v) => pour!(v, i16),
-            CpuStorage::I32(v) => pour!(v, i32),
-            CpuStorage::I64(v) => pour!(v, i64),
-            CpuStorage::BF16(v) => pour_bits!(v),
-            CpuStorage::F16(v) => pour_bits!(v),
-            CpuStorage::F32(v) => pour!(v, f32),
-            CpuStorage::F64(v) => pour!(v, f64),
+        let elements = match cpu {
+            CpuStorage::U8(v) => v.len(),
+            CpuStorage::U32(v) => v.len(),
+            CpuStorage::I8(v) => v.len(),
+            CpuStorage::I16(v) => v.len(),
+            CpuStorage::I32(v) => v.len(),
+            CpuStorage::I64(v) => v.len(),
+            CpuStorage::BF16(v) => v.len(),
+            CpuStorage::F16(v) => v.len(),
+            CpuStorage::F32(v) => v.len(),
+            CpuStorage::F64(v) => v.len(),
             _ => {
                 return Err(not_implemented(format!(
                     "{op}: torch._C shim cannot read the raw bytes of a \
@@ -1508,21 +1503,22 @@ impl PyTensorBase {
                 )))
             }
         };
+        let nbytes = elements * tensor.dtype().size_in_bytes();
         // The one thing that would make a saved file quietly wrong: a byte
         // count that is not a whole number of the elements `storage_offset`
         // and `stride` are counted in. Both are element counts against
         // `tag.itemsize()`, so a disagreement between candle's element width
         // and the torch tag's would produce a readable, misaligned file.
         let width = self.tag.itemsize();
-        if width != 0 && bytes.len() % width != 0 {
+        if width != 0 && nbytes % width != 0 {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "{op}: torch._C shim internal error -- {} storage bytes is not \
                  a whole number of torch.{} elements ({width} bytes each)",
-                bytes.len(),
+                nbytes,
                 self.tag.name()
             )));
         }
-        Ok((bytes, identity))
+        Ok((cpu_bytes_address(storage), nbytes, identity))
     }
 
     /// **Rebinding, not writing.** The wrapper stops pointing at one candle
@@ -2701,15 +2697,85 @@ fn refuse_set_with_functional(
 }
 
 pub fn promote(py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    if PROMOTION_DEFERRED.with(|flag| flag.get()) {
+        return Ok(value);
+    }
+    promote_now(py, value)
+}
+
+thread_local! {
+    /// Set while `CaptureTrace.replay` issues its nodes (issue #505): a value
+    /// that only the next node reads does not need to be a `torch.Tensor`, and
+    /// making it one is a Python call per result (`Tensor.__new__`), 2,131 of
+    /// them in one decode step of SmolLM2-135M. The replay promotes what it
+    /// hands back (`promote_now`); nothing else ever sees the others.
+    static PROMOTION_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Defers `promote` on this thread until the guard is dropped. Nests: the
+/// guard restores what it found.
+pub struct DeferPromotion(bool);
+
+impl DeferPromotion {
+    pub fn begin() -> Self {
+        DeferPromotion(PROMOTION_DEFERRED.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for DeferPromotion {
+    fn drop(&mut self) {
+        PROMOTION_DEFERRED.with(|flag| flag.set(self.0));
+    }
+}
+
+/// `promote`, whatever `DeferPromotion` says.
+pub fn promote_now(py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
     let cls = match TENSOR_CLASS.get() {
         Some(cls) => cls,
         None => return Ok(value),
     };
     let bound = value.bind(py);
-    if bound.get_type().is(&py.get_type::<PyTensorBase>()) {
-        return Ok(cls.bind(py).call1((bound,))?.unbind());
+    let base = py.get_type::<PyTensorBase>();
+    if bound.get_type().is(&base) {
+        return rewrap(py, &base, cls.bind(py), bound);
     }
     Ok(value)
+}
+
+/// `cls(value)` for the registered class and a bare `TensorBase`, by calling
+/// `TensorBase`'s own `tp_new` with the subtype (issue #562).
+///
+/// `cls(value)` runs the Python `Tensor.__new__` that `bootstrap.py` installs,
+/// whose answer for this one form is `TensorBase.__new__(cls, value)`: the same
+/// allocation by the same constructor, reached through two Python-level calls
+/// for every operator result. `Tensor` defines no `__init__`.
+fn rewrap(
+    py: Python<'_>,
+    base: &Bound<'_, PyType>,
+    cls: &Bound<'_, PyAny>,
+    value: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    // Registered once (`set_tensor_class`), so asked once.
+    static NATIVE_NEW: std::sync::OnceLock<Option<pyo3::ffi::newfunc>> = std::sync::OnceLock::new();
+    let native = *NATIVE_NEW.get_or_init(|| {
+        let derived = cls.cast::<PyType>().is_ok_and(|c| c.is_subclass(base).unwrap_or(false));
+        // SAFETY: `base` is a heap type, and its `Py_tp_new` slot is a `newfunc` or null.
+        derived.then(|| unsafe {
+            let slot = pyo3::ffi::PyType_GetSlot(base.as_type_ptr(), pyo3::ffi::Py_tp_new);
+            std::mem::transmute::<*mut std::ffi::c_void, Option<pyo3::ffi::newfunc>>(slot)
+        })
+        .flatten()
+    });
+    let (Some(new), Ok(subtype)) = (native, cls.cast::<PyType>()) else {
+        return Ok(cls.call1((value,))?.unbind());
+    };
+    let args = PyTuple::new(py, [value])?;
+    // SAFETY: `subtype` derives from `base`, whose `tp_new` allocates through
+    // the subtype it is given; it returns a new reference, or null with an error set.
+    unsafe {
+        Bound::from_owned_ptr_or_err(py, new(subtype.as_type_ptr(), args.as_ptr(), std::ptr::null_mut()))
+    }
+    .map(Bound::unbind)
 }
 
 /// The name `set_`'s dtype-mismatch message uses -- **a fourth spelling of the
@@ -3393,21 +3459,17 @@ impl PyTensorBase {
         }
     }
 
-    /// `tensor.untyped_storage()` -- **a snapshot, where upstream lends.**
+    /// `tensor.untyped_storage()` -- **the tensor's own bytes, to read only.**
     ///
     /// `torch/_tensor.py:311 _typed_storage` calls this on every tensor of
     /// every `torch.save`, and `torch/serialization.py`'s `persistent_id`
     /// turns what comes back into one `data/N` record. It is the mirror of
     /// `set_`, which is the *load* side's one non-aliasing point (see its
     /// docstring): upstream hands out the storage a tensor is a view of, and
-    /// this hands out a copy of it, because candle owns its buffer and has no
-    /// way to lend it as a `StorageBase`.
+    /// this hands out a window onto the same memory that refuses to be written
+    /// through. It was a copy until #586, and the names still say snapshot.
     ///
-    /// Copying is safe *here* in a way it is not on the load side, and the
-    /// asymmetry is worth naming since docs/models/CKPT.md §4 spent a section on the
-    /// other direction. Saving reads and never writes, so a snapshot taken
-    /// while the tensor is alive has exactly the bytes the tensor has. What a
-    /// copy cannot carry by itself is *identity* -- and identity is load
+    /// What such a handle cannot carry by itself is *identity* -- and identity is load
     /// bearing here, because `torch.save` decides how many records to write by
     /// comparing storages. That is what `storage.rs::origin` is for: the
     /// snapshot is tagged with the address of the candle buffer it came from,
@@ -3466,16 +3528,38 @@ impl PyTensorBase {
             let WrapperStorage { id, nbytes } = *storage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             return crate::storage::functional(py, nbytes, id, device.clone());
         }
-        let (bytes, origin) = self.storage_snapshot("TensorBase.untyped_storage")?;
+        // A dense tensor off the CPU (Metal, CUDA) answers as a wrapper does:
+        // a handle with its storage's identity, its layout's extent as
+        // `nbytes()`, its device, and byte doors that refuse. Dynamo's fake
+        // tensor conversion asks for exactly that (an aliasing memo key, never
+        // the bytes), and refusing it made every capture on `mps` fail
+        // (#536: `torchnative.compile` of a model on `mps`). The bytes of a
+        // device tensor are read by `.cpu()`, as upstream.
+        if let Repr::Dense(t) = &self.inner {
+            if !t.device().is_cpu() {
+                let layout = t.layout();
+                let extent = if layout.shape().elem_count() == 0 {
+                    0
+                } else {
+                    layout.start_offset()
+                        + layout
+                            .dims()
+                            .iter()
+                            .zip(layout.stride())
+                            .map(|(&n, &st)| (n - 1) * st)
+                            .sum::<usize>()
+                        + 1
+                };
+                let nbytes = extent * t.dtype().size_in_bytes();
+                let id = crate::storage::storage_identity(t);
+                return crate::storage::functional(py, nbytes, id, self.device_label());
+            }
+        }
+        let (address, nbytes, origin) = self.storage_snapshot("TensorBase.untyped_storage")?;
         // Where the bytes live, and the tensor that keeps them there
         // (`storage.rs`, `PyStorageBase::lent`).
-        let tensor = self.tensor()?;
-        let lent = {
-            let (guard, _) = tensor.storage_and_layout();
-            cpu_bytes_address(&guard)
-        }
-        .map(|address| (address, tensor.clone()));
-        crate::storage::snapshot(py, bytes, origin, lent)
+        let tensor = self.tensor()?.clone();
+        crate::storage::snapshot(py, nbytes, origin, address.map(|address| (address, tensor)))
     }
 
     /// `tensor.storage_offset()` -- the first element of this view inside its
@@ -4163,6 +4247,55 @@ impl PyTensorBase {
     #[getter]
     fn requires_grad(&self) -> bool {
         self.requires_grad_flag() || self.has_from_op()
+    }
+
+    /// `TENSOR_MATCH`'s whole comparison in one call (issue #505): `True` when
+    /// this is a dense strided tensor whose dtype, device, `requires_grad`,
+    /// sizes and strides are the ones given (`None` in a size or stride matches
+    /// anything). Dynamo's guard asked for each of them through its own Python
+    /// attribute, about a dozen calls a tensor and 366 tensors a decode step.
+    ///
+    /// **`False` is not a verdict.** It means "not established here": another
+    /// representation, another layout, or a real mismatch. The caller then
+    /// runs the attribute-by-attribute comparison, which is the one that
+    /// decides and the one that words the failure.
+    pub(crate) fn _guard_same(
+        &self,
+        py: Python<'_>,
+        dtype: &Bound<'_, PyAny>,
+        device: &Bound<'_, PyAny>,
+        requires_grad: bool,
+        sizes: &Bound<'_, PyTuple>,
+        strides: &Bound<'_, PyTuple>,
+    ) -> PyResult<bool> {
+        let Repr::Dense(tensor) = &self.inner else {
+            return Ok(false);
+        };
+        if self._layout_name() != "strided"
+            || self.requires_grad() != requires_grad
+            || !crate::dtype::interned(py, self.tag)?.bind(py).is(dtype)
+        {
+            return Ok(false);
+        }
+        let Ok(wanted) = device.cast::<PyDevice>() else {
+            return Ok(false);
+        };
+        let (wanted, mine) = (wanted.borrow(), PyDevice::from_candle(tensor.device()));
+        if wanted.kind != mine.kind || wanted.index != mine.index {
+            return Ok(false);
+        }
+        let same = |have: &[usize], want: &Bound<'_, PyTuple>| -> PyResult<bool> {
+            if have.len() != want.len() {
+                return Ok(false);
+            }
+            for (have, want) in have.iter().zip(want.iter()) {
+                if !want.is_none() && want.extract::<usize>().ok() != Some(*have) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        Ok(same(tensor.dims(), sizes)? && same(tensor.layout().stride(), strides)?)
     }
 
     /// `t.requires_grad = True`, and the one rule the flag has.

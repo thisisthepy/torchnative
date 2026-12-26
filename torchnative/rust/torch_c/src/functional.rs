@@ -84,6 +84,7 @@ pub(crate) fn any_live() -> bool {
 const TLS_INCLUDED: u8 = 1;
 const TLS_EXCLUDED: u8 = 2;
 const TLS_REAPPLY: u8 = 4;
+const TLS_PRE_DISPATCH: u8 = 8;
 
 thread_local! {
     /// `Functionalize` in the TLS include set, in the exclude set, and
@@ -91,6 +92,12 @@ thread_local! {
     /// (`_shim_functionalize_tls`). Python's `threading.local` and this are
     /// both per OS thread, so the two agree on every thread.
     static TLS: Cell<u8> = const { Cell::new(0) };
+    /// How many dispatch modes this thread's stack holds, mirrored from
+    /// `bootstrap.py::_install_mode_stack` by the functions that change it.
+    static MODES: Cell<usize> = const { Cell::new(0) };
+    /// How many mode handlers are running on this thread. Each has taken its
+    /// own mode off the stack for the length of the call, and is still in it.
+    static HANDLING: Cell<usize> = const { Cell::new(0) };
     /// Depth of upstream's `AutoDispatchBelowADInplaceOrView` around the inner
     /// call of a kernel entered through the door: the outer call recorded the
     /// view (`tensor::note_view` on the wrapper), so the inner value is not an
@@ -114,6 +121,12 @@ impl Tls {
     fn reapply_views(self) -> bool {
         self.0 & TLS_REAPPLY != 0
     }
+    /// A mode is on `torch/_ops.py`'s pre-dispatch stack, and this thread put
+    /// it there: that module keeps one stack for the process and writes
+    /// `PreDispatch` into the include set of the thread it pushes on.
+    pub(crate) fn pre_dispatch(self) -> bool {
+        self.0 & TLS_PRE_DISPATCH != 0
+    }
     /// Upstream's key computation for a dispatch with no functional argument:
     /// `(tensor keys | included) - excluded`.
     pub(crate) fn active(self) -> bool {
@@ -129,8 +142,11 @@ pub(crate) fn tls() -> Tls {
 /// `bootstrap.py`'s `_TLS` setters call this whenever the include set, the
 /// exclude set or `reapply_views` changes.
 #[pyfunction]
-fn _shim_functionalize_tls(included: bool, excluded: bool, reapply_views: bool) {
+fn _shim_functionalize_tls(included: bool, excluded: bool, reapply_views: bool, pre_dispatch: bool) {
     let mut bits = 0;
+    if pre_dispatch {
+        bits |= TLS_PRE_DISPATCH;
+    }
     if included {
         bits |= TLS_INCLUDED;
     }
@@ -141,6 +157,35 @@ fn _shim_functionalize_tls(included: bool, excluded: bool, reapply_views: bool) 
         bits |= TLS_REAPPLY;
     }
     TLS.with(|c| c.set(bits));
+}
+
+/// `bootstrap.py`'s mode stack calls this with its length whenever it changes.
+#[pyfunction]
+fn _shim_dispatch_modes_tls(depth: usize) {
+    MODES.with(|c| c.set(depth));
+}
+
+/// Is a dispatch mode active on *this* thread? Another thread's modes are not
+/// this one's, as upstream's `TorchDispatchModeTLS` has it (#586).
+#[inline]
+pub(crate) fn modes_active() -> bool {
+    MODES.with(Cell::get) > 0 || HANDLING.with(Cell::get) > 0 || tls().pre_dispatch()
+}
+
+/// Held while a mode's handler runs (`aten.rs::dispatch_through_mode`).
+pub(crate) struct Handling;
+
+impl Handling {
+    pub(crate) fn begin() -> Self {
+        HANDLING.with(|c| c.set(c.get() + 1));
+        Handling
+    }
+}
+
+impl Drop for Handling {
+    fn drop(&mut self) {
+        HANDLING.with(|c| c.set(c.get() - 1));
+    }
 }
 
 /// Read by `tensor::note_view`: inside the inner call of a door-entered
@@ -1225,6 +1270,12 @@ fn metadata_answer(
     }
 }
 
+/// Is one of these arguments a functional tensor? One relaxed load while no
+/// wrapper is alive in the process.
+pub(crate) fn reaches(args: &Bound<'_, PyTuple>, kwargs: Option<&Bound<'_, PyDict>>) -> bool {
+    any_live() && has_functional(args, kwargs)
+}
+
 /// The Functionalize kernel. `Ok(None)` means it does not apply (no
 /// functional argument and Functionalize not TLS-active, at the door): the
 /// door goes on to the modes and kernels as before.
@@ -1236,7 +1287,7 @@ pub(crate) fn functionalize(
     entry: Entry,
 ) -> PyResult<Option<Py<PyAny>>> {
     let tls = tls();
-    let any_functional = any_live() && has_functional(args, kwargs);
+    let any_functional = reaches(args, kwargs);
     if entry == Entry::Door {
         if !any_functional && !tls.active() {
             return Ok(None);
@@ -1657,6 +1708,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_shim_functional_unsafe_set, m)?)?;
     m.add_function(wrap_pyfunction!(_shim_functional_view_steps, m)?)?;
     m.add_function(wrap_pyfunction!(_shim_functionalize_tls, m)?)?;
+    m.add_function(wrap_pyfunction!(_shim_dispatch_modes_tls, m)?)?;
     m.add_function(wrap_pyfunction!(_shim_functionalize_counters, m)?)?;
     m.add_function(wrap_pyfunction!(_shim_set_functionalize_hooks, m)?)?;
     m.add_function(wrap_pyfunction!(_shim_functionalize_op_dk, m)?)?;

@@ -32,6 +32,9 @@ use pyo3::types::PyModule;
 
 mod aten;
 mod capture;
+mod guard_plan;
+mod guard_settle;
+mod guard_watch;
 mod contract;
 mod device;
 mod dtype;
@@ -42,6 +45,7 @@ mod et_pte;
 mod et_serialize;
 mod flash;
 mod functional;
+mod fx;
 mod info;
 mod layout;
 mod libcxx_sort;
@@ -51,8 +55,13 @@ mod quant;
 mod reduced;
 mod rng;
 #[cfg(target_vendor = "apple")]
+mod fused_metal;
+#[cfg(target_vendor = "apple")]
 mod sdpa_metal;
 mod sdpa_decode;
+mod host_alloc;
+mod host_rows;
+mod decoder_layer;
 mod skinny_gemm;
 mod extremum_index;
 mod storage;
@@ -759,12 +768,16 @@ fn _C(m: &Bound<'_, PyModule>) -> PyResult<()> {
     et_serialize::register(m)?;
     skinny_gemm::register(m)?;
     sdpa_decode::register(m)?;
+    host_rows::register(m)?;
     extremum_index::register(m)?;
     m.add_function(wrap_pyfunction!(_tensor_from_flat, m)?)?;
     m.add_function(wrap_pyfunction!(_tensor_new_from_data, m)?)?;
     m.add_function(wrap_pyfunction!(_frombuffer, m)?)?;
     m.add_function(wrap_pyfunction!(_asarray, m)?)?;
     m.add_function(wrap_pyfunction!(_shim_target, m)?)?;
+    m.add_function(wrap_pyfunction!(fx::_fx_map_aggregate, m)?)?;
+    m.add_function(wrap_pyfunction!(fx::_fx_map_arg, m)?)?;
+    m.add_function(wrap_pyfunction!(fx::_fx_set_node_base, m)?)?;
     m.add_function(wrap_pyfunction!(_shim_sdpa_reference, m)?)?;
     run_bootstrap(m)?;
     Ok(())

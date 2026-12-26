@@ -308,6 +308,21 @@ mod enabled {
         }
     }
 
+    /// `torch._C._et_flatc_binary_to_json(schema_text, data, schema_name="schema.fbs") -> str`
+    /// (issue #21): the JSON `flatc --json --defaults-json --strict-json
+    /// --raw-binary` writes for a flatbuffer of the schema's root type, which
+    /// is exir's `_flatc_decompile`, computed in process. The Qualcomm back
+    /// end reads its compile options back this way
+    /// (`qc_schema_serialize.flatbuffer_to_option`). The bytes are verified
+    /// against the schema first; a buffer that is not one raises
+    /// `torch._C.EtFlatcError`.
+    #[pyfunction]
+    #[pyo3(name = "_et_flatc_binary_to_json", signature = (schema_text, data, schema_name = "schema.fbs"))]
+    fn et_flatc_binary_to_json(py: Python<'_>, schema_text: &str, data: &[u8], schema_name: &str) -> PyResult<String> {
+        let (schema, bytes, sn) = (schema_text.to_owned(), data.to_vec(), schema_name.to_owned());
+        py.detach(move || rt::flatc_binary_to_json(&schema, &bytes, &sn)).map_err(|e| runtime_err(py, e))
+    }
+
     /// `torch._C._et_serialize_xnnpack(xnnpack_graph, constant_data) -> bytes`
     /// (issue #423, step R5-S1; owner 2026-11-21, "Rust로 재구현"): what
     /// `backends/xnnpack/serialization/xnnpack_graph_serialize.py::serialize_xnnpack_binary`
@@ -347,6 +362,58 @@ mod enabled {
     #[pyo3(name = "_et_load")]
     fn et_load(py: Python<'_>, buf: &[u8]) -> PyResult<PyEtProgram> {
         let loaded = py.detach(|| rt::Program::load(buf));
+        loaded.map(|inner| PyEtProgram { inner }).map_err(|e| runtime_err(py, e))
+    }
+
+    /// `torch._C._et_serialize_pte_load(...)`, `_et_serialize_pte`'s
+    /// arguments (issue #443): serialises the program straight into the
+    /// aligned buffer the loaded program owns and loads it there, so the
+    /// program is never a Python `bytes` and never copied. The bytes are
+    /// `_et_serialize_pte`'s; the load is `_et_load`'s, with the same
+    /// verification and the same errors. `release_loaded_data=True` gives
+    /// the delegates' weights back to the system once they are packed
+    /// (`executorch_rt::Program::load_owned`); `EtProgram.released_bytes`
+    /// counts them, and a second `load_method` of a method is then refused.
+    /// `consume_named_buffers=True` calls `release()` on each named buffer
+    /// that is not a `bytes` (`et_serialize.TensorBytes`) as soon as it is
+    /// copied into the program; the caller's named-data store is spent.
+    #[pyfunction]
+    #[pyo3(name = "_et_serialize_pte_load", signature = (program, mutable_data = None, named_buffers = None, named_entries = None, *, extract_delegate_segments = false, segment_alignment = 128, constant_tensor_alignment = None, delegate_alignment = None, release_loaded_data = false, consume_named_buffers = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn et_serialize_pte_load(
+        py: Python<'_>,
+        program: &Bound<'_, PyAny>,
+        mutable_data: Option<Vec<Bound<'_, PyAny>>>,
+        named_buffers: Option<Vec<Bound<'_, PyAny>>>,
+        named_entries: Option<Vec<(String, usize, Option<usize>)>>,
+        extract_delegate_segments: bool,
+        segment_alignment: i64,
+        constant_tensor_alignment: Option<i64>,
+        delegate_alignment: Option<i64>,
+        release_loaded_data: bool,
+        consume_named_buffers: bool,
+    ) -> PyResult<PyEtProgram> {
+        let args = crate::et_serialize::PteArgs {
+            program: program.clone(),
+            mutable_data,
+            named_buffers,
+            named_entries,
+            extract_delegate_segments,
+            segment_alignment,
+            constant_tensor_alignment,
+            delegate_alignment,
+        };
+        let bytes = crate::et_serialize::with_pte_image(args, consume_named_buffers, |image, copied| {
+            let mut bytes = rt::ProgramBytes::zeroed(image.len()).ok_or_else(|| {
+                pyo3::exceptions::PyMemoryError::new_err(format!(
+                    "cannot allocate {} bytes for the program",
+                    image.len()
+                ))
+            })?;
+            image.write_to_with(bytes.as_mut_slice(), copied);
+            Ok(bytes)
+        })?;
+        let loaded = py.detach(move || rt::Program::load_owned(bytes, release_loaded_data));
         loaded.map(|inner| PyEtProgram { inner }).map_err(|e| runtime_err(py, e))
     }
 
@@ -414,6 +481,14 @@ mod enabled {
         #[getter]
         fn nbytes(&self) -> usize {
             self.inner.nbytes()
+        }
+
+        /// Bytes of the program given back to the system after its delegates
+        /// packed them (issue #443); 0 unless loaded with
+        /// `release_loaded_data=True`.
+        #[getter]
+        fn released_bytes(&self) -> usize {
+            self.inner.released_bytes()
         }
 
         fn __repr__(&self) -> String {
@@ -683,7 +758,9 @@ mod enabled {
         m.add_function(wrap_pyfunction!(et_registered_kernels, m)?)?;
         m.add_function(wrap_pyfunction!(et_registered_backends, m)?)?;
         m.add_function(wrap_pyfunction!(et_load, m)?)?;
+        m.add_function(wrap_pyfunction!(et_serialize_pte_load, m)?)?;
         m.add_function(wrap_pyfunction!(et_flatc_json_to_binary, m)?)?;
+        m.add_function(wrap_pyfunction!(et_flatc_binary_to_json, m)?)?;
         m.add_function(wrap_pyfunction!(et_serialize_xnnpack, m)?)?;
         Ok(())
     }

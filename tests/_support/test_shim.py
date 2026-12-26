@@ -18764,7 +18764,7 @@ def test_quantise_refuses_the_call_that_would_have_done_nothing():
 #
 #   1. The claim itself, measured. Three subprocesses load the same 68 MB
 #      checkpoint -- dense, dense-then-`quantize_`, and through the plugin --
-#      and report `ru_maxrss`. A regression that turned the plugin back into a
+#      and report their peak memory (`peak_mb`). A regression that turned the plugin back into a
 #      post-hoc swap would leave the third number sitting on the second.
 #      Separate processes because `ru_maxrss` is a high-water mark, so two
 #      loads in one process would both report the larger.
@@ -18818,8 +18818,21 @@ def peak_mb():
         for line in open("/proc/self/status"):
             if line.startswith("VmHWM:"):
                 return int(line.split()[1]) / 1024.0
+    if sys.platform == "darwin":
+        # The memory the process is charged with, not what is resident: a mapped
+        # checkpoint (#579) is resident in all three loads, and its clean pages
+        # are the system's to drop. Measured alone, post-hoc minus plugin was
+        # 59 MB resident and 59 charged before #579, 37 and 61 after it.
+        import ctypes
+
+        class Usage(ctypes.Structure):  # rusage_info_v4: a uuid, then 35 counters
+            _fields_ = [("uuid", ctypes.c_uint8 * 16), ("counters", ctypes.c_uint64 * 35)]
+
+        usage = Usage()
+        assert ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 4, ctypes.byref(usage)) == 0
+        return usage.counters[28] / (1024.0 * 1024.0)  # ri_lifetime_max_phys_footprint
     r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return r / (1024.0 * 1024.0) if sys.platform == "darwin" else r / 1024.0
+    return r / 1024.0
 
 
 if MODE == "inert":
@@ -18927,12 +18940,12 @@ if MODE == "refuse":
         out["q4_k"] = "ACCEPTED"
     except ValueError as exc:
         out["q4_k"] = str(exc)
-    # Asking for the tied head: there is no tensor for it in the checkpoint.
-    try:
-        load(CKPT_TIED, quantization_config=TorchnativeConfig("q8_0", modules_to_not_convert=[]))
-        out["tied"] = "ACCEPTED"
-    except ValueError as exc:
-        out["tied"] = str(exc)
+    # Asking for the tied head: the checkpoint has the table's tensor only, and
+    # both read the blocks made of it (#584; refused before).
+    t = load(CKPT_TIED, quantization_config=TorchnativeConfig("q8_0", modules_to_not_convert=[]))
+    out["tied_one_table"] = t.lm_head.qweight is t.get_input_embeddings().qweight
+    out["tied_dense_left"] = [n for n, p in t.named_parameters() if p.shape == t.lm_head.qweight.shape]
+    del t
     try:
         TorchnativeConfig("q9_9")
         out["bad_format"] = "ACCEPTED"
@@ -19200,10 +19213,10 @@ def test_the_quantizer_plugin_and_quantize_produce_the_same_model():
 
 
 def test_the_quantizer_plugin_refuses_the_combinations_that_cannot_work():
-    """A format that fits nothing, and a head that has no tensor to quantise.
+    """A format that fits nothing; and a tied head, which works since #584.
 
-    Both refusals are the shape docs/graph/QUANT2.md §5.2 and §5.4 describe, and
-    both fire on SmolLM2-135M, which is 576 wide and ties its head. The
+    The refusal is the shape docs/graph/QUANT2.md §5.2 describes, and it fires
+    on SmolLM2-135M, which is 576 wide. The
     difference from `quantize_` is deliberate and is about the channel:
     `quantize_` returns a report that groups skips by reason, so a caller who
     reads it sees the wall. `from_pretrained` returns a model and nothing
@@ -19219,9 +19232,7 @@ def test_the_quantizer_plugin_refuses_the_combinations_that_cannot_work():
     assert "not a multiple of 256" in r["q4_k"], r["q4_k"]
     assert "modules_to_not_convert" in r["q4_k"], r["q4_k"]
 
-    assert r["tied"] != "ACCEPTED", "a tied lm_head was accepted with no tensor to quantise"
-    assert "tied" in r["tied"] and "lm_head" in r["tied"], r["tied"]
-    assert "quantize_" in r["tied"], "the refusal should name the way round it"
+    assert r["tied_one_table"] and not r["tied_dense_left"], r
 
     assert r["bad_format"] != "ACCEPTED"
     assert "unknown quantisation format" in r["bad_format"], r["bad_format"]
@@ -26786,7 +26797,7 @@ def test_mps_is_refused_by_name_where_it_is_not_compiled_in():
 
 _MPS_READBACK_MARKERS = re.compile(r"\.to_vec[0-3]|\.to_scalar|\.to_cpu\(")
 
-# Six helpers that move a dispatched tensor's bytes to the host.
+# Seven helpers that move a dispatched tensor's bytes to the host.
 #
 # **This is no longer what the derivation follows** -- it follows the call
 # graph (`_ops_that_reach_the_host`), because a fixed set of names could only
@@ -26794,9 +26805,10 @@ _MPS_READBACK_MARKERS = re.compile(r"\.to_vec[0-3]|\.to_scalar|\.to_cpu\(")
 # cells were sitting in the ones nobody had. It is kept because
 # `test_mpsattn.py` and `test_mpsfwd.py` use it as a *named* spot-check on the
 # four kernels they moved onto the device: a readback reappearing in one of
-# those by any of these six names is worth a message that says which name.
+# those by any of these names is worth a message that says which name.
 _MPS_READBACK_HELPERS = (
     "read_flat",
+    "read_stored",  # `read_flat` without the widening, for `sort`, `topk` and `scatter` (#505)
     "side_from_tensor",
     "mask_to_indices",
     "nan_along_dim",
@@ -26808,6 +26820,11 @@ _MPS_READBACK_HELPERS = (
 # with the reason. Kept as data rather than as a filter in the scan so that the
 # scan cannot quietly grow an excuse: adding a name here is a visible edit.
 _MPS_READBACK_EXEMPT = {
+    "rms_norm_rows": "the host branch of the replay's fused RMSNorm; its only "
+                     "caller, `rms_norm_f32_fused`, returns before it unless "
+                     "both operands are on the CPU (Metal takes "
+                     "`fused_metal::rms_norm`, any other device is refused), so "
+                     "its `to_vec1` calls read host tensors only (#505).",
     "host_step": "narrows a host constant built by `host_const` / `host_full`; "
                  "its condition requires the tensor to be on the CPU, so the "
                  "`to_vec1` reads a Python scalar's own f64, never device "
@@ -27260,7 +27277,7 @@ def test_every_host_readback_in_aten_is_classified():
 
     So this asserts the stronger thing: every function in `aten.rs` that moves
     device bytes to the host is one of three known kinds -- a kernel already
-    refused, one of the six readback helpers, or a named exemption with a
+    refused, one of the readback helpers, or a named exemption with a
     reason. A new one is none of those and fails here, which forces it to be
     classified by a person before the suite goes green.
     """
@@ -29725,16 +29742,25 @@ def f(x):
     return x * 2 + 1
 
 
+# `torch.compile` is torchnative's engine (#505): it never installs a frame
+# hook, so it compiles while the guard below still refuses. The back end
+# counts its calls, because a right answer alone is what an eager run gives too.
+graphs = []
+
+
+def backend(gm, example_inputs):
+    graphs.append(1)
+    return gm.forward
+
+
 try:
-    torch.compile(f)(torch.ones(3))
-    out["compile"] = "RETURNED -- no exception"
+    out["compile"] = torch.compile(f, backend=backend)(torch.ones(3)).tolist()
+    out["graphs"] = len(graphs)
 except Exception as exc:
     out["compile"] = type(exc).__name__ + ": " + str(exc)
 
-# The guard itself, reached directly. `torch.compile` still dies earlier on
-# unrelated missing symbols, so asserting only the user-facing path would not
-# test this guard at all -- and it is the guard that stops a future stub from
-# turning compilation into a silent eager fallback.
+# The guard itself, reached directly: it is what stops a future stub from
+# turning upstream's own frame-hook path into a silent eager fallback.
 try:
     torch._C._dynamo.eval_frame.set_eval_frame(lambda *a, **k: None)
     out["install"] = "RETURNED -- no exception"
@@ -29763,11 +29789,10 @@ print(json.dumps(out))
 """
 
 
-def test_torch_compile_refuses_by_name_without_breaking_transformers():
-    """docs/graph/COMPILE.md's §5.1 refusal, and the carve-out that keeps it usable.
+def test_the_frame_hook_refuses_by_name_without_breaking_transformers_or_torch_compile():
+    """docs/graph/COMPILE.md's §5.1 refusal, and the carve-outs that keep it usable.
 
-    Two assertions, and the second is the one that matters. `torch.compile`
-    refusing is easy; refusing *only* when something tries to install a hook is
+    The frame hook refusing is easy; refusing *only* when something tries to install a hook is
     the part a later tightening could silently break, because `callback is
     None` is the uninstall spelling `torch/_dynamo/__init__.py` uses on an
     ordinary `import transformers`. Without the import assertion, the guard
@@ -29800,13 +29825,12 @@ def test_torch_compile_refuses_by_name_without_breaking_transformers():
     assert "abi3" in r["install"], r["install"]
     assert "torch.export" in r["install"], r["install"]
 
-    # And the user-facing path, which today still stops earlier on unrelated
-    # missing symbols. Asserted only as "raises", because pinning *which*
-    # symbol would make this test a tripwire on unrelated stubbing work. What
-    # matters is that it does not silently return a compiled-looking function:
-    # docs/graph/COMPILE.md measured that outcome with five stubs in place, and the
-    # guard above is why it can no longer happen.
-    assert r["compile"] != "RETURNED -- no exception", r["compile"]
+    # And the user-facing path (#505): `torch.compile` is answered by
+    # torchnative's engine, which needs no hook. What matters is still that it
+    # does not silently return a compiled-looking function, so the back end
+    # must have been handed a graph, not only the right numbers returned.
+    assert r["compile"] == [3.0, 3.0, 3.0], r["compile"]
+    assert r["graphs"] == 1, r
 
     assert r["uninstall"] == "ok", r["uninstall"]
     assert r["transformers"] == "ok", r["transformers"]

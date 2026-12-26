@@ -562,6 +562,16 @@ def run_dict_relational_clone_tests():
     assert r_nta.check({"t1": t1, "t2": t1}) is False
     # Verify state reset
     assert r_nta.check({"t1": t1, "t2": t2}) is True
+    # The reset follows the guards that took state, not a walk of the tree (issue #505):
+    # a clone shares the guard objects and resets them after its own evaluation, the
+    # verbose path resets too, and a failed evaluation leaves nothing behind.
+    c_nta = r_nta.clone_manager(lambda m: True)
+    assert c_nta.check({"t1": t1, "t2": t2}) is True
+    assert c_nta.check({"t1": t1, "t2": t2}) is True
+    assert r_nta.check({"t1": t1, "t2": t2}) is True
+    assert r_nta.check_verbose({"t1": t1, "t2": t2}).result is True
+    assert r_nta.check_verbose({"t1": t1, "t2": t1}).result is False
+    assert r_nta.check_verbose({"t1": t1, "t2": t2}).result is True
 
     # 4. install_storage_overlapping_guard and compute_overlapping_tensors
     base_t = torch.randn(10)
@@ -621,6 +631,252 @@ def run_dict_relational_clone_tests():
     )
     assert r_kw.check({"param": 123}) is True
     assert r_kw.check({"param": 999}) is False
+
+
+def run_tensor_fast_tests():
+    # `TensorBase._guard_same` (issue #505): one call for what TENSOR_MATCH compares.
+    t = torch.randn(2, 3)
+    sizes, strides = tuple(t.size()), tuple(t.stride())
+    cpu = t.device
+    assert t._guard_same(torch.float32, cpu, False, sizes, strides) is True
+    assert t._guard_same(torch.float32, cpu, False, (None, 3), (None, None)) is True
+    assert t._guard_same(torch.float64, cpu, False, sizes, strides) is False
+    assert t._guard_same(torch.float32, cpu, True, sizes, strides) is False
+    assert t._guard_same(torch.float32, cpu, False, (2, 4), strides) is False
+    assert t._guard_same(torch.float32, cpu, False, (2, 3, 1), strides) is False
+    assert t._guard_same(torch.float32, cpu, False, sizes, (1, 2)) is False
+    assert t._guard_same(torch.float32, "cpu", False, sizes, strides) is False  # not a device: not established
+    assert t._guard_same(torch.float32, torch.device("meta"), False, sizes, strides) is False
+    assert t.t()._guard_same(torch.float32, cpu, False, (3, 2), (1, 3)) is True
+    assert t.t()._guard_same(torch.float32, cpu, False, (3, 2), (2, 1)) is False
+
+    # The guard arms the one call, and with it disarmed gives the same verdict on every case.
+    r = gm.RootGuardManager()
+    r.add_tensor_match_guard(t, [2, 3], list(t.stride()), "x", ["tensor match"], None, type(t), None)
+    (guard,) = r.get_leaf_guards()
+    assert r.check(t) is True
+    assert guard._fast is not None and guard._fast is not gm._UNSET, "the one-call comparison was not armed"
+    cases = [t, torch.randn(2, 3), t.to(torch.float64), t.clone().requires_grad_(True), t.unsqueeze(0),
+             torch.randn(2, 4), torch.randn(3, 2).t(), torch.nn.Parameter(torch.randn(2, 3)), 5, None]
+    fast = [r.check(c) for c in cases]
+    guard._fast = None
+    slow = [r.check(c) for c in cases]
+    assert fast == slow, (fast, slow)
+    assert fast[:2] == [True, True] and not any(fast[2:]), fast
+
+    # A size left dynamic stays a wildcard through the one call.
+    r2 = gm.RootGuardManager()
+    r2.add_tensor_match_guard(t, [None, 3], [None, 1], "y", ["tensor match"], None, type(t), None)
+    assert r2.check(torch.randn(5, 3)) is True
+    assert r2.check(torch.randn(5, 4)) is False
+
+    print(json.dumps({"status": "ok"}))
+
+
+def _dg_module():
+    import torchnative._dynamo_guards as _dg
+    return _dg
+
+
+if os.environ.get("TN_GUARD_PLAN_AFTER"):
+    # Every root flattens its tree from its first evaluation on, so the targets
+    # above run their assertions through `torch._C._GuardPlan` (issue #505).
+    _dg_module()._PLAN_AFTER = int(os.environ["TN_GUARD_PLAN_AFTER"])
+
+
+def run_plan_tests():
+    # `torch._C._GuardPlan` (issue #505): the tree in one walk. It may only say
+    # "holds"; a miss falls back to the Python walk, which decides and counts.
+    dg = _dg_module()
+    GM = gm.GuardManagerType.GUARD_MANAGER
+    DGM = gm.GuardManagerType.DICT_GUARD_MANAGER
+    assert hasattr(torch._C, "_GuardPlan"), "this shim has no _GuardPlan"
+
+    class Box:
+        def go(self, n=5):
+            return 1
+
+    class LongDict(dict):
+        def __len__(self):
+            return 9
+
+    def closed(value):
+        return lambda: value
+
+    class Sized:
+        size = 4
+
+    class OtherSize:
+        size = 5
+
+    def other_default(self, n=6):
+        return 1
+
+    other_default.__code__ = Box.go.__code__
+
+    def build():
+        root = gm.RootGuardManager()
+        root.add_type_match_guard(id(dict), ["type(L) is dict"], None)
+        m_x = root.dict_getitem_manager("x", "L['x']", None, GM)
+        t = torch.randn(2, 3)
+        m_x.add_tensor_match_guard(t, [2, 3], list(t.stride()), "x", ["tensor match"], None, type(t), None)
+        m_n = root.dict_getitem_manager("n", "L['n']", None, GM)
+        m_n.add_equals_match_guard(7, ["L['n'] == 7"], None)
+        m_b = root.dict_getitem_manager("b", "L['b']", None, GM)
+        m_b.add_type_match_guard(id(Box), ["type(L['b']) is Box"], None)
+        m_bd = m_b.get_generic_dict_manager("L['b'].__dict__", {}, GM)
+        m_bd.add_dict_contains_guard(True, "flag", ["'flag' in b.__dict__"], None)
+        m_f = m_bd.dict_getitem_manager("flag", "L['b'].flag", None, GM)
+        m_f.add_true_match_guard(["b.flag is True"], None)
+        m_none = root.dict_getitem_manager("none", "L['none']", None, GM)
+        m_none.add_none_match_guard(["L['none'] is None"], None)
+        m_d = root.dict_getitem_manager("d", "L['d']", {"alpha": 10, "beta": 20}, DGM)
+        m_d.get_key_manager(0, "d.keys()[0]", "alpha", GM).add_equals_match_guard("alpha", [], None)
+        m_d.get_value_manager(1, "d['beta']", 20, GM).add_equals_match_guard(20, [], None)
+        m_t1 = root.dict_getitem_manager("t1", "L['t1']", None, GM)
+        m_t2 = root.dict_getitem_manager("t2", "L['t2']", None, GM)
+        gm.install_no_tensor_aliasing_guard([m_t1, m_t2], ["t1", "t2"], ["no alias"], None)
+        m_len = root.dict_getitem_manager("seq", "L['seq']", None, GM)
+        m_len.add_length_check_guard(2, ["len(L['seq']) == 2"], None)
+        m_len.add_lambda_guard(lambda v: v[0] == 1, ["L['seq'][0] == 1"], None)  # a leaf the plan hands back to Python
+        m_len.list_getitem_manager(1, "L['seq'][1]", None, GM).add_equals_match_guard(2, [], None)
+        m_tup = root.dict_getitem_manager("tup", "L['tup']", None, GM)
+        m_tup.tuple_getitem_manager(1, "L['tup'][1]", None, GM).add_equals_match_guard("b", [], None)
+        for name in ("fn", "method"):   # a function's code, and the function's behind a bound method
+            m_fn = root.dict_getitem_manager(name, f"L['{name}']", None, GM)
+            m_fn.code_manager(f"L['{name}'].__code__", None, GM).add_id_match_guard(id(Box.go.__code__), [], None)
+        for name in ("fn", "method"):
+            m_fn = root.framelocals_manager((name, 0), f"L['{name}']", None, GM)
+            m_def = m_fn.func_defaults_manager(f"L['{name}'].__defaults__", None, GM)
+            m_def.add_length_check_guard(1, [], None)
+            m_def.getitem_manager(0, f"L['{name}'].__defaults__[0]", None, GM).add_equals_match_guard(5, [], None)
+        m_cl = root.dict_getitem_manager("closed", "L['closed']", None, GM).closure_manager("c", None, GM)
+        m_cl.add_length_check_guard(1, [], None)
+        m_sub = root.dict_getitem_manager("sub", "L['sub']", None, GM)
+        m_sub.add_dict_length_check_guard(1, [], None)
+        m_td = root.dict_getitem_manager("cls", "L['cls']", None, GM).type_dict_manager("cls.__dict__", None, GM)
+        m_td.dict_getitem_manager("size", "cls.__dict__['size']", None, GM).add_equals_match_guard(4, [], None)
+        m_ty = m_b.type_manager("type(L['b'])", None, GM)
+        m_ty.add_id_match_guard(id(Box), [], None)
+        m_ty.type_mro_manager("type(L['b']).__mro__", None, GM).tuple_getitem_manager(
+            1, "type(L['b']).__mro__[1]", None, GM).add_id_match_guard(id(object), [], None)
+        return root
+
+    def frame(**changes):
+        box = Box()
+        box.flag = True
+        f = {"x": torch.randn(2, 3), "n": 7, "b": box, "none": None,
+             "d": {"alpha": 10, "beta": 20}, "t1": torch.randn(1), "t2": torch.randn(1), "seq": [1, 2],
+             "tup": ("a", "b"), "fn": Box.go, "method": box.go,
+             "closed": closed(1), "sub": LongDict(a=1), "cls": Sized}
+        f.update(changes)
+        return f
+
+    def cases():
+        shared = torch.randn(1)
+        unflagged = Box()
+        flag_false = Box()
+        flag_false.flag = False
+        return [
+            ("the frame it was built for", frame(), True),
+            ("another dtype", frame(x=torch.randn(2, 3).to(torch.float64)), False),
+            ("another size", frame(x=torch.randn(2, 4)), False),
+            ("not equal", frame(n=8), False),
+            ("an equal value that is another object", frame(n=int("7")), True),
+            ("a key the dictionary accessor misses", {k: v for k, v in frame().items() if k != "n"}, False),
+            ("an attribute missing from __dict__", frame(b=unflagged), False),
+            ("a flag that is not True", frame(b=flag_false), False),
+            ("not None", frame(none=0), False),
+            ("another key first in the guarded dictionary", frame(d={"gamma": 10, "beta": 20}), False),
+            ("another value second in the guarded dictionary", frame(d={"alpha": 10, "beta": 21}), False),
+            ("the guarded dictionary one longer", frame(d={"alpha": 10, "beta": 20, "c": 1}), False),
+            ("two names for one tensor", frame(t1=shared, t2=shared), False),
+            ("the Python-held leaf fails", frame(seq=[0, 2]), False),
+            ("the sequence one longer", frame(seq=[1, 2, 3]), False),
+            ("no length at all", frame(seq=3), False),
+            ("another default argument", frame(fn=other_default), False),
+            ("no closure", frame(closed=Box.go), False),
+            ("the dictionary one longer than recorded", frame(sub=LongDict(a=1, b=2)), False),
+            ("a list where the sized dictionary was", frame(sub=[1]), False),
+            ("another class with another attribute", frame(cls=OtherSize), False),
+            ("the first class again", frame(cls=Sized), True),
+            ("not a class", frame(cls=3), False),
+            ("another item second in the list", frame(seq=[1, 3]), False),
+            ("a tuple where the list was", frame(seq=(1, 2)), False),
+            ("another item second in the tuple", frame(tup=("a", "c")), False),
+            ("a tuple too short for the item", frame(tup=("a",)), False),
+            ("a list where the tuple was", frame(tup=["a", "b"]), False),
+            ("another function", frame(fn=lambda self: 1), False),
+            ("another bound method", frame(method="x".upper), False),
+            ("not a function", frame(fn=3), False),
+            ("not a dict at all", [1, 2], False),
+        ]
+
+    # The walk alone: no plan is ever built.
+    dg._PLAN_AFTER = 10 ** 9
+    walk_root = build()
+    walk = [(walk_root.check(v), walk_root.fail_count()) for _, v, _ in cases()]
+    assert walk_root.__dict__.get("_plan") is None
+
+    # The plan from the first evaluation on.
+    dg._PLAN_AFTER = 0
+    plan_root = build()
+    planned = [(plan_root.check(v), plan_root.fail_count()) for _, v, _ in cases()]
+    held = plan_root.__dict__.get("_plan")
+    assert held is not None and type(held[1]).__name__ == "_GuardPlan", "no plan was built"
+    assert len(held[1]) > 20, len(held[1])
+    # The accessors above are the plan's own: none is handed back to Python.
+    listed = []
+    dg._plan_ops(plan_root, listed, {})
+    assert {23, 24, 25, 26, 37, 38, 39, 40, 41} <= {op[0] for op in listed} and 29 not in {op[0] for op in listed}, listed
+    for (name, _, want), w, p in zip(cases(), walk, planned):
+        assert w[0] is want, (name, "the walk", w)
+        assert p == w, (name, "plan", p, "walk", w)  # the verdict and the failure count
+    # A class keeps its dictionary: what the plan remembers of it still sees an edit.
+    assert plan_root.check(frame()) is True
+    Sized.size = 5
+    assert plan_root.check(frame()) is False, "an edit of the class was not seen"
+    Sized.size = 4
+    # A relational guard the plan asked is met as new by the fallback walk, and by the next call.
+    assert plan_root.check(frame()) is True and plan_root.check(frame()) is True
+
+    # The plan answers by itself when it holds: the walk is not entered.
+    entered = []
+    original = dg.GuardManager._check
+    dg.GuardManager._check = lambda self, v: entered.append(1) or original(self, v)
+    try:
+        assert plan_root.check(frame()) is True
+        assert not entered, "the Python walk ran although the plan held"
+        assert plan_root.check(frame(n=8)) is False
+        assert entered, "a miss in the plan did not fall back to the Python walk"
+    finally:
+        dg.GuardManager._check = original
+
+    # A guard added later is seen: the plan is dropped with the tree edit.
+    dg._PLAN_AFTER = 1
+    late = build()
+    assert late.check(frame()) is True and late.check(frame()) is True
+    assert late.__dict__.get("_plan") is not None
+    late.dict_getitem_manager("n", "L['n']", None, GM).add_type_match_guard(id(str), ["type(n) is str"], None)
+    assert late.check(frame()) is False, "a guard added after the plan was built was not checked"
+
+    # By default a root passes `_PLAN_AFTER` evaluations in Python first.
+    dg._PLAN_AFTER = 3
+    slow = build()
+    for n in range(3):
+        assert slow.check(frame()) is True
+        assert slow.__dict__.get("_plan") is None, n
+    assert slow.check(frame()) is True and slow.__dict__.get("_plan") is not None
+
+    # An operation code the Rust side does not know is refused, not skipped.
+    try:
+        torch._C._GuardPlan([(99,)], 0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an unknown operation code was accepted")
+
+    print(json.dumps({"status": "ok"}))
 
 
 def run_type_dict_tests():
@@ -705,6 +961,10 @@ elif test_target == "dict_relational":
     run_dict_relational_clone_tests()
 elif test_target == "type_dict":
     run_type_dict_tests()
+elif test_target == "tensor_fast":
+    run_tensor_fast_tests()
+elif test_target == "plan":
+    run_plan_tests()
 else:
     raise ValueError(f"Unknown test target: {test_target}")
 
@@ -712,9 +972,12 @@ print(json.dumps({"status": "ok"}))
 """
 
 
-def _run_unit_subprocess(target):
+def _run_unit_subprocess(target, plan_after=None):
     vendor_dir = _find_vendor_dir()
     env = dict(os.environ)
+    env.pop("TN_GUARD_PLAN_AFTER", None)
+    if plan_after is not None:
+        env["TN_GUARD_PLAN_AFTER"] = str(plan_after)
     if _VENDOR_DIR != vendor_dir:
         env["PYTHONPATH"] = f"{_VENDOR_DIR}:{vendor_dir}"
     else:
@@ -768,8 +1031,27 @@ def test_a_type_dict_guard_passes_on_the_frame_it_was_built_from():
     _run_unit_subprocess("type_dict")
 
 
+def test_the_one_call_tensor_comparison_agrees_with_the_attribute_by_attribute_one():
+    """`TensorBase._guard_same` answers True only on a full match, and TENSOR_MATCH with and without it agree (#505)."""
+    _run_unit_subprocess("tensor_fast")
+
+
+def test_the_flattened_plan_agrees_with_the_walk_and_never_decides_a_failure():
+    """`torch._C._GuardPlan`: same verdicts and failure counts as the Python walk, dropped on a tree edit (#505)."""
+    _run_unit_subprocess("plan")
+
+
+def test_every_guard_kind_holds_its_assertions_through_the_plan():
+    """The leaf, accessor, dictionary and relational targets again, every root flattened from its first check (#505)."""
+    for target in ("leaf", "accessor", "dict_relational", "type_dict"):
+        _run_unit_subprocess(target, plan_after=0)
+
+
 def _main():
     tests = [
+        ("test_the_flattened_plan_agrees_with_the_walk_and_never_decides_a_failure", test_the_flattened_plan_agrees_with_the_walk_and_never_decides_a_failure),
+        ("test_every_guard_kind_holds_its_assertions_through_the_plan", test_every_guard_kind_holds_its_assertions_through_the_plan),
+        ("test_the_one_call_tensor_comparison_agrees_with_the_attribute_by_attribute_one", test_the_one_call_tensor_comparison_agrees_with_the_attribute_by_attribute_one),
         ("test_every_leaf_guard_kind_passes_and_fails_with_verbose_diagnostics", test_every_leaf_guard_kind_passes_and_fails_with_verbose_diagnostics),
         ("test_every_accessor_kind_navigates_and_guards_child_values", test_every_accessor_kind_navigates_and_guards_child_values),
         ("test_dict_guard_manager_relational_guards_epilogue_and_clone", test_dict_guard_manager_relational_guards_epilogue_and_clone),

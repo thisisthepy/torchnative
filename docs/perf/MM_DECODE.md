@@ -133,7 +133,7 @@ Not measured. Reasoning only, to be replaced by §6's numbers:
 * The lane use goes from 4 of 16 to 4 of 8 (AVX2) and the per-call `lhs` packing disappears.
   This matters only where a call is not bandwidth-bound (weights resident in L2/L3, which 538
   MB per step are not); expect little from it.
-* The barrier costs one wake-up per split call. Workers spin 10 000 iterations before parking,
+* The barrier costs one wake-up per split call. Workers spin 10 000 iterations before parking (`TORCHNATIVE_SKINNY_GEMM_SPIN` sets the count, for sweeps; not yet measured inside a decode step, issue #505),
   so between consecutive projections of one step they are still spinning; between steps they
   may have parked. The 256 KiB floor is where a few tens of microseconds of streaming meet
   that cost. It is a reading, not a measurement; the bench sweeps it.

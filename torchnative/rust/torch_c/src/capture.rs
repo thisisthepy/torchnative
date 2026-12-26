@@ -247,7 +247,15 @@ fn take_tape_for(py: Python<'_>, address: usize, retain_graph: bool) -> PyResult
 
 #[inline(always)]
 pub fn is_active() -> bool {
-    CAPTURING.load(Ordering::Relaxed) != 0
+    CAPTURING.load(Ordering::Relaxed) != 0 && recording_here()
+}
+
+/// Whether the open region is this thread's. A model answers on one thread while
+/// another compiles it (#582): its operations are nobody's to record, and it may
+/// replay. The thread-local is read only while some region is open.
+#[cold]
+fn recording_here() -> bool {
+    RECORDER.with(|slot| slot.try_borrow().map_or(true, |slot| slot.is_some()))
 }
 
 /// Whether the eager tape records at all.
@@ -418,6 +426,13 @@ impl TensorMeta {
         }
     }
 
+    /// Whether this is what `of` would answer, for a tensor on the CPU, found
+    /// without allocating. False says nothing: compare `of`'s answer.
+    fn describes(&self, tensor: &Bound<'_, PyTensorBase>) -> bool {
+        let borrowed = tensor.borrow();
+        self.dtype == borrowed.tag() && self.device == "cpu" && borrowed.is_on_cpu() && self.shape == borrowed.dims()
+    }
+
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("shape", self.shape.clone())?;
@@ -557,6 +572,9 @@ struct Recorder {
     /// guard and an eager tape never replays) and in what they do with
     /// `node_objects`.
     eager: bool,
+    /// `_capture_begin(inputs, in_place=True)`: in-place ops are recorded, not
+    /// refused. See `PyCaptureTrace::in_place`.
+    in_place: bool,
     poisoned: Option<String>,
 }
 
@@ -752,6 +770,7 @@ impl Recorder {
             unattributed_at: self.unattributed_at,
             storages: self.storages.clone(),
             eager: self.eager,
+            in_place: self.in_place,
             poisoned: self.poisoned.clone(),
         }
     }
@@ -1164,6 +1183,7 @@ impl Recorder {
             unattributed_at: unattributed_writes(),
             storages: HashMap::new(),
             eager,
+            in_place: false,
             poisoned: None,
         }
     }
@@ -1593,9 +1613,14 @@ pub fn note_mutation(op: &str, args: &Bound<'_, PyTuple>, kwargs: Option<&Bound<
         return;
     }
     if let Some(receiver) = inplace_receiver(args, kwargs) {
-        if let Some(key) = bump_receiver(&receiver) {
-            poison_on_write_to_recorded_storage(args.py(), key);
-        }
+        note_write(&receiver);
+    }
+}
+
+/// A write to `receiver`'s storage, for the version count and the eager tape.
+fn note_write(receiver: &Bound<'_, PyTensorBase>) {
+    if let Some(key) = bump_receiver(receiver) {
+        poison_on_write_to_recorded_storage(receiver.py(), key);
     }
 }
 
@@ -1780,7 +1805,7 @@ const DATA_DEPENDENT_SHAPE: &[&str] = &[
     "aten.where.default",
 ];
 
-fn refusal_for(op: &str) -> Option<String> {
+fn refusal_for(op: &str, in_place: bool) -> Option<String> {
     if DATA_DEPENDENT_SHAPE.contains(&op) {
         return Some(format!(
             "{op} produces an output shape that depends on tensor values; a trace whose node output shape is not a function of its inputs cannot be recorded, because a replay with different inputs might produce a different shape."
@@ -1794,7 +1819,7 @@ fn refusal_for(op: &str) -> Option<String> {
              a branch replayed unconditionally"
         ));
     }
-    if is_mutating(op) {
+    if is_mutating(op) && !in_place {
         return Some(format!(
             "{op} writes in place; capture refuses mutation so that aliasing \
              cannot be observed, which is what keeps a trace single-assignment"
@@ -1926,7 +1951,7 @@ fn record_into(
         // the draw. Mutation is not exempted -- it is refused somewhere else,
         // and more precisely, by `poison_on_write_to_recorded_storage`.
         if !rec.eager {
-            if let Some(reason) = refusal_for(op) {
+            if let Some(reason) = refusal_for(op, rec.in_place) {
             rec.poison(reason);
             return;
             }
@@ -2230,9 +2255,42 @@ pub struct PyCaptureTrace {
     /// `UNATTRIBUTED_WRITES` when `const_stamps` was taken (#114, R5).
     pub(crate) unattributed_at: u64,
     pub(crate) outputs: Vec<Ref>,
+    /// A trace recorded with `_capture_begin(inputs, in_place=True)` (issue
+    /// #505): it holds in-place ops (`index_copy_`, `add_`, ...) as ordinary
+    /// nodes, and it is **an ordered script, not a single-assignment graph**.
+    ///
+    /// What makes that sound is what `run` already does: it issues the nodes
+    /// one after another in the recorded order, through the same door, on the
+    /// very objects the references name. An in-place node therefore writes
+    /// where the program wrote (into the caller's input, a constant, or an
+    /// earlier node's result), and a view taken before the write and read
+    /// after it shares the storage it shared when recorded. Nothing here
+    /// reorders, prunes or duplicates nodes.
+    ///
+    /// What it gives up, by name: `backward` (a derivative needs the value a
+    /// node had when it was read, and a later write has replaced it) and the
+    /// constant-freshness check (a forward replay reads its constants live,
+    /// which is what eager does; the check exists for `backward`).
+    pub(crate) in_place: bool,
+    /// `release_after()[i]`: the nodes whose results no node after `i` reads
+    /// and the trace does not return. Filled on the first replay.
+    pub(crate) release_after: std::sync::OnceLock<Vec<Vec<usize>>>,
+    /// How a replay issues each node: plainly, as a view without the
+    /// dispatcher, or as part of a fused kernel (issue #536). Built on the
+    /// first replay; see `Plan`.
+    pub(crate) plan: std::sync::OnceLock<Plan>,
 }
 
 impl Arg {
+    /// Every node index this argument refers to, into `seen`.
+    fn node_refs(&self, seen: &mut Vec<usize>) {
+        match self {
+            Arg::Value(Ref::Node { node, .. }) => seen.push(*node),
+            Arg::Value(_) | Arg::Literal(_) => {}
+            Arg::List(items) | Arg::Tuple(items) => items.iter().for_each(|a| a.node_refs(seen)),
+        }
+    }
+
     pub(crate) fn to_python<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(match self {
             Arg::Value(reference) => PyCaptureValue::of(*reference).into_bound_py_any(py)?,
@@ -2264,6 +2322,1923 @@ impl Arg {
             }
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// The replay plan (issue #536)
+// ---------------------------------------------------------------------------
+
+/// How a replay issues one recorded node.
+pub(crate) enum Kind {
+    /// Through `aten_dispatch`, as recorded.
+    Plain,
+    /// A `t`, `view`, `reshape` or `_unsafe_view` that nothing writes through:
+    /// the kernel without the dispatcher (`aten::view_only_fast`).
+    ViewOnly,
+    /// Folded into the fused kernel that runs at node `.0`; nothing runs here
+    /// and nothing reads this node's result but the nodes folded with it.
+    Inner(usize),
+    /// The last node of a fused kernel, which runs in its place.
+    RmsNorm(RmsNorm),
+    /// The `mul` of `silu(gate) * up`, which runs the pair as one kernel.
+    SiluMul(SiluMul),
+    /// The `add` of `x * cos + rotate_half(x) * sin`, which runs the rotary
+    /// embedding as one kernel.
+    Rope(Rope),
+    /// The last of a run of views read only by the next one: the run is made
+    /// at once, and only its last tensor is handed to Python.
+    ViewChain(ViewChain),
+    /// The value write of a static cache's append, which runs the four nodes
+    /// of it as one kernel.
+    KvAppend(KvAppend),
+    /// A residual `add` of two `float32` host tensors: the sum is taken
+    /// straight from the operands, without an argument tuple or the dispatcher.
+    ResidualAdd(Ref, Ref),
+    /// A scaled dot-product attention whose key and value were each the
+    /// grouped-query repeat of a cache (`c[:, :, None].expand(..).reshape(..)`):
+    /// run with the caches themselves, which the kernel indexes by group.
+    GqaSdpa(GqaSdpa),
+    /// `where(keep, 0.0, -inf)` read only as attention's mask: made up to the
+    /// last column any row keeps (`sdpa_decode::mask_from_bool`), from `.0`.
+    MaskFromBool(Ref),
+    /// The same pure call as node `.0` (`CSE_OPS`, same operands, no write
+    /// reaching either): its results are node `.0`'s, and nothing runs.
+    Same(usize),
+    /// A `cat` of one tensor and empty ones (the `DynamicCache` prefill:
+    /// `cat([empty, k])`), where no write reaches the result or the tensor:
+    /// its value is the tensor's, which is handed on without the copy.
+    Alias(Ref),
+    /// The last node of a whole decoder layer (`decoder_layer`), which runs in
+    /// the place of all the layer's nodes.
+    Layer(Box<Layer>),
+}
+
+/// `transpose`, `view`, `reshape`, `_unsafe_view` and `contiguous` nodes, each
+/// read only by the next: the split and the merge of the attention heads.
+pub(crate) struct ViewChain {
+    /// Every node of the chain but its last, in order.
+    pub(crate) inner: Vec<usize>,
+    pub(crate) source: Ref,
+    pub(crate) steps: Vec<ViewStep>,
+}
+
+pub(crate) enum ViewStep {
+    Transpose(usize, usize),
+    /// To the shape the record has there.
+    View(Vec<usize>),
+    Reshape(Vec<usize>),
+    Contiguous,
+}
+
+/// What transformers' `StaticCache.update` records, four nodes in a row:
+/// `p = arange(count) + length`, `length.add_(step)`,
+/// `key.index_copy_(2, p, k)` and `value.index_copy_(2, p, v)`.
+pub(crate) struct KvAppend {
+    pub(crate) length: Ref,
+    pub(crate) step: i64,
+    pub(crate) count: usize,
+    /// The key cache and what is written to it.
+    pub(crate) key: (Ref, Ref),
+    pub(crate) value: (Ref, Ref),
+    /// Whether anything reads the result of the `add_` and of the key write,
+    /// each of which is its receiver.
+    pub(crate) length_read: bool,
+    pub(crate) key_read: bool,
+}
+
+/// One decoder layer matched over the plan's other kinds: `RmsNorm`, the q/k/v
+/// projections with their head splits, two `Rope`s, the `KvAppend`, the
+/// attention, the output projection, a residual, `RmsNorm`, the gated MLP and
+/// the last residual.
+pub(crate) struct Layer {
+    /// Every node of the layer with the kind it has without it, in order: what
+    /// runs when the kernel declines.
+    pub(crate) members: Vec<(usize, Kind)>,
+    pub(crate) x: Ref,
+    /// Each norm's weight and epsilon.
+    pub(crate) norms: [(Ref, f64); 2],
+    /// q, k, v, o, gate, up, down.
+    pub(crate) weights: [Ref; 7],
+    pub(crate) cos: Ref,
+    pub(crate) sin: Ref,
+    pub(crate) length: Ref,
+    pub(crate) step: i64,
+    pub(crate) key: Ref,
+    pub(crate) value: Ref,
+    pub(crate) mask: Option<Ref>,
+    pub(crate) scale: Option<f64>,
+    pub(crate) is_causal: bool,
+    pub(crate) head_dim: usize,
+    /// Nodes of the layer the counters call `view_only`, and whether its
+    /// attention is a `GqaSdpa`.
+    pub(crate) views: u64,
+    pub(crate) grouped: bool,
+    /// The append's in-place nodes whose result something after the layer
+    /// reads, each with its receiver, which is that result.
+    pub(crate) receivers: Vec<(usize, Ref)>,
+}
+
+impl Layer {
+    /// The layer's parts are counted where they are counted when they run
+    /// apart, so the counters say what was computed whichever way it ran.
+    fn count_parts(&self) {
+        let add = |counter: &std::sync::atomic::AtomicU64, by: u64| {
+            counter.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
+        };
+        add(&REPLAY_LAYERS, 1);
+        add(&REPLAY_FUSED_RMS_NORM, 2);
+        add(&REPLAY_FUSED_ROPE, 2);
+        add(&REPLAY_FUSED_SILU_MUL, 1);
+        add(&REPLAY_FUSED_KV_APPEND, 1);
+        add(&REPLAY_QUANTIZED_LINEAR, 7);
+        add(&REPLAY_VIEW_ONLY, self.views);
+        add(&REPLAY_GQA_SDPA, self.grouped as u64);
+    }
+}
+
+/// The caches an attention node reads in place of its repeated key and value.
+pub(crate) struct GqaSdpa {
+    /// The repeat chains folded away, in recorded order.
+    pub(crate) inner: Vec<usize>,
+    pub(crate) key: Ref,
+    pub(crate) value: Ref,
+}
+
+/// `x * cos + cat([-x[..., h:], x[..., :h]], -1) * sin` (the rotary position
+/// embedding of Llama-style attention), matched in the recorded graph.
+pub(crate) struct Rope {
+    /// The six nodes folded in, in recorded order: the two slices, neg, cat
+    /// and the two products.
+    pub(crate) inner: Vec<usize>,
+    pub(crate) x: Ref,
+    pub(crate) cos: Ref,
+    pub(crate) sin: Ref,
+}
+
+/// `silu(g)` read only by `mul(silu, u)` (either operand order): the MLP gate's
+/// elementwise part, matched in the recorded graph.
+pub(crate) struct SiluMul {
+    /// The `silu` node folded into the `mul`.
+    pub(crate) silu: usize,
+    pub(crate) gate: Ref,
+    pub(crate) up: Ref,
+    /// Whether the product was recorded `silu * up` (else `up * silu`).
+    pub(crate) silu_first: bool,
+}
+
+/// `pow(x, 2)`, `mean(-1, keepdim)`, `add(eps)`, `rsqrt`, `mul(x, r)`,
+/// `mul(weight, y)` over one `float32` tensor, matched in the recorded graph.
+pub(crate) struct RmsNorm {
+    /// The five nodes folded in: pow, mean, add, rsqrt, and the product with x.
+    pub(crate) inner: [usize; 5],
+    pub(crate) x: Ref,
+    pub(crate) weight: Ref,
+    pub(crate) eps: f64,
+    /// Whether the last product was recorded `weight * y` (else `y * weight`).
+    pub(crate) weight_first: bool,
+}
+
+pub(crate) struct Plan {
+    pub(crate) kinds: Vec<Kind>,
+    /// Every pattern the fuser looked at and did not take, in words.
+    pub(crate) refusals: Vec<String>,
+    pub(crate) fused: usize,
+    pub(crate) fused_silu_mul: usize,
+    pub(crate) fused_rope: usize,
+    pub(crate) fused_kv_append: usize,
+    /// Of `view_only`: nodes folded into the last of their chain.
+    pub(crate) folded_views: usize,
+    pub(crate) gqa_sdpa: usize,
+    /// Attention masks made only as wide as they keep anything.
+    pub(crate) narrow_masks: usize,
+    pub(crate) view_only: usize,
+    /// Nodes that are another node's pure call repeated (`Kind::Same`).
+    pub(crate) same: usize,
+    /// Attention nodes read only as `transpose(1, 2).contiguous()`: issued
+    /// with `sdpa_metal::OUT_BLHD` set, so the copy finds nothing to do.
+    pub(crate) blhd: Vec<bool>,
+    /// Of `view_only`: residual adds (`add` read by an RMSNorm) run without the dispatcher.
+    pub(crate) fast_adds: usize,
+    /// Of `view_only`: `_to_copy` nodes that may be a no-op at run time.
+    pub(crate) maybe_noop_to: usize,
+    /// Nodes folded into another kernel, not counting `layers`.
+    pub(crate) folded: usize,
+    /// Whole decoder layers, each one `Kind::Layer`.
+    pub(crate) layers: usize,
+    /// Why a node run that starts like a layer is not one, in words.
+    pub(crate) layer_refusals: Vec<String>,
+}
+
+/// Pure ops a plan may merge when repeated (`Kind::Same`): their result is a
+/// function of their operands and literals alone (no randomness, no state).
+const CSE_OPS: &[&str] = &[
+    "aten.scalar_tensor.default",
+    "aten.where.ScalarSelf",
+    "aten.where.ScalarOther",
+    "aten.where.Scalar",
+    "aten.where.self",
+    "aten.full.default",
+    "aten.arange.default",
+    "aten.arange.start",
+    "aten.arange.start_step",
+    "aten.eq.Tensor",
+    "aten.eq.Scalar",
+    "aten.ne.Scalar",
+    "aten.le.Tensor",
+    "aten.lt.Tensor",
+    "aten.ge.Tensor",
+    "aten.gt.Tensor",
+    "aten.bitwise_and.Tensor",
+    "aten.bitwise_or.Tensor",
+    "aten.logical_not.default",
+    "aten._to_copy.default",
+    // A view rather than a value: two of one tensor read the same memory, and
+    // nothing writes to it. Every layer unsqueezes the one cos and sin.
+    "aten.unsqueeze.default",
+];
+
+/// Appends `arg` to a merge key: a literal by its type and `repr`, an operand
+/// by its (merged) producer. False when an operand is one a write reaches or
+/// a literal has no stable `repr`.
+fn cse_key(
+    py: Python<'_>,
+    arg: &Arg,
+    rep_of: &[usize],
+    key: &mut String,
+    root_written: &mut dyn FnMut(Ref) -> bool,
+) -> bool {
+    use std::fmt::Write as _;
+    match arg {
+        Arg::Value(reference) => {
+            if root_written(*reference) {
+                return false;
+            }
+            let _ = match *reference {
+                Ref::Input(k) => write!(key, "|i{k}"),
+                Ref::Const(k) => write!(key, "|c{k}"),
+                Ref::Node { node, output } => write!(key, "|n{}.{output}", rep_of.get(node).copied().unwrap_or(node)),
+            };
+            true
+        }
+        Arg::Literal(object) => {
+            let bound = object.bind(py);
+            let Ok(text) = bound.repr() else { return false };
+            let _ = write!(key, "|{}:{}", bound.get_type().name().map(|n| n.to_string()).unwrap_or_default(), text);
+            true
+        }
+        Arg::List(items) | Arg::Tuple(items) => {
+            key.push_str("|[");
+            for item in items {
+                if !cse_key(py, item, rep_of, key, root_written) {
+                    return false;
+                }
+            }
+            key.push(']');
+            true
+        }
+    }
+}
+
+const VIEW_ONLY_OPS: &[&str] = &[
+    "aten.t.default",
+    "aten.view.default",
+    "aten.reshape.default",
+    "aten._unsafe_view.default",
+    "aten.transpose.int",
+    "aten.unsqueeze.default",
+    "aten.slice.Tensor",
+    "aten.select.int",
+];
+
+/// Operators whose result may share memory with an operand in ways
+/// `ALIASING_OPS` does not list; a no-op `to` is not elided over one of these.
+fn may_alias_operand(op: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "detach", "split", "chunk", "unbind", "view", "expand", "diagonal", "real", "imag", "alias",
+        "strided", "narrow", "flatten", "movedim", "swap", "lift_fresh", "reshape", "squeeze",
+        "permute", "transpose", "unfold", "select", "slice", "contiguous", "_to_copy", "aten.to.",
+        "getitem", "index",
+    ];
+    ALIASING_OPS.contains(&op) || HINTS.iter().any(|h| op.contains(h))
+}
+
+/// Operators that give back a view of (or a copy that may alias) their first
+/// operand; a write through one of their results can reach that operand.
+const ALIASING_OPS: &[&str] = &[
+    "aten.t.default",
+    "aten.view.default",
+    "aten.reshape.default",
+    "aten._unsafe_view.default",
+    "aten.transpose.int",
+    "aten.permute.default",
+    "aten.unsqueeze.default",
+    "aten.squeeze.default",
+    "aten.squeeze.dim",
+    "aten.squeeze.dims",
+    "aten.expand.default",
+    "aten.slice.Tensor",
+    "aten.select.int",
+    "aten.narrow.default",
+    "aten.alias.default",
+    "aten.as_strided.default",
+    "aten.unfold.default",
+    "aten.contiguous.default",
+    "aten.view_as.default",
+    "aten.reshape_as.default",
+];
+
+fn arg_at<'a>(node: &'a Node, index: usize, name: &str) -> Option<&'a Arg> {
+    node.args
+        .get(index)
+        .or_else(|| node.kwargs.iter().find(|(n, _)| n == name).map(|(_, a)| a))
+}
+
+fn node_of(arg: Option<&Arg>) -> Option<usize> {
+    match arg {
+        Some(Arg::Value(Ref::Node { node, output: 0 })) => Some(*node),
+        _ => None,
+    }
+}
+
+fn value_of(arg: Option<&Arg>) -> Option<Ref> {
+    match arg {
+        Some(Arg::Value(reference)) => Some(*reference),
+        _ => None,
+    }
+}
+
+fn arity(node: &Node) -> usize {
+    node.args.len() + node.kwargs.len()
+}
+
+impl PyCaptureTrace {
+    fn meta_of(&self, reference: Ref) -> Option<&TensorMeta> {
+        match reference {
+            Ref::Input(i) => self.inputs.get(i),
+            Ref::Const(i) => self.consts.get(i),
+            Ref::Node { node, output } => match self.nodes.get(node)?.outputs.get(output)? {
+                Slot::Tensor(meta) => Some(meta),
+                Slot::Other => None,
+            },
+        }
+    }
+
+    /// Is this `scalar_tensor(-inf)`?
+    fn is_negative_infinity(&self, py: Python<'_>, reference: Ref) -> bool {
+        let Ref::Node { node, output: 0 } = reference else { return false };
+        let node = &self.nodes[node];
+        node.op == "aten.scalar_tensor.default"
+            && matches!(arg_at(node, 0, "s"), Some(Arg::Literal(v)) if v.bind(py).extract::<f64>().is_ok_and(|v| v == f64::NEG_INFINITY))
+    }
+}
+
+/// The walk behind `blend` and `agrees`: two traces of one program, recorded
+/// at sizes `n_a` and `n_b`, merged into the trace at size `n`. `strict`
+/// (`agrees`) refuses any integer the two disagree on.
+struct Blend<'py> {
+    py: Python<'py>,
+    n_a: i64,
+    n_b: i64,
+    n: i64,
+    strict: bool,
+}
+
+impl<'py> Blend<'py> {
+    fn int(&self, a: i64, b: i64, what: &dyn Fn() -> String) -> Result<i64, String> {
+        if a == b {
+            return Ok(a);
+        }
+        if self.strict {
+            return Err(format!("{} is {a} in one record and {b} in the other", what()));
+        }
+        let d = self.n_b - self.n_a;
+        if d == 0 || (b - a) % d != 0 {
+            return Err(format!("{} is {a} at {} and {b} at {}: not a * n + b with integers", what(), self.n_a, self.n_b));
+        }
+        let slope = (b - a) / d;
+        Ok(a + slope * (self.n - self.n_a))
+    }
+
+    fn usize(&self, a: usize, b: usize, what: &dyn Fn() -> String) -> Result<usize, String> {
+        let v = self.int(a as i64, b as i64, what)?;
+        usize::try_from(v).map_err(|_| format!("{} is negative at {}", what(), self.n))
+    }
+
+    fn meta(&self, a: &TensorMeta, b: &TensorMeta, what: &dyn Fn() -> String) -> Result<TensorMeta, String> {
+        if a.dtype != b.dtype || a.device != b.device || a.shape.len() != b.shape.len() {
+            return Err(format!("{} differs in dtype, device or rank", what()));
+        }
+        let shape = a
+            .shape
+            .iter()
+            .zip(&b.shape)
+            .enumerate()
+            .map(|(k, (&x, &y))| self.usize(x, y, &|| format!("{} dim {k}", what())))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(TensorMeta { shape, dtype: a.dtype, device: a.device.clone() })
+    }
+
+    fn arg(&self, a: &Arg, b: &Arg, what: &dyn Fn() -> String) -> Result<Arg, String> {
+        match (a, b) {
+            (Arg::Value(x), Arg::Value(y)) if x == y => Ok(Arg::Value(*x)),
+            (Arg::List(x), Arg::List(y)) | (Arg::Tuple(x), Arg::Tuple(y)) if x.len() == y.len() => {
+                let items = x
+                    .iter()
+                    .zip(y)
+                    .enumerate()
+                    .map(|(k, (p, q))| self.arg(p, q, &|| format!("{}[{k}]", what())))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(if matches!(a, Arg::List(_)) { Arg::List(items) } else { Arg::Tuple(items) })
+            }
+            (Arg::Literal(x), Arg::Literal(y)) => {
+                let (x, y) = (x.bind(self.py), y.bind(self.py));
+                let exact_int = |o: &Bound<'_, PyAny>| o.is_exact_instance_of::<pyo3::types::PyInt>();
+                if exact_int(x) && exact_int(y) {
+                    let (p, q) = match (x.extract::<i64>(), y.extract::<i64>()) {
+                        (Ok(p), Ok(q)) => (p, q),
+                        _ => return Err(format!("{} is an integer past 64 bits", what())),
+                    };
+                    if p == q {
+                        return Ok(Arg::Literal(x.clone().unbind()));
+                    }
+                    let v = self.int(p, q, what)?;
+                    return Ok(Arg::Literal(v.into_pyobject(self.py).map_err(|e| e.to_string())?.into_any().unbind()));
+                }
+                let same = x.get_type().is(&y.get_type()) && x.eq(y).unwrap_or(false);
+                if same {
+                    Ok(Arg::Literal(x.clone().unbind()))
+                } else {
+                    Err(format!("{} differs ({} vs {})", what(), x.repr().map(|r| r.to_string()).unwrap_or_default(), y.repr().map(|r| r.to_string()).unwrap_or_default()))
+                }
+            }
+            _ => Err(format!("{} differs in kind", what())),
+        }
+    }
+
+    fn trace(&mut self, a: &PyCaptureTrace, b: &PyCaptureTrace) -> Result<PyCaptureTrace, String> {
+        let py = self.py;
+        if a.nodes.len() != b.nodes.len() || a.inputs.len() != b.inputs.len() || a.consts.len() != b.consts.len() {
+            return Err(format!(
+                "the records differ in size ({} / {} nodes, {} / {} inputs, {} / {} constants)",
+                a.nodes.len(), b.nodes.len(), a.inputs.len(), b.inputs.len(), a.consts.len(), b.consts.len()
+            ));
+        }
+        if a.outputs != b.outputs || a.in_place != b.in_place {
+            return Err("the records return different values".to_owned());
+        }
+        for (k, (x, y)) in a.const_objects.iter().zip(&b.const_objects).enumerate() {
+            // An empty tensor has no values to read: the empty key/value a
+            // `DynamicCache` makes afresh for every forward (60 of them in
+            // SmolLM2-135M) is the same constant at any length.
+            let empty = a.consts[k].shape.iter().product::<usize>() == 0;
+            if a.consts[k] != b.consts[k] || !(empty || x.bind(py).is(y.bind(py))) {
+                return Err(format!("constant {k} is a different object"));
+            }
+        }
+        let inputs = a
+            .inputs
+            .iter()
+            .zip(&b.inputs)
+            .enumerate()
+            .map(|(k, (x, y))| self.meta(x, y, &|| format!("input {k}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut nodes = Vec::with_capacity(a.nodes.len());
+        for (i, (x, y)) in a.nodes.iter().zip(&b.nodes).enumerate() {
+            if x.op != y.op || x.sequence != y.sequence || x.args.len() != y.args.len() || x.kwargs.len() != y.kwargs.len() || x.outputs.len() != y.outputs.len() {
+                return Err(format!("node {i} is {} in one record and {} in the other", x.op, y.op));
+            }
+            let args = x
+                .args
+                .iter()
+                .zip(&y.args)
+                .enumerate()
+                .map(|(k, (p, q))| self.arg(p, q, &|| format!("node {i} ({}) argument {k}", x.op)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut kwargs = Vec::with_capacity(x.kwargs.len());
+            for ((name, p), (other, q)) in x.kwargs.iter().zip(&y.kwargs) {
+                if name != other {
+                    return Err(format!("node {i} ({}) has keyword {name} in one record and {other} in the other", x.op));
+                }
+                kwargs.push((name.clone(), self.arg(p, q, &|| format!("node {i} ({}) keyword {name}", x.op))?));
+            }
+            let outputs = x
+                .outputs
+                .iter()
+                .zip(&y.outputs)
+                .enumerate()
+                .map(|(k, (p, q))| match (p, q) {
+                    (Slot::Tensor(p), Slot::Tensor(q)) => self.meta(p, q, &|| format!("node {i} ({}) result {k}", x.op)).map(Slot::Tensor),
+                    (Slot::Other, Slot::Other) => Ok(Slot::Other),
+                    _ => Err(format!("node {i} ({}) result {k} differs in kind", x.op)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            nodes.push(Node { op: x.op.clone(), args, kwargs, outputs, sequence: x.sequence });
+        }
+        Ok(PyCaptureTrace {
+            nodes,
+            inputs,
+            consts: a.consts.clone(),
+            const_objects: a.const_objects.iter().map(|o| o.clone_ref(py)).collect(),
+            const_stamps: a.const_stamps.clone(),
+            unattributed_at: a.unattributed_at,
+            outputs: a.outputs.clone(),
+            in_place: a.in_place,
+            release_after: std::sync::OnceLock::new(),
+            plan: std::sync::OnceLock::new(),
+        })
+    }
+}
+
+fn blend_traces(py: Python<'_>, a: &PyCaptureTrace, b: &PyCaptureTrace, n_a: i64, n_b: i64, n: i64) -> Result<PyCaptureTrace, String> {
+    if n_a == n_b {
+        return Err("the two records were made at the same size".to_owned());
+    }
+    Blend { py, n_a, n_b, n, strict: false }.trace(a, b)
+}
+
+/// Read the recorded graph once and decide how each node is issued: RMSNorm
+/// chains become one kernel where the whole chain is recognised and nothing
+/// outside it reads an intermediate, `t`/`view`/`reshape`/`_unsafe_view` nodes
+/// that nothing writes through skip the dispatcher, everything else is issued
+/// as recorded. A chain that starts like RMSNorm and is not one is named in
+/// `refusals` with the node where it stopped being one.
+fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
+    let nodes = &trace.nodes;
+    let n = nodes.len();
+    let mut kinds: Vec<Kind> = (0..n).map(|_| Kind::Plain).collect();
+    let mut refusals: Vec<String> = Vec::new();
+
+    let mut consumers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut seen: Vec<usize> = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        seen.clear();
+        node.args.iter().for_each(|a| a.node_refs(&mut seen));
+        node.kwargs.iter().for_each(|(_, a)| a.node_refs(&mut seen));
+        seen.sort_unstable();
+        seen.dedup();
+        for &read in &seen {
+            if read < n {
+                consumers[read].push(index);
+            }
+        }
+    }
+    let mut returned = vec![false; n];
+    for reference in &trace.outputs {
+        if let Ref::Node { node, .. } = reference {
+            if let Some(flag) = returned.get_mut(*node) {
+                *flag = true;
+            }
+        }
+    }
+
+    // Results a write can reach: the receiver of every mutating node and, up
+    // through the operators that alias their first operand, what it is a view
+    // of, as far as an input or a constant.
+    let mut written = vec![false; n];
+    let mut written_input = vec![false; trace.inputs.len()];
+    let mut written_const = vec![false; trace.consts.len()];
+    for node in nodes {
+        if !is_mutating(&node.op) && !MUTATES_WITHOUT_UNDERSCORE.contains(&node.op.as_str()) {
+            continue;
+        }
+        let mut at = value_of(arg_at(node, 0, "self"));
+        while let Some(reference) = at {
+            match reference {
+                Ref::Input(k) => {
+                    if let Some(flag) = written_input.get_mut(k) {
+                        *flag = true;
+                    }
+                    break;
+                }
+                Ref::Const(k) => {
+                    if let Some(flag) = written_const.get_mut(k) {
+                        *flag = true;
+                    }
+                    break;
+                }
+                Ref::Node { node: i, .. } => {
+                    if written[i] {
+                        break;
+                    }
+                    written[i] = true;
+                    at = if ALIASING_OPS.contains(&nodes[i].op.as_str()) {
+                        value_of(arg_at(&nodes[i], 0, "self"))
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
+    }
+    // Whether a write reaches what `reference` is, or the memory it is a view
+    // (or a possible elided copy) of. Unknown aliasing is read as written.
+    let root_written = |start: Ref| -> bool {
+        let mut at = start;
+        loop {
+            match at {
+                Ref::Input(k) => return written_input.get(k).copied().unwrap_or(true),
+                Ref::Const(k) => return written_const.get(k).copied().unwrap_or(true),
+                Ref::Node { node: i, output } => {
+                    if written[i] {
+                        return true;
+                    }
+                    let node = &nodes[i];
+                    if node.sequence || output != 0 {
+                        return true;
+                    }
+                    if !may_alias_operand(&node.op) {
+                        return false;
+                    }
+                    if !(ALIASING_OPS.contains(&node.op.as_str()) || node.op == "aten._to_copy.default") {
+                        return true;
+                    }
+                    match value_of(arg_at(node, 0, "self")) {
+                        Some(next) => at = next,
+                        None => return true,
+                    }
+                }
+            }
+        }
+    };
+
+    // RMSNorm.
+    let mut fused = 0usize;
+    for p in 0..n {
+        if nodes[p].op != "aten.pow.Tensor_Scalar" {
+            continue;
+        }
+        let two = match arg_at(&nodes[p], 1, "exponent") {
+            Some(Arg::Literal(e)) => e.bind(py).extract::<f64>().map(|v| v == 2.0).unwrap_or(false),
+            _ => false,
+        };
+        if !two {
+            continue;
+        }
+        match match_rms_norm(py, trace, &consumers, &returned, p) {
+            Ok(found) => {
+                let last = found.last;
+                for &inner in &found.plan.inner {
+                    kinds[inner] = Kind::Inner(last);
+                }
+                kinds[last] = Kind::RmsNorm(found.plan);
+                fused += 1;
+            }
+            Err(reason) => refusals.push(format!("RMSNorm candidate at node {p}: {reason}")),
+        }
+    }
+
+    // SiLU times up projection.
+    let mut fused_silu_mul = 0usize;
+    for sl in 0..n {
+        if nodes[sl].op != "aten.silu.default" || !matches!(kinds[sl], Kind::Plain) {
+            continue;
+        }
+        match match_silu_mul(trace, &consumers, &returned, &kinds, sl) {
+            Ok(found) => {
+                kinds[sl] = Kind::Inner(found.last);
+                kinds[found.last] = Kind::SiluMul(found.plan);
+                fused_silu_mul += 1;
+            }
+            Err(reason) => refusals.push(format!("SiLU candidate at node {sl}: {reason}")),
+        }
+    }
+
+    // Rotary position embedding, found from its `neg`.
+    let mut fused_rope = 0usize;
+    for ng in 0..n {
+        if nodes[ng].op != "aten.neg.default" || !matches!(kinds[ng], Kind::Plain) {
+            continue;
+        }
+        match match_rope(py, trace, &consumers, &returned, &kinds, ng) {
+            Ok(found) => {
+                for &inner in &found.plan.inner {
+                    kinds[inner] = Kind::Inner(found.last);
+                }
+                kinds[found.last] = Kind::Rope(found.plan);
+                fused_rope += 1;
+            }
+            Err(reason) => refusals.push(format!("rotary candidate at node {ng}: {reason}")),
+        }
+    }
+
+    // Appends to a static cache, found from the add that makes the positions.
+    let mut fused_kv_append = 0usize;
+    for p in 0..n {
+        match match_kv_append(py, trace, &consumers, &returned, &kinds, p) {
+            Ok(Some(found)) => {
+                (p..p + 3).for_each(|inner| kinds[inner] = Kind::Inner(p + 3));
+                kinds[p + 3] = Kind::KvAppend(found);
+                fused_kv_append += 1;
+            }
+            Ok(None) => {}
+            Err(reason) => refusals.push(format!("cache append at node {p}: {reason}")),
+        }
+    }
+
+    // Attention over grouped-query caches, without the repeat copies.
+    let mut gqa_sdpa = 0usize;
+    for at in 0..n {
+        if !nodes[at].op.contains("scaled_dot_product") || !matches!(kinds[at], Kind::Plain) {
+            continue;
+        }
+        match match_gqa_sdpa(py, trace, &consumers, &returned, &kinds, at) {
+            Ok(Some(plan)) => {
+                for &inner in &plan.inner {
+                    kinds[inner] = Kind::Inner(at);
+                }
+                kinds[at] = Kind::GqaSdpa(plan);
+                gqa_sdpa += 1;
+            }
+            Ok(None) => {}
+            Err(reason) => refusals.push(format!("grouped-query attention at node {at}: {reason}")),
+        }
+    }
+
+    // Repeated pure calls (#536). The graph Dynamo traces of a Llama converts
+    // its one causal mask to an additive one in every layer (`scalar_tensor`
+    // then `where`, 30 times in SmolLM2-135M, about 0.45 ms a layer on `mps`).
+    // A node of `CSE_OPS` whose op, literals and operands (operands compared
+    // after this mapping, so chains collapse) equal an earlier node's is that
+    // node, provided no write reaches either result or any operand: then both
+    // calls compute the same values whenever they run.
+    let mut same = 0usize;
+    {
+        let mut rep_of: Vec<usize> = (0..n).collect();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for (index, node) in nodes.iter().enumerate() {
+            if !matches!(kinds[index], Kind::Plain) || !CSE_OPS.contains(&node.op.as_str()) || written[index] {
+                continue;
+            }
+            let mut key = node.op.clone();
+            let mut clean = true;
+            for arg in node.args.iter().chain(node.kwargs.iter().map(|(_, a)| a)) {
+                if !cse_key(py, arg, &rep_of, &mut key, &mut |r| root_written(r)) {
+                    clean = false;
+                    break;
+                }
+            }
+            for (name, _) in &node.kwargs {
+                key.push('|');
+                key.push_str(name);
+            }
+            if !clean {
+                continue;
+            }
+            match seen.get(&key) {
+                Some(&first) if !written[first] => {
+                    rep_of[index] = first;
+                    kinds[index] = Kind::Same(first);
+                    same += 1;
+                }
+                _ => {
+                    seen.insert(key, index);
+                }
+            }
+        }
+    }
+
+    // A cat of one tensor with empty ones (#536: 60 copies of the keys and
+    // values a 512-token SmolLM2-135M prefill puts in its cache).
+    for (index, node) in nodes.iter().enumerate() {
+        if node.op != "aten.cat.default" || !matches!(kinds[index], Kind::Plain) || written[index] {
+            continue;
+        }
+        let Some(Arg::List(items)) = arg_at(node, 0, "tensors") else { continue };
+        let mut full: Option<Ref> = None;
+        let mut ok = true;
+        for item in items {
+            let Some(r) = value_of(Some(item)) else { ok = false; break };
+            match trace.meta_of(r) {
+                Some(m) if m.shape.iter().product::<usize>() == 0 => {}
+                Some(_) if full.is_none() => full = Some(r),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let Some(src) = full.filter(|_| ok) else { continue };
+        let out = match node.outputs.first() {
+            Some(Slot::Tensor(m)) => m,
+            _ => continue,
+        };
+        // A node's own result, the same shape, nothing writing to it: then the
+        // copy is not observable by anything this trace or its caller does
+        // (the source is not returned, so the caller holds only the result).
+        let fresh = matches!(src, Ref::Node { node: s, .. } if !returned[s] && !root_written(src));
+        if fresh && trace.meta_of(src) == Some(out) {
+            kinds[index] = Kind::Alias(src);
+            same += 1;
+        }
+    }
+
+    // Attention read only as `transpose(1, 2).contiguous()` (#536: the
+    // `[b, h, l, d] -> [b, l, h, d]` copy after every layer's attention).
+    let mut blhd = vec![false; n];
+    for at in 0..n {
+        if !nodes[at].op.contains("scaled_dot_product") || returned[at] || written[at] {
+            continue;
+        }
+        let [t] = consumers[at].as_slice() else { continue };
+        let t = *t;
+        let reads_out0 = matches!(arg_at(&nodes[t], 0, "self"), Some(Arg::Value(Ref::Node { node, output: 0 })) if *node == at);
+        let swaps = nodes[t].op == "aten.transpose.int"
+            && matches!((int_arg(py, arg_at(&nodes[t], 1, "dim0")), int_arg(py, arg_at(&nodes[t], 2, "dim1"))), (Some(1), Some(2)) | (Some(2), Some(1)));
+        if !reads_out0 || !swaps || returned[t] || written[t] {
+            continue;
+        }
+        if let [c] = consumers[t].as_slice() {
+            if nodes[*c].op == "aten.contiguous.default" {
+                blhd[at] = true;
+            }
+        }
+    }
+
+    // Views, and the nodes that are views for the replay's purposes.
+    let mut view_only = 0usize;
+    let mut maybe_noop_to = 0usize;
+    for (index, node) in nodes.iter().enumerate() {
+        if !matches!(kinds[index], Kind::Plain) {
+            continue;
+        }
+        if VIEW_ONLY_OPS.contains(&node.op.as_str()) {
+            if !written[index] && !returned[index] {
+                kinds[index] = Kind::ViewOnly;
+                view_only += 1;
+            } else {
+                let why = if written[index] { "a write reaches it" } else { "the trace returns it" };
+                refusals.push(format!("view node {index} ({}): {why}, so it is issued through the dispatcher", node.op));
+            }
+        } else if node.op == "aten._to_copy.default" {
+            // A `to` that changes nothing is the source itself, which is only
+            // the same thing as its copy while nobody writes to either.
+            let source = value_of(arg_at(node, 0, "self"));
+            let why = if written[index] {
+                Some("a write reaches it".to_owned())
+            } else if returned[index] {
+                Some("the trace returns it".to_owned())
+            } else {
+                match source {
+                    Some(r) if root_written(r) => Some("a write reaches its source or may alias it".to_owned()),
+                    None => Some("its source is not a tensor".to_owned()),
+                    _ => None,
+                }
+            };
+            match why {
+                None => {
+                    kinds[index] = Kind::ViewOnly;
+                    view_only += 1;
+                    maybe_noop_to += 1;
+                }
+                Some(why) => refusals.push(format!(
+                    "to node {index}: {why}, so a no-op copy is issued through the dispatcher"
+                )),
+            }
+        }
+    }
+
+    // Residual adds: the `add` an RMSNorm reads (`h = a + b`, then `norm(h)`),
+    // which the replay sums itself, or through the dispatcher where the operands
+    // are not two contiguous tensors of one shape.
+    // Not folded into the norm's kernel: `h` is also the next residual's operand,
+    // so it has to exist, and the sum is then the same rounding either way.
+    let mut fast_adds = 0usize;
+    let norm_inputs: Vec<Ref> = kinds
+        .iter()
+        .filter_map(|k| if let Kind::RmsNorm(found) = k { Some(found.x) } else { None })
+        .collect();
+    for x in norm_inputs {
+        let Ref::Node { node: h, output: 0 } = x else { continue };
+        if nodes[h].op != "aten.add.Tensor" || !matches!(kinds[h], Kind::Plain) {
+            continue;
+        }
+        let operands = (value_of(arg_at(&nodes[h], 0, "self")), value_of(arg_at(&nodes[h], 1, "other")));
+        let (2, (Some(a), Some(b))) = (arity(&nodes[h]), operands) else {
+            refusals.push(format!("residual add node {h}: not add(tensor, tensor) without alpha"));
+            continue;
+        };
+        let both_f32_host = [a, b]
+            .into_iter()
+            .all(|r| matches!(trace.meta_of(r),
+                Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu")));
+        if !both_f32_host {
+            refusals.push(format!("residual add node {h}: an operand is not float32 on the host"));
+            continue;
+        }
+        kinds[h] = Kind::ResidualAdd(a, b);
+        view_only += 1;
+        fast_adds += 1;
+    }
+
+    // Chains of the views above, on the host. A `contiguous` that copies may
+    // move to the end of its chain only while nothing writes in between.
+    let mut folded_views = 0usize;
+    let chains: Vec<(usize, ViewChain)> = {
+        let writes: Vec<usize> = (0..n)
+            .filter(|&i| is_mutating(&nodes[i].op) || MUTATES_WITHOUT_UNDERSCORE.contains(&nodes[i].op.as_str()))
+            .collect();
+        let step_of = |i: usize| -> Option<(Ref, ViewStep)> {
+            let node = &nodes[i];
+            let contiguous = node.op == "aten.contiguous.default";
+            if written[i] || returned[i] || !matches!((&kinds[i], contiguous), (Kind::ViewOnly, false) | (Kind::Plain, true)) {
+                return None;
+            }
+            let source = value_of(arg_at(node, 0, "self"))?;
+            let (from, to) = (trace.meta_of(source)?, trace.meta_of(Ref::Node { node: i, output: 0 })?);
+            if from.dtype != TorchDType::Float32 || !from.device.starts_with("cpu") {
+                return None;
+            }
+            let dim = |index: usize, name: &str| -> Option<usize> {
+                let (d, rank) = (int_arg(py, arg_at(node, index, name))?, from.shape.len() as i64);
+                usize::try_from(if d < 0 { d + rank } else { d }).ok().filter(|&d| d < rank as usize)
+            };
+            let step = match node.op.as_str() {
+                "aten.transpose.int" => ViewStep::Transpose(dim(1, "dim0")?, dim(2, "dim1")?),
+                "aten.view.default" | "aten._unsafe_view.default" => ViewStep::View(to.shape.clone()),
+                "aten.reshape.default" => ViewStep::Reshape(to.shape.clone()),
+                "aten.contiguous.default" if arity(node) == 1 => ViewStep::Contiguous,
+                _ => return None,
+            };
+            Some((source, step))
+        };
+        let mut taken = vec![false; n];
+        let mut chains = Vec::new();
+        for first in 0..n {
+            if taken[first] {
+                continue;
+            }
+            let Some((source, step)) = step_of(first) else { continue };
+            let (mut run, mut steps) = (vec![first], vec![step]);
+            while let [next] = consumers[run[run.len() - 1]].as_slice() {
+                let last = run[run.len() - 1];
+                match step_of(*next) {
+                    Some((from, step)) if from == (Ref::Node { node: last, output: 0 }) && !writes.iter().any(|w| (first..*next).contains(w)) => {
+                        run.push(*next);
+                        steps.push(step);
+                    }
+                    _ => break,
+                }
+            }
+            if let Some(last) = run.pop().filter(|_| !run.is_empty()) {
+                run.iter().for_each(|&i| taken[i] = true);
+                taken[last] = true;
+                chains.push((last, ViewChain { inner: run, source, steps }));
+            }
+        }
+        chains
+    };
+    for (last, chain) in chains {
+        view_only += chain.steps.iter().filter(|s| matches!(s, ViewStep::Contiguous)).count();
+        folded_views += chain.inner.len();
+        for &inner in &chain.inner {
+            kinds[inner] = Kind::Inner(last);
+        }
+        kinds[last] = Kind::ViewChain(chain);
+    }
+    let folded = kinds.iter().filter(|k| matches!(k, Kind::Inner(_))).count();
+    let (mut layers, mut layer_refusals) = (0usize, Vec::new());
+    let off = matches!(std::env::var("TORCHNATIVE_REPLAY_LAYERS").as_deref(), Ok("0"));
+    for start in 0..if off { 0 } else { n } {
+        match match_layer(py, trace, &consumers, &returned, &kinds, start, &mut |r| root_written(r)) {
+            Ok(Some((members, mut layer))) => {
+                let last = members[members.len() - 1];
+                for &member in &members {
+                    layer.members.push((member, std::mem::replace(&mut kinds[member], Kind::Inner(last))));
+                }
+                kinds[last] = Kind::Layer(Box::new(layer));
+                layers += 1;
+            }
+            Ok(None) => {}
+            Err(reason) => layer_refusals.push(format!("decoder layer at node {start}: {reason}")),
+        }
+    }
+    // The mask of a static cache: as wide as its room, `-inf` past what it holds.
+    let mut narrow_masks = 0usize;
+    for at in 0..n {
+        let node = &nodes[at];
+        if node.op != "aten.where.ScalarSelf" || !matches!(kinds[at], Kind::Plain) || returned[at] || written[at] {
+            continue;
+        }
+        let zero = matches!(arg_at(node, 1, "self"), Some(Arg::Literal(v)) if v.bind(py).extract::<f64>().is_ok_and(|v| v == 0.0));
+        let host = |r: Ref, dtype: TorchDType, rank: usize| {
+            trace.meta_of(r).is_some_and(|m| m.dtype == dtype && m.device.starts_with("cpu") && m.shape.len() == rank)
+        };
+        let (Some(keep), Some(other)) = (value_of(arg_at(node, 0, "condition")), value_of(arg_at(node, 2, "other"))) else { continue };
+        if !zero || !host(keep, TorchDType::Bool, 4) || !host(Ref::Node { node: at, output: 0 }, TorchDType::Float32, 4)
+            || !trace.is_negative_infinity(py, other)
+        {
+            continue;
+        }
+        // Read by nothing but attention, as its mask; the repeats of this call too.
+        let twins = (0..n).filter(|&i| i == at || matches!(kinds[i], Kind::Same(first) if first == at));
+        let only_masks = twins.into_iter().all(|t| {
+            !returned[t] && !written[t] && consumers[t].iter().all(|&c| {
+                let reader = &nodes[c];
+                let mut reads = 0;
+                for a in reader.args.iter().chain(reader.kwargs.iter().map(|(_, a)| a)) {
+                    for_each_ref(a, &mut |r| reads += usize::from(r == (Ref::Node { node: t, output: 0 })));
+                }
+                reader.op == "aten._scaled_dot_product_flash_attention_for_cpu.default"
+                    && reads == 1
+                    && value_of(arg_at(reader, 5, "attn_mask")) == Some(Ref::Node { node: t, output: 0 })
+            })
+        });
+        if only_masks {
+            kinds[at] = Kind::MaskFromBool(keep);
+            narrow_masks += 1;
+        }
+    }
+
+    Plan { folded, layers, layer_refusals, kinds, refusals, fused, fused_silu_mul, fused_rope, fused_kv_append, folded_views, gqa_sdpa, narrow_masks, view_only, same, blhd, fast_adds, maybe_noop_to }
+}
+
+/// The decoder layer whose first norm is the `RmsNorm` at `start`, as its nodes
+/// in order and the kernel's operands (`members` left empty). `Ok(None)` when
+/// the norm is not read by three or four quantised projections, `Err` with the
+/// reason when it is and the rest is not a layer the kernel runs.
+///
+/// The layer runs at its last node, so nothing outside it may read one of its
+/// other results, and what lies between its nodes without belonging to it (the
+/// mask, the positions) must be a pure call on values no write reaches: then
+/// moving the layer's reads and its cache append behind them changes nothing.
+#[allow(clippy::too_many_arguments)]
+fn match_layer(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    start: usize,
+    root_written: &mut dyn FnMut(Ref) -> bool,
+) -> Result<Option<(Vec<usize>, Layer)>, String> {
+    let nodes = &trace.nodes;
+    let Kind::RmsNorm(first) = &kinds[start] else { return Ok(None) };
+    let out = |node: usize| Ref::Node { node, output: 0 };
+    let linear = |node: usize, input: Ref| -> Option<Ref> {
+        let it = &nodes[node];
+        let plain = matches!(kinds[node], Kind::Plain) && it.op == crate::quant::QUANTIZED_LINEAR_OP && it.args.len() == 3 && it.kwargs.is_empty();
+        let bare = matches!(it.args.get(2), Some(Arg::Literal(bias)) if bias.is_none(py));
+        (plain && bare && value_of(it.args.first()) == Some(input)).then(|| value_of(it.args.get(1))).flatten()
+    };
+    let reads: Vec<usize> = consumers[start].clone();
+    if reads.len() != 3 || reads.iter().any(|&r| nodes[r].op != crate::quant::QUANTIZED_LINEAR_OP) {
+        return Ok(None);
+    }
+    let shape = |r: Ref| trace.meta_of(r).map(|m| m.shape.as_slice());
+    let only = |node: usize| match consumers[node].as_slice() {
+        [next] => Ok(*next),
+        more => Err(format!("node {node} ({}) is read {} times", nodes[node].op, more.len())),
+    };
+    let Some(&[b, l, _]) = shape(first.x) else { return Err("its input is not 3-D".to_owned()) };
+
+    // The head splits: `view(b, l, heads, d).transpose(1, 2)`.
+    let mut members = vec![start];
+    members.extend(first.inner);
+    let mut split: Vec<(Ref, usize)> = Vec::with_capacity(3);
+    for &p in &reads {
+        let weight = linear(p, out(start)).ok_or_else(|| format!("projection node {p} has a bias or another input"))?;
+        let v = only(p)?;
+        // The chain's last node carries it.
+        let last = match kinds[v] {
+            Kind::Inner(last) => last,
+            _ => v,
+        };
+        let Kind::ViewChain(chain) = &kinds[last] else { return Err(format!("projection node {p} is not split into heads")) };
+        let heads = match (shape(out(last)), chain.steps.as_slice()) {
+            (Some(&[sb, _, sl, d]), [ViewStep::View(to), ViewStep::Transpose(1, 2)])
+                if chain.source == out(p) && to.len() == 4 && [to[0], to[1], to[3]] == [b, l, d] && (sb, sl) == (b, l) =>
+            {
+                d
+            }
+            _ => return Err(format!("projection node {p} is split into heads another way")),
+        };
+        members.push(p);
+        members.extend(&chain.inner);
+        members.push(last);
+        split.push((weight, last));
+        if heads != shape(out(split[0].1)).map_or(0, |s| s[3]) {
+            return Err("the projections' head sizes differ".to_owned());
+        }
+    }
+    let head_dim = shape(out(split[0].1)).map_or(0, |s| s[3]);
+
+    // The append names the key and the value; the third split is the query.
+    let mut append_at = None;
+    let mut ropes: Vec<(usize, usize)> = Vec::new();
+    for (which, &(_, at)) in split.iter().enumerate() {
+        // A rotary embedding reads its input in several of its nodes.
+        let readers: Vec<usize> = consumers[at].iter().map(|&c| if let Kind::Inner(to) = kinds[c] { to } else { c }).collect();
+        let Some(&to) = readers.first().filter(|to| readers.iter().all(|r| r == *to)) else {
+            return Err(format!("the heads at node {at} are read by several kernels"));
+        };
+        match &kinds[to] {
+            Kind::Rope(rope) if rope.x == out(at) => ropes.push((which, to)),
+            Kind::KvAppend(append) if append.value.1 == out(at) => append_at = Some((which, to)),
+            _ => return Err(format!("the heads at node {at} go to node {to} ({})", nodes[to].op)),
+        }
+    }
+    let (Some((value_at, append_node)), [r0, r1]) = (append_at, ropes.as_slice()) else {
+        return Err("it has no cache append, or not two rotary embeddings".to_owned());
+    };
+    let Kind::KvAppend(append) = &kinds[append_node] else { return Err("it has no cache append".to_owned()) };
+    let (key_rope, query_rope) = if append.key.1 == out(r0.1) { (r0, r1) } else { (r1, r0) };
+    if append.key.1 != out(key_rope.1) || append.count != l {
+        return Err("the append does not take the rotated key".to_owned());
+    }
+    let (Kind::Rope(kr), Kind::Rope(qr)) = (&kinds[key_rope.1], &kinds[query_rope.1]) else {
+        return Err("a rotary embedding is missing".to_owned());
+    };
+    // `unsqueeze`s merged into one another are the same operand.
+    let rep = |r: Ref| match r {
+        Ref::Node { node, output } => match kinds[node] {
+            Kind::Same(first) => Ref::Node { node: first, output },
+            _ => r,
+        },
+        _ => r,
+    };
+    if rep(kr.cos) != rep(qr.cos) || rep(kr.sin) != rep(qr.sin) {
+        return Err("the key and the query are rotated by different angles".to_owned());
+    }
+    for rope in [kr, qr] {
+        members.extend(&rope.inner);
+    }
+    members.extend([key_rope.1, query_rope.1]);
+    members.extend(append_node - 3..=append_node);
+
+    // The attention over what the append returns.
+    let at = only(query_rope.1)?;
+    let node = &nodes[at];
+    if node.op != "aten._scaled_dot_product_flash_attention_for_cpu.default" || node.args.len() < 3 {
+        return Err(format!("the query goes to node {at} ({})", node.op));
+    }
+    let (key, value, grouped) = match &kinds[at] {
+        Kind::GqaSdpa(g) => {
+            members.extend(&g.inner);
+            (Some(g.key), Some(g.value), true)
+        }
+        Kind::Plain => (value_of(node.args.get(1)), value_of(node.args.get(2)), false),
+        _ => return Err("the attention is folded already".to_owned()),
+    };
+    // An in-place node's result is its receiver.
+    if value_of(node.args.first()) != Some(out(query_rope.1)) || key != Some(out(append_node - 1)) || value != Some(out(append_node)) {
+        return Err("the attention does not read the query and the appended caches".to_owned());
+    }
+    if node.kwargs.iter().any(|(name, _)| !matches!(name.as_str(), "dropout_p" | "is_causal" | "attn_mask" | "scale")) || node.args.len() > 5 {
+        return Err("the attention has an argument the kernel does not know".to_owned());
+    }
+    fn literal<'a, 'py>(py: Python<'py>, a: Option<&'a Arg>) -> Result<Option<&'a Bound<'py, PyAny>>, String> {
+        match a {
+            None => Ok(None),
+            Some(Arg::Literal(v)) if v.is_none(py) => Ok(None),
+            Some(Arg::Literal(v)) => Ok(Some(v.bind(py))),
+            Some(_) => Err("the attention has a computed option".to_owned()),
+        }
+    }
+    let unread = |_: PyErr| "the attention has an option that is not a number".to_owned();
+    let dropout = literal(py, arg_at(node, 3, "dropout_p"))?.map(|v| v.extract::<f64>()).transpose().map_err(unread)?;
+    let is_causal = literal(py, arg_at(node, 4, "is_causal"))?.map(|v| v.extract::<bool>()).transpose().map_err(unread)?;
+    let named = |name: &str| node.kwargs.iter().find(|(n, _)| n == name).map(|(_, a)| a);
+    let scale = literal(py, named("scale"))?.map(|v| v.extract::<f64>()).transpose().map_err(unread)?;
+    let mask = match named("attn_mask") {
+        Some(Arg::Value(r)) => Some(*r),
+        other => literal(py, other)?.map_or(Ok(None), |_| Err("the attention's mask is not a tensor".to_owned()))?,
+    };
+    if dropout.is_some_and(|p| p != 0.0) {
+        return Err("the attention has dropout".to_owned());
+    }
+    members.push(at);
+
+    // The heads merged again, the output projection and the first residual.
+    let merge = only(at)?;
+    let merged = match kinds[merge] {
+        Kind::Inner(last) => last,
+        _ => merge,
+    };
+    let Kind::ViewChain(chain) = &kinds[merged] else { return Err("the attention's heads are not merged by views".to_owned()) };
+    let wide = shape(out(query_rope.1)).map_or(0, |s| s[1] * s[3]);
+    let flat = [b, l, wide];
+    let mut to_flat = false;
+    let known = matches!(chain.steps.first(), Some(ViewStep::Transpose(1, 2)))
+        && chain.steps[1..].iter().all(|step| match step {
+            ViewStep::Contiguous => true,
+            ViewStep::View(to) | ViewStep::Reshape(to) => {
+                to_flat = true;
+                *to == flat
+            }
+            ViewStep::Transpose(..) => false,
+        });
+    if !known || !to_flat || chain.source != out(at) {
+        return Err("the attention's heads are merged another way".to_owned());
+    }
+    members.extend(&chain.inner);
+    members.push(merged);
+    let o = only(merged)?;
+    let weight_o = linear(o, out(merged)).ok_or("the merged heads do not go to a plain projection")?;
+    members.push(o);
+    let residual = |node: usize, a: Ref, b: Ref| match kinds[node] {
+        Kind::ResidualAdd(x, y) if (x, y) == (a, b) || (y, x) == (a, b) => Ok(()),
+        _ => Err(format!("node {node} ({}) is not the residual sum", nodes[node].op)),
+    };
+    let mid = only(o)?;
+    residual(mid, first.x, out(o))?;
+    members.push(mid);
+
+    // The second norm and the gated MLP.
+    let norm2 = consumers[mid]
+        .iter()
+        .find_map(|&c| match kinds[c] {
+            Kind::Inner(to) if matches!(kinds[to], Kind::RmsNorm(_)) => Some(to),
+            _ => None,
+        })
+        .ok_or("the first residual is not normed")?;
+    let Kind::RmsNorm(second) = &kinds[norm2] else { return Err("the first residual is not normed".to_owned()) };
+    if second.x != out(mid) {
+        return Err("the second norm reads something else".to_owned());
+    }
+    members.extend(second.inner);
+    members.push(norm2);
+    let [m0, m1] = consumers[norm2].as_slice() else { return Err("the second norm is not read by two projections".to_owned()) };
+    let act = match kinds[only(*m0)?] {
+        Kind::Inner(to) => to,
+        _ => only(*m0)?,
+    };
+    let Kind::SiluMul(silu) = &kinds[act] else { return Err("the MLP is not silu(gate) * up".to_owned()) };
+    let (gate, up) = if silu.gate == out(*m0) { (*m0, *m1) } else { (*m1, *m0) };
+    if silu.gate != out(gate) || silu.up != out(up) || only(gate)? != silu.silu || only(up)? != act {
+        return Err("the MLP is not silu(gate) * up".to_owned());
+    }
+    let weight_gate = linear(gate, out(norm2)).ok_or("the gate projection has a bias or another input")?;
+    let weight_up = linear(up, out(norm2)).ok_or("the up projection has a bias or another input")?;
+    let down = only(act)?;
+    let weight_down = linear(down, out(act)).ok_or("the down projection has a bias or another input")?;
+    let last = only(down)?;
+    residual(last, out(mid), out(down))?;
+    members.extend([gate, silu.silu, up, act, down, last]);
+
+    members.sort_unstable();
+    members.dedup();
+    if members.last() != Some(&last) {
+        return Err("its last sum is not its last node".to_owned());
+    }
+    let inside = |node: usize| members.binary_search(&node).is_ok();
+    // The length and the caches as the append's in-place nodes hand them on: a
+    // prompt that starts a cache returns them. A reader between the layer's
+    // nodes is refused below, since a write reaches what it reads.
+    let mut receivers = Vec::new();
+    let in_place = [(append_node - 2, append.length), (append_node - 1, append.key.0), (append_node, append.value.0)];
+    for &member in &members[..members.len() - 1] {
+        if returned[member] || consumers[member].iter().any(|&c| !inside(c)) {
+            if let Some(&receiver) = in_place.iter().find(|(node, _)| *node == member) {
+                receivers.push(receiver);
+                continue;
+            }
+            return Err(format!("node {member} ({}) is read outside the layer", nodes[member].op));
+        }
+    }
+    let mut operands = Vec::new();
+    for between in (members[0]..last).filter(|&i| !inside(i)) {
+        // A cache made on the spot: it reads nothing, and whatever reads or
+        // writes it is the layer, comes after it, or is refused here in turn.
+        if nodes[between].op == "aten.zeros.default" && nodes[between].args.iter().chain(nodes[between].kwargs.iter().map(|(_, a)| a)).all(|a| value_of(Some(a)).is_none()) {
+            continue;
+        }
+        if !CSE_OPS.contains(&nodes[between].op.as_str()) {
+            return Err(format!("node {between} ({}) lies between its nodes", nodes[between].op));
+        }
+        operands.clear();
+        operands.extend(nodes[between].args.iter().chain(nodes[between].kwargs.iter().map(|(_, a)| a)).filter_map(|a| value_of(Some(a))));
+        if root_written(out(between)) || operands.iter().any(|&r| root_written(r)) {
+            return Err(format!("a write may reach node {between} ({}), which lies between its nodes", nodes[between].op));
+        }
+    }
+    let views = members
+        .iter()
+        .map(|&m| match &kinds[m] {
+            Kind::ViewChain(chain) => chain.steps.len() as u64,
+            Kind::ResidualAdd(..) => 1,
+            _ => 0,
+        })
+        .sum();
+    let weight = |which: usize| split[which].0;
+    let layer = Layer {
+        members: Vec::with_capacity(members.len()),
+        x: first.x,
+        norms: [(first.weight, first.eps), (second.weight, second.eps)],
+        weights: [weight(query_rope.0), weight(key_rope.0), weight(value_at), weight_o, weight_gate, weight_up, weight_down],
+        cos: qr.cos,
+        sin: qr.sin,
+        length: append.length,
+        step: append.step,
+        key: append.key.0,
+        value: append.value.0,
+        mask,
+        scale,
+        is_causal: is_causal.unwrap_or(false),
+        head_dim,
+        views,
+        grouped,
+        receivers,
+    };
+    Ok(Some((members, layer)))
+}
+
+/// The caches behind the attention at `at`, `Ok(None)` when neither operand is
+/// a grouped-query repeat (nothing to do, nothing to report), or why not.
+///
+/// A repeat is `u = unsqueeze(c, 2)` (through full-range slices or aliases),
+/// `e = expand(u, [b, hk, r, s, d])`, `k = reshape(e, [b, hk * r, s, d])`: head
+/// `h` of `k` is head `h / r` of `c`, the rule the attention kernel applies
+/// itself when handed `c`. Each chain node must be read only by the next, and
+/// no node may write between the chain's first node and the attention, since
+/// the copy would have frozen the cache at the chain and `c` is read later.
+fn match_gqa_sdpa(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    at: usize,
+) -> Result<Option<GqaSdpa>, String> {
+    let nodes = &trace.nodes;
+    let shape = |r: Ref| trace.meta_of(r).map(|m| m.shape.clone());
+    // `Ok(None)`: this operand is not a repeat at all.
+    let chain = |operand: Ref, reader: usize| -> Result<Option<(Ref, Vec<usize>)>, String> {
+        let Ref::Node { node: k, output: 0 } = operand else { return Ok(None) };
+        if !matches!(nodes[k].op.as_str(), "aten.reshape.default" | "aten._unsafe_view.default" | "aten.view.default") {
+            return Ok(None);
+        }
+        let Some(Ref::Node { node: e, output: 0 }) = value_of(arg_at(&nodes[k], 0, "self")) else { return Ok(None) };
+        if nodes[e].op != "aten.expand.default" {
+            return Ok(None);
+        }
+        let mut folded = vec![k, e];
+        let mut at_node = value_of(arg_at(&nodes[e], 0, "self")).ok_or("the expand has no tensor operand")?;
+        let mut saw_unsqueeze = false;
+        let source = loop {
+            let Ref::Node { node: u, output: 0 } = at_node else { break at_node };
+            let op = nodes[u].op.as_str();
+            let full_slice = op == "aten.slice.Tensor"
+                && shape(at_node).is_some()
+                && value_of(arg_at(&nodes[u], 0, "self")).and_then(shape) == shape(at_node);
+            if op == "aten.unsqueeze.default" && !saw_unsqueeze {
+                if int_arg(py, arg_at(&nodes[u], 1, "dim")) != Some(2) {
+                    return Err(format!("unsqueeze node {u} is not at dim 2"));
+                }
+                saw_unsqueeze = true;
+            } else if !(full_slice || op == "aten.alias.default") {
+                break at_node;
+            }
+            folded.push(u);
+            at_node = value_of(arg_at(&nodes[u], 0, "self")).ok_or("a repeat link has no tensor operand")?;
+        };
+        if !saw_unsqueeze {
+            return Err(format!("the expand at node {e} does not repeat an unsqueezed cache"));
+        }
+        folded.sort_unstable();
+        // Each link read only by the next one, the last by the attention.
+        for &f in &folded {
+            if returned[f] || !matches!(kinds[f], Kind::Plain) {
+                return Err(format!("repeat node {f} is returned or already folded"));
+            }
+            let next = consumers[f].as_slice();
+            if next.len() != 1 || !(folded.contains(&next[0]) || next[0] == reader) {
+                return Err(format!("repeat node {f} is read outside its chain"));
+            }
+        }
+        let (Some(c), Some(es), Some(ks)) = (shape(source), shape(Ref::Node { node: e, output: 0 }), shape(operand)) else {
+            return Err("a repeat link is not a recorded tensor".to_owned());
+        };
+        let ok = c.len() == 4
+            && es.len() == 5
+            && ks.len() == 4
+            && es == vec![c[0], c[1], es[2], c[2], c[3]]
+            && ks == vec![c[0], c[1] * es[2], c[2], c[3]];
+        if !ok {
+            return Err(format!("the repeat {c:?} -> {es:?} -> {ks:?} is not a head repeat"));
+        }
+        if let Some(w) = (folded[0]..reader).find(|&i| {
+            is_mutating(&nodes[i].op) || MUTATES_WITHOUT_UNDERSCORE.contains(&nodes[i].op.as_str())
+        }) {
+            return Err(format!("node {w} ({}) writes between the repeat and the attention", nodes[w].op));
+        }
+        Ok(Some((source, folded)))
+    };
+    // Positional only: the replay swaps arguments 1 and 2.
+    if nodes[at].args.len() < 3 {
+        return Ok(None);
+    }
+    let (Some(key), Some(value)) = (value_of(arg_at(&nodes[at], 1, "key")), value_of(arg_at(&nodes[at], 2, "value"))) else {
+        return Ok(None);
+    };
+    let (key_chain, value_chain) = (chain(key, at)?, chain(value, at)?);
+    let (Some((key, mut inner)), Some((value, more))) = (key_chain, value_chain) else {
+        return Ok(None);
+    };
+    for (name, r) in [("key", key), ("value", value)] {
+        match trace.meta_of(r) {
+            Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu") => {}
+            // On `mps` the attention op takes the grouped caches as they are
+            // too: the fused Metal kernel indexes key/value heads by group
+            // (`sdpa_metal`), and the unfused branch repeats them itself
+            // (#536: the prefill's 60 repeat copies a forward).
+            Some(m) if m.device.starts_with("mps") => {}
+            Some(m) => return Err(format!("the {name} cache is torch.{} on {}", m.dtype.name(), m.device)),
+            None => return Err(format!("the {name} cache is not a recorded tensor")),
+        }
+    }
+    inner.extend(more);
+    inner.sort_unstable();
+    Ok(Some(GqaSdpa { inner, key, value }))
+}
+
+/// Devices the fused kernels run on: the host's, and `mps` (`fused_metal`).
+fn fused_device(label: &str) -> bool {
+    label.starts_with("cpu") || (cfg!(target_vendor = "apple") && label.starts_with("mps"))
+}
+
+fn int_arg(py: Python<'_>, a: Option<&Arg>) -> Option<i64> {
+    match a {
+        Some(Arg::Literal(v)) => v.bind(py).extract::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// The cache append whose positions node `p` makes: `Ok(None)` when `p` and the
+/// three nodes after it are not one, or why a likely one is not taken.
+///
+/// The four have to be next to each other. Then nothing can read a cache or the
+/// length between two of the writes, and running all of them at the last is the
+/// recorded order.
+fn match_kv_append(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    p: usize,
+) -> Result<Option<KvAppend>, String> {
+    let Some(run) = trace.nodes.get(p..p + 4) else { return Ok(None) };
+    let ops = ["aten.add.Tensor", "aten.add_.Scalar", "aten.index_copy_.default", "aten.index_copy_.default"];
+    if !run.iter().zip(ops).all(|(node, op)| node.op == op) || !kinds[p..p + 4].iter().all(|k| matches!(k, Kind::Plain)) {
+        return Ok(None);
+    }
+    let tensor = |node: usize, index: usize, name: &str| value_of(arg_at(&run[node], index, name));
+    let (Some(range), Some(length)) = (node_of(arg_at(&run[0], 0, "self")), tensor(0, 1, "other")) else {
+        return Ok(None);
+    };
+    let range = &trace.nodes[range];
+    if range.op != "aten.arange.default" || tensor(1, 0, "self") != Some(length) || arity(&run[0]) != 2 {
+        return Ok(None);
+    }
+    let (Some(count), Some(step)) = (int_arg(py, arg_at(range, 0, "end")), int_arg(py, arg_at(&run[1], 1, "other"))) else {
+        return Err("its length or its step is not a recorded integer".to_owned());
+    };
+    let count = usize::try_from(count).map_err(|_| "its length is negative".to_owned())?;
+    if count == 0 || arity(&run[1]) != 2 {
+        return Err("it writes nothing, or the step has an alpha".to_owned());
+    }
+    if returned[p] || consumers[p] != [p + 2, p + 3] {
+        return Err("its positions are read by something else".to_owned());
+    }
+    let here = Ref::Node { node: p, output: 0 };
+    let mut writes = Vec::with_capacity(2);
+    for node in [2, 3] {
+        if arity(&run[node]) != 4 || int_arg(py, arg_at(&run[node], 1, "dim")) != Some(2) || tensor(node, 2, "index") != Some(here) {
+            return Err(format!("node {} does not write those positions of dim 2", p + node));
+        }
+        let (Some(cache), Some(source)) = (tensor(node, 0, "self"), tensor(node, 3, "source")) else {
+            return Err(format!("node {} does not write a tensor to a tensor", p + node));
+        };
+        for r in [cache, source] {
+            match trace.meta_of(r) {
+                Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu") && m.shape.len() == 4 => {}
+                Some(m) => return Err(format!("an operand is torch.{}{:?} on {}", m.dtype.name(), m.shape, m.device)),
+                None => return Err("an operand is not a recorded tensor".to_owned()),
+            }
+        }
+        writes.push((cache, source));
+    }
+    // A write that reads the length, or what the first write returns, would see
+    // it before the others have run.
+    let inside = |r: Ref| r == length || matches!(r, Ref::Node { node, .. } if node >= p);
+    if writes.iter().any(|&(cache, source)| inside(cache) || inside(source)) {
+        return Err("a write reads what another node of the append makes".to_owned());
+    }
+    Ok(Some(KvAppend {
+        length,
+        step,
+        count,
+        key: writes[0],
+        value: writes[1],
+        length_read: returned[p + 1] || !consumers[p + 1].is_empty(),
+        key_read: returned[p + 2] || !consumers[p + 2].is_empty(),
+    }))
+}
+
+struct FoundRope {
+    plan: Rope,
+    last: usize,
+}
+
+/// The rotary embedding around the `neg` at `ng`, or why not.
+fn match_rope(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    ng: usize,
+) -> Result<FoundRope, String> {
+    let nodes = &trace.nodes;
+    let sole = |from: usize, want: &str| -> Result<usize, String> {
+        if returned[from] {
+            return Err(format!("the trace returns the result of node {from}"));
+        }
+        match consumers[from].as_slice() {
+            [one] if nodes[*one].op == want && matches!(kinds[*one], Kind::Plain) => Ok(*one),
+            [one] if nodes[*one].op == want => Err(format!("node {one} is already folded")),
+            [one] => Err(format!("node {from} is read by {} ({one}), not {want}", nodes[*one].op)),
+            many => Err(format!("node {from} is read by {} nodes, not one {want}", many.len())),
+        }
+    };
+    let int = |a: Option<&Arg>| -> Option<i64> {
+        match a {
+            Some(Arg::Literal(v)) => v.bind(py).extract::<i64>().ok(),
+            _ => None,
+        }
+    };
+    // `slice(x, -1, start, end, 1)` over the last dim, as `(x, start, end)` resolved against it.
+    let last_dim_slice = |i: usize| -> Result<(Ref, usize, usize), String> {
+        let node = &nodes[i];
+        if node.op != "aten.slice.Tensor" || !matches!(kinds[i], Kind::Plain) {
+            return Err(format!("node {i} is {}, not a plain aten.slice.Tensor", node.op));
+        }
+        let x = value_of(arg_at(node, 0, "self")).ok_or("a slice has no tensor operand")?;
+        let shape = &trace.meta_of(x).ok_or("a slice reads no recorded tensor")?.shape;
+        let rank = shape.len() as i64;
+        let dim = int(arg_at(node, 1, "dim")).unwrap_or(0);
+        if rank == 0 || (dim != -1 && dim != rank - 1) {
+            return Err(format!("slice node {i} is not over the last dim"));
+        }
+        let extent = shape[shape.len() - 1] as i64;
+        let clamp = |v: i64| -> i64 { if v < 0 { (v + extent).max(0) } else { v.min(extent) } };
+        let start = clamp(int(arg_at(node, 2, "start")).unwrap_or(0));
+        let end = clamp(int(arg_at(node, 3, "end")).unwrap_or(extent));
+        if int(arg_at(node, 4, "step")).unwrap_or(1) != 1 {
+            return Err(format!("slice node {i} has a step"));
+        }
+        Ok((x, start as usize, end as usize))
+    };
+    let x2 = node_of(arg_at(&nodes[ng], 0, "self")).ok_or("the neg does not read a node")?;
+    let (x, lo2, hi2) = last_dim_slice(x2)?;
+    if sole(x2, "aten.neg.default")? != ng {
+        return Err(format!("slice node {x2} is not read by the neg"));
+    }
+    let cat = sole(ng, "aten.cat.default")?;
+    let x1 = match arg_at(&nodes[cat], 0, "tensors") {
+        Some(Arg::List(items)) | Some(Arg::Tuple(items)) => match items.as_slice() {
+            [first, second] if node_of(Some(first)) == Some(ng) => {
+                node_of(Some(second)).ok_or("the cat's second operand is not a node")?
+            }
+            _ => return Err(format!("cat node {cat} is not cat([neg, x1])")),
+        },
+        _ => return Err(format!("cat node {cat} has no tensor list")),
+    };
+    let (x_again, lo1, hi1) = last_dim_slice(x1)?;
+    if x_again != x {
+        return Err("the two halves are slices of different tensors".to_owned());
+    }
+    if sole(x1, "aten.cat.default")? != cat {
+        return Err(format!("slice node {x1} is not read by the cat"));
+    }
+    let extent = *trace.meta_of(x).and_then(|m| m.shape.last()).ok_or("x has no last dim")?;
+    let rank = trace.meta_of(x).map(|m| m.shape.len()).unwrap_or(0) as i64;
+    let cat_dim = int(arg_at(&nodes[cat], 1, "dim")).unwrap_or(0);
+    if cat_dim != -1 && cat_dim != rank - 1 {
+        return Err(format!("cat node {cat} is not over the last dim"));
+    }
+    let half = extent / 2;
+    if extent % 2 != 0 || (lo1, hi1, lo2, hi2) != (0, half, half, extent) {
+        return Err(format!(
+            "the halves are [{lo1}:{hi1}] and [{lo2}:{hi2}] of {extent}, not [0:{half}] and [{half}:{extent}]"
+        ));
+    }
+    let other_of = |m: usize, mine: Ref| -> Option<Ref> {
+        let (a, b) = (value_of(arg_at(&nodes[m], 0, "self")), value_of(arg_at(&nodes[m], 1, "other")));
+        if arity(&nodes[m]) != 2 {
+            None
+        } else if a == Some(mine) {
+            b
+        } else if b == Some(mine) {
+            a
+        } else {
+            None
+        }
+    };
+    let m2 = sole(cat, "aten.mul.Tensor")?;
+    let sin = other_of(m2, Ref::Node { node: cat, output: 0 })
+        .ok_or_else(|| format!("product node {m2} does not multiply the cat by a tensor"))?;
+    let add = sole(m2, "aten.add.Tensor")?;
+    if arity(&nodes[add]) != 2 {
+        return Err(format!("add node {add} has an alpha"));
+    }
+    let m1_ref = other_of(add, Ref::Node { node: m2, output: 0 })
+        .ok_or_else(|| format!("add node {add} does not add the rotated product to a tensor"))?;
+    let Ref::Node { node: m1, output: 0 } = m1_ref else {
+        return Err(format!("add node {add} adds the rotated product to something that is not a product"));
+    };
+    if nodes[m1].op != "aten.mul.Tensor" || !matches!(kinds[m1], Kind::Plain) {
+        return Err(format!("node {m1} is {}, not a plain aten.mul.Tensor", nodes[m1].op));
+    }
+    if sole(m1, "aten.add.Tensor")? != add {
+        return Err(format!("product node {m1} is not read by the add"));
+    }
+    let cos = other_of(m1, x).ok_or_else(|| format!("product node {m1} does not multiply x by a tensor"))?;
+    for (name, reference) in [("x", x), ("cos", cos), ("sin", sin)] {
+        match trace.meta_of(reference) {
+            Some(meta) if meta.dtype == TorchDType::Float32 && fused_device(&meta.device) => {
+                if meta.shape.len() != 4 {
+                    return Err(format!("the {name} is {}-D, and the fused kernel takes 4-D", meta.shape.len()));
+                }
+            }
+            Some(meta) => {
+                return Err(format!(
+                    "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",
+                    meta.dtype.name(),
+                    meta.device
+                ))
+            }
+            None => return Err(format!("the {name} is not a recorded tensor")),
+        }
+    }
+    let mut inner = vec![x1, x2, ng, cat, m1, m2];
+    inner.sort_unstable();
+    Ok(FoundRope { plan: Rope { inner, x, cos, sin }, last: add })
+}
+
+struct FoundSilu {
+    plan: SiluMul,
+    last: usize,
+}
+
+fn match_silu_mul(
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    sl: usize,
+) -> Result<FoundSilu, String> {
+    let nodes = &trace.nodes;
+    if returned[sl] {
+        return Err(format!("the trace returns the result of node {sl}"));
+    }
+    let m = match consumers[sl].as_slice() {
+        [one] if nodes[*one].op == "aten.mul.Tensor" => *one,
+        [one] => return Err(format!("node {sl} is read by {} ({one}), not aten.mul.Tensor", nodes[*one].op)),
+        many => return Err(format!("node {sl} is read by {} nodes, not one aten.mul.Tensor", many.len())),
+    };
+    if !matches!(kinds[m], Kind::Plain) || arity(&nodes[m]) != 2 {
+        return Err(format!("product node {m} is already folded or has more than two operands"));
+    }
+    let gate = value_of(arg_at(&nodes[sl], 0, "self")).ok_or("silu has no tensor operand")?;
+    let (a, b) = (arg_at(&nodes[m], 0, "self"), arg_at(&nodes[m], 1, "other"));
+    let (up, silu_first) = if node_of(a) == Some(sl) {
+        (value_of(b), true)
+    } else if node_of(b) == Some(sl) {
+        (value_of(a), false)
+    } else {
+        (None, true)
+    };
+    let up = up.ok_or_else(|| format!("product node {m} does not multiply the silu by a tensor"))?;
+    if up == (Ref::Node { node: sl, output: 0 }) {
+        return Err(format!("product node {m} multiplies the silu by itself"));
+    }
+    for (name, reference) in [("gate", gate), ("up", up)] {
+        match trace.meta_of(reference) {
+            Some(meta) if meta.dtype == TorchDType::Float32 && fused_device(&meta.device) => {}
+            Some(meta) => {
+                return Err(format!(
+                    "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",
+                    meta.dtype.name(),
+                    meta.device
+                ))
+            }
+            None => return Err(format!("the {name} is not a recorded tensor")),
+        }
+    }
+    match (trace.meta_of(gate), trace.meta_of(up)) {
+        (Some(g), Some(u)) if g.shape != u.shape => {
+            return Err(format!("the gate {:?} and the up {:?} differ in shape", g.shape, u.shape))
+        }
+        _ => {}
+    }
+    Ok(FoundSilu { plan: SiluMul { silu: sl, gate, up, silu_first }, last: m })
+}
+
+struct Found {
+    plan: RmsNorm,
+    last: usize,
+}
+
+fn match_rms_norm(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    p: usize,
+) -> Result<Found, String> {
+    let nodes = &trace.nodes;
+    let sole = |from: usize, want: &str| -> Result<usize, String> {
+        if returned[from] {
+            return Err(format!("the trace returns the result of node {from}"));
+        }
+        match consumers[from].as_slice() {
+            [one] if nodes[*one].op == want => Ok(*one),
+            [one] => Err(format!("node {from} is read by {} ({one}), not {want}", nodes[*one].op)),
+            many => Err(format!("node {from} is read by {} nodes, not one {want}", many.len())),
+        }
+    };
+    let x = value_of(arg_at(&nodes[p], 0, "self")).ok_or("pow has no tensor operand")?;
+
+    let m = sole(p, "aten.mean.dim")?;
+    if node_of(arg_at(&nodes[m], 0, "self")) != Some(p) {
+        return Err(format!("mean node {m} does not read the pow"));
+    }
+    let dim_is_last = match arg_at(&nodes[m], 1, "dim") {
+        Some(Arg::Tuple(items)) | Some(Arg::List(items)) => match items.as_slice() {
+            [Arg::Literal(d)] => d.bind(py).extract::<i64>().map(|d| d == -1).unwrap_or(false),
+            _ => false,
+        },
+        _ => false,
+    };
+    let keepdim = match arg_at(&nodes[m], 2, "keepdim") {
+        Some(Arg::Literal(k)) => k.bind(py).extract::<bool>().unwrap_or(false),
+        _ => false,
+    };
+    if !dim_is_last || !keepdim || arity(&nodes[m]) != 3 {
+        return Err(format!("mean node {m} is not mean(-1, keepdim=True)"));
+    }
+
+    let a = sole(m, "aten.add.Scalar")?;
+    if node_of(arg_at(&nodes[a], 0, "self")) != Some(m) || arity(&nodes[a]) != 2 {
+        return Err(format!("add node {a} is not add(mean, scalar) without alpha"));
+    }
+    let eps = match arg_at(&nodes[a], 1, "other") {
+        Some(Arg::Literal(e)) => {
+            let bound = e.bind(py);
+            if bound.is_instance_of::<pyo3::types::PyFloat>() {
+                bound.extract::<f64>().ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+    .ok_or_else(|| format!("add node {a} adds something other than a Python float"))?;
+
+    let rs = sole(a, "aten.rsqrt.default")?;
+    if node_of(arg_at(&nodes[rs], 0, "self")) != Some(a) {
+        return Err(format!("rsqrt node {rs} does not read the add"));
+    }
+
+    let m1 = sole(rs, "aten.mul.Tensor")?;
+    let (s1, o1) = (arg_at(&nodes[m1], 0, "self"), arg_at(&nodes[m1], 1, "other"));
+    let reads_x = (node_of(o1) == Some(rs) && value_of(s1) == Some(x))
+        || (node_of(s1) == Some(rs) && value_of(o1) == Some(x));
+    if !reads_x || arity(&nodes[m1]) != 2 {
+        return Err(format!("product node {m1} is not x * rsqrt(...) over the pow's own input"));
+    }
+
+    let m2 = sole(m1, "aten.mul.Tensor")?;
+    let (s2, o2) = (arg_at(&nodes[m2], 0, "self"), arg_at(&nodes[m2], 1, "other"));
+    if arity(&nodes[m2]) != 2 {
+        return Err(format!("product node {m2} has more than two operands"));
+    }
+    let (weight, weight_first) = if node_of(o2) == Some(m1) {
+        (value_of(s2), true)
+    } else if node_of(s2) == Some(m1) {
+        (value_of(o2), false)
+    } else {
+        (None, false)
+    };
+    let weight = weight.ok_or_else(|| format!("product node {m2} does not scale the normalised value by a tensor"))?;
+
+    for (name, reference) in [("input", x), ("weight", weight)] {
+        match trace.meta_of(reference) {
+            Some(meta) if meta.dtype == TorchDType::Float32 && fused_device(&meta.device) => {}
+            Some(meta) => {
+                return Err(format!(
+                    "the {name} is torch.{} on {}, and the fused kernel takes float32 on the host",
+                    meta.dtype.name(),
+                    meta.device
+                ))
+            }
+            None => return Err(format!("the {name} is not a recorded tensor")),
+        }
+    }
+    Ok(Found {
+        plan: RmsNorm { inner: [p, m, a, rs, m1], x, weight, eps, weight_first },
+        last: m2,
+    })
+}
+
+/// Counters a replay keeps (`torch._C._capture_replay_counters()`): the number
+/// of operators issued through the dispatcher, without it as a view, and as a
+/// fused kernel, since the last reset. A decode step's node count after
+/// fusion is these three added.
+static REPLAY_DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_VIEW_ONLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_RMS_NORM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_SILU_MUL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_ROPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_KV_APPEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_GQA_SDPA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_SAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_QUANTIZED_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FUSED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_NARROW_MASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_VIEW_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REPLAY_FALLBACK_REASONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A recorded `view` that had to copy (`aten::Unviewable::CopyInReplay`).
+pub(crate) fn note_view_copy() {
+    REPLAY_VIEW_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn note_fallback(reason: &str) {
+    REPLAY_FUSED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    if reasons.len() < 16 && !reasons.iter().any(|r| r == reason) {
+        reasons.push(reason.to_owned());
+    }
+}
+
+/// The steps inside one kernel in the replay's profile
+/// (`_C._capture_replay_profile`): each `lap` adds the time since the one
+/// before under its own name. Reads no clock while the profile is off.
+pub(crate) struct Laps(Option<std::time::Instant>);
+
+impl Laps {
+    pub(crate) fn begin() -> Self {
+        Laps(REPLAY_PROFILE.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now))
+    }
+
+    pub(crate) fn lap(&mut self, step: &str) {
+        if let Some(started) = self.0 {
+            profile_add(step, started);
+            self.0 = Some(std::time::Instant::now());
+        }
+    }
+}
+
+fn profile_add(op: &str, started: std::time::Instant) {
+    // `TORCHNATIVE_REPLAY_PROFILE_SYNC=1`: drain the Metal queue after every
+    // node, so a row is the node's device time and not only its enqueue
+    // (#536, the `mps` prefill). Slows the replay; for diagnosis only.
+    #[cfg(target_vendor = "apple")]
+    {
+        static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SYNC.get_or_init(|| matches!(std::env::var("TORCHNATIVE_REPLAY_PROFILE_SYNC").as_deref(), Ok("1"))) {
+            let _ = crate::device::shim_metal_synchronize();
+        }
+    }
+    let spent = started.elapsed().as_nanos() as u64;
+    let mut table = REPLAY_PROFILE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let row = table.entry(op.to_owned()).or_insert((0, 0));
+    row.0 += 1;
+    row.1 += spent;
+}
+
+#[pyfunction]
+#[pyo3(name = "_capture_replay_counters")]
+#[pyo3(signature = (reset = false))]
+fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, PyDict>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let take = |counter: &std::sync::atomic::AtomicU64| {
+        if reset { counter.swap(0, Relaxed) } else { counter.load(Relaxed) }
+    };
+    let out = PyDict::new(py);
+    out.set_item("dispatched", take(&REPLAY_DISPATCHES))?;
+    out.set_item("view_only", take(&REPLAY_VIEW_ONLY))?;
+    out.set_item("fused_rms_norm", take(&REPLAY_FUSED_RMS_NORM))?;
+    out.set_item("fused_silu_mul", take(&REPLAY_FUSED_SILU_MUL))?;
+    out.set_item("fused_rope", take(&REPLAY_FUSED_ROPE))?;
+    out.set_item("fused_kv_append", take(&REPLAY_FUSED_KV_APPEND))?;
+    out.set_item("gqa_sdpa", take(&REPLAY_GQA_SDPA))?;
+    out.set_item("same", take(&REPLAY_SAME))?;
+    out.set_item("view_copies", take(&REPLAY_VIEW_COPIES))?;
+    out.set_item("narrow_masks", take(&REPLAY_NARROW_MASKS))?;
+    out.set_item("quantized_linear", take(&REPLAY_QUANTIZED_LINEAR))?;
+    // Whole layers; their parts are in the counts above too.
+    out.set_item("decoder_layers", take(&REPLAY_LAYERS))?;
+    out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
+    let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    out.set_item("fallback_reasons", PyList::new(py, reasons.iter())?)?;
+    if reset {
+        reasons.clear();
+    }
+    Ok(out)
 }
 
 /// Live values during a replay, indexed the way `Ref` indexes them.
@@ -2298,6 +4273,62 @@ impl Env {
 impl PyCaptureTrace {
     fn __len__(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// This trace at the size `n`, from it (recorded at `n_self`) and `other`,
+    /// the same graph recorded at `n_other` (issue #536: a prompt length
+    /// should not cost a new record). The two must be the same program: the
+    /// same ops on the same references, equal literals but for integers, the
+    /// same constants. Every integer the two disagree on (a literal, a list
+    /// entry, a recorded shape) is `a * n + b` with `a`, `b` integers fitted
+    /// from the pair; one that does not fit, or anything else that differs,
+    /// is a `ValueError` naming it. Whether the fit is the program's rule is
+    /// not proven by two points: `agrees` against a third record is.
+    fn blend(&self, py: Python<'_>, other: PyRef<'_, PyCaptureTrace>, n_self: i64, n_other: i64, n: i64) -> PyResult<PyCaptureTrace> {
+        blend_traces(py, self, &other, n_self, n_other, n).map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    /// `None` when `other` is this program exactly (ops, references, literals,
+    /// recorded metadata, constants), else the first difference in words.
+    fn agrees(&self, py: Python<'_>, other: PyRef<'_, PyCaptureTrace>) -> Option<String> {
+        Blend { py, n_a: 0, n_b: 1, n: 0, strict: true }.trace(self, &other).err()
+    }
+
+    /// What a replay does with this trace's nodes (issue #536): how many are
+    /// issued as recorded, as views without the dispatcher, and folded into a
+    /// fused kernel, and every pattern the fuser looked at and did not take.
+    fn fusion<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let plan = self.plan(py);
+        let folded = plan.folded;
+        let out = PyDict::new(py);
+        out.set_item("nodes", self.nodes.len())?;
+        out.set_item("fused_rms_norm", plan.fused)?;
+        out.set_item("fused_silu_mul", plan.fused_silu_mul)?;
+        out.set_item("fused_rope", plan.fused_rope)?;
+        out.set_item("fused_kv_append", plan.fused_kv_append)?;
+        out.set_item("gqa_sdpa", plan.gqa_sdpa)?;
+        out.set_item("narrow_masks", plan.narrow_masks)?;
+        out.set_item("same", plan.same)?;
+        out.set_item("folded_into_fused", folded - plan.folded_views)?;
+        out.set_item("folded_views", plan.folded_views)?;
+        out.set_item("view_only", plan.view_only)?;
+        out.set_item("fast_residual_adds", plan.fast_adds)?;
+        out.set_item("maybe_noop_to", plan.maybe_noop_to)?;
+        // Kernels a replay issues: every node, less the ones folded away. Of
+        // those, `view_only` skip the dispatcher.
+        out.set_item("issued", self.nodes.len() - folded)?;
+        out.set_item("through_dispatcher", self.nodes.len() - (folded - plan.folded_views) - plan.same - plan.view_only - plan.fused - plan.fused_silu_mul - plan.fused_rope - plan.fused_kv_append - plan.narrow_masks)?;
+        out.set_item("refusals", PyList::new(py, plan.refusals.iter())?)?;
+        // Layers whose kernels above run as one call.
+        out.set_item("decoder_layers", plan.layers)?;
+        out.set_item("layer_refusals", PyList::new(py, plan.layer_refusals.iter())?)?;
+        Ok(out)
+    }
+
+    /// Whether the trace holds in-place ops and replays them in order.
+    #[getter]
+    fn in_place(&self) -> bool {
+        self.in_place
     }
 
     fn __repr__(&self) -> String {
@@ -2430,10 +4461,18 @@ impl PyCaptureTrace {
         py: Python<'py>,
         inputs: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyTuple>> {
-        let env = self.run(py, inputs)?;
+        // Issue #505: intermediate results stay `TensorBase` while the nodes
+        // run (see `tensor::DeferPromotion`); what is handed back is promoted
+        // here. An input, a constant or an in-place node's receiver is already
+        // the caller's own object and `promote_now` leaves it as it is.
+        let env = {
+            let _deferred = crate::tensor::DeferPromotion::begin();
+            self.run_releasing(py, inputs, true)?
+        };
         let mut out = Vec::with_capacity(self.outputs.len());
         for reference in &self.outputs {
-            out.push(env.get(py, *reference)?);
+            let value = env.get(py, *reference)?.unbind();
+            out.push(crate::tensor::promote_now(py, value)?.into_bound(py));
         }
         PyTuple::new(py, out)
     }
@@ -2454,6 +4493,14 @@ impl PyCaptureTrace {
         grad_outputs: Option<&Bound<'py, PyAny>>,
         wrt_constants: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        if self.in_place {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "torch._C capture: backward() over a trace recorded with in_place=True -- it \
+                 replays in-place writes in order, so the value a node read is no longer \
+                 there when its derivative would need it. Record the region without \
+                 in_place=True to differentiate it",
+            ));
+        }
         // Under `no_grad`, and for upstream's own reason rather than a
         // convenience. A backward runs *outside* the graph: upstream's engine
         // executes with grad mode off unless `create_graph=True`, so the
@@ -2587,7 +4634,285 @@ impl PyCaptureTrace {
         Ok(())
     }
 
+    /// Every node's results, kept: what `backward` reads.
     pub(crate) fn run<'py>(&self, py: Python<'py>, inputs: &Bound<'py, PyAny>) -> PyResult<Env> {
+        self.run_releasing(py, inputs, false)
+    }
+
+    /// For each node, the nodes whose results can be let go once it has run:
+    /// those no later node names and the trace does not return.
+    fn release_after(&self, py: Python<'_>) -> &Vec<Vec<usize>> {
+        let plan = self.plan(py);
+        self.release_after.get_or_init(|| {
+            // The last node that reads each node's results; itself if none does.
+            let mut last: Vec<usize> = (0..self.nodes.len()).collect();
+            let mut seen: Vec<usize> = Vec::new();
+            for (index, node) in self.nodes.iter().enumerate() {
+                seen.clear();
+                node.args.iter().for_each(|a| a.node_refs(&mut seen));
+                node.kwargs.iter().for_each(|(_, a)| a.node_refs(&mut seen));
+                // A node folded into a fused kernel reads its operands when the
+                // kernel runs, at the fused kernel's own position.
+                let at = match plan.kinds[index] {
+                    Kind::Inner(runs_at) => runs_at,
+                    _ => index,
+                };
+                // A merged node hands on its first's results at its own place.
+                if let Kind::Same(first) = plan.kinds[index] {
+                    last[first] = last[first].max(index);
+                }
+                if let Kind::Alias(Ref::Node { node: src, .. }) = plan.kinds[index] {
+                    last[src] = last[src].max(index);
+                }
+                for &read in &seen {
+                    if read < last.len() {
+                        last[read] = last[read].max(at);
+                    }
+                }
+            }
+            let mut returned = vec![false; self.nodes.len()];
+            for reference in &self.outputs {
+                if let Ref::Node { node, .. } = reference {
+                    if let Some(flag) = returned.get_mut(*node) {
+                        *flag = true;
+                    }
+                }
+            }
+            let mut after: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
+            for (node, &at) in last.iter().enumerate() {
+                if !returned[node] {
+                    after[at].push(node);
+                }
+            }
+            after
+        })
+    }
+
+    /// Issue node `index` as `kind` says and keep its results in `env`.
+    fn issue(&self, py: Python<'_>, env: &mut Env, index: usize, kind: Option<&Kind>) -> PyResult<()> {
+        match kind {
+            Some(Kind::Inner(_)) => {}
+            Some(Kind::Alias(src)) => {
+                REPLAY_SAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let v = env.get(py, *src)?.unbind();
+                env.nodes[index] = vec![v];
+            }
+            Some(Kind::Same(first)) => {
+                REPLAY_SAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let outs: Vec<Py<PyAny>> = env.nodes[*first].iter().map(|o| o.clone_ref(py)).collect();
+                env.nodes[index] = outs;
+            }
+            Some(Kind::RmsNorm(fused)) => {
+                let started = REPLAY_PROFILE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(std::time::Instant::now);
+                let slots = match self.rms_norm_fused(py, env, fused)? {
+                    Some(out) => {
+                        REPLAY_FUSED_RMS_NORM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(started) = started {
+                            profile_add("fused.rms_norm_f32", started);
+                        }
+                        vec![out]
+                    }
+                    None => {
+                        // The six operators, as recorded.
+                        for &inner in &fused.inner {
+                            let slots = self.exec_node(py, env, inner, false)?;
+                            env.nodes[inner] = slots;
+                        }
+                        self.exec_node(py, env, index, false)?
+                    }
+                };
+                env.nodes[index] = slots;
+            }
+            Some(Kind::MaskFromBool(keep)) => {
+                let started = REPLAY_PROFILE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(std::time::Instant::now);
+                let made = match env.get(py, *keep)?.cast::<PyTensorBase>() {
+                    Ok(keep) => crate::aten::attention_mask(py, &keep.borrow())?,
+                    Err(_) => None,
+                };
+                env.nodes[index] = match made {
+                    Some(mask) => {
+                        REPLAY_NARROW_MASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(started) = started {
+                            profile_add("fused.attention_mask", started);
+                        }
+                        vec![mask]
+                    }
+                    None => self.exec_node(py, env, index, false)?,
+                };
+            }
+            Some(Kind::GqaSdpa(fused)) => {
+                // The attention operator itself, as recorded, handed the
+                // caches: no fallback is needed, since every path of the
+                // operator takes fewer key/value heads than query heads.
+                REPLAY_GQA_SDPA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let slots = self.exec_node_with(py, env, index, false, &[(1, fused.key), (2, fused.value)])?;
+                env.nodes[index] = slots;
+            }
+            Some(Kind::Rope(fused)) => {
+                let started = REPLAY_PROFILE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(std::time::Instant::now);
+                let slots = match self.rope_fused(py, env, fused)? {
+                    Some(out) => {
+                        REPLAY_FUSED_ROPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(started) = started {
+                            profile_add("fused.rope_f32", started);
+                        }
+                        vec![out]
+                    }
+                    None => {
+                        // The six operators, as recorded, then the add.
+                        for &inner in &fused.inner {
+                            let slots = self.exec_node(py, env, inner, false)?;
+                            env.nodes[inner] = slots;
+                        }
+                        self.exec_node(py, env, index, false)?
+                    }
+                };
+                env.nodes[index] = slots;
+            }
+            Some(Kind::SiluMul(fused)) => {
+                let started = REPLAY_PROFILE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(std::time::Instant::now);
+                let slots = match self.silu_mul_fused(py, env, fused)? {
+                    Some(out) => {
+                        REPLAY_FUSED_SILU_MUL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(started) = started {
+                            profile_add("fused.silu_mul_f32", started);
+                        }
+                        vec![out]
+                    }
+                    None => {
+                        // The two operators, as recorded.
+                        let slots = self.exec_node(py, env, fused.silu, false)?;
+                        env.nodes[fused.silu] = slots;
+                        self.exec_node(py, env, index, false)?
+                    }
+                };
+                env.nodes[index] = slots;
+            }
+            Some(Kind::ViewChain(chain)) => {
+                let started = REPLAY_PROFILE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(std::time::Instant::now);
+                let source = env.get(py, chain.source)?;
+                let made = match source.cast::<PyTensorBase>() {
+                    Ok(source) => crate::aten::view_chain(py, &source.borrow(), &chain.steps)?,
+                    Err(_) => None,
+                };
+                let slots = match made {
+                    Some(out) => {
+                        REPLAY_VIEW_ONLY.fetch_add(chain.steps.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(started) = started {
+                            profile_add("fused.view_chain", started);
+                        }
+                        vec![out]
+                    }
+                    None => {
+                        for &inner in &chain.inner {
+                            let slots = self.exec_node(py, env, inner, true)?;
+                            env.nodes[inner] = slots;
+                        }
+                        self.exec_node(py, env, index, true)?
+                    }
+                };
+                env.nodes[index] = slots;
+            }
+            Some(Kind::KvAppend(append)) => {
+                let started = REPLAY_PROFILE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(std::time::Instant::now);
+                if self.kv_append(py, env, append)? {
+                    REPLAY_FUSED_KV_APPEND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(started) = started {
+                        profile_add("fused.kv_append_f32", started);
+                    }
+                    // An in-place node's result is its receiver.
+                    if append.length_read {
+                        env.nodes[index - 2] = vec![env.get(py, append.length)?.unbind()];
+                    }
+                    if append.key_read {
+                        env.nodes[index - 1] = vec![env.get(py, append.key.0)?.unbind()];
+                    }
+                    let value = env.get(py, append.value.0)?.unbind();
+                    env.nodes[index] = vec![value];
+                } else {
+                    // The four nodes, as recorded.
+                    for inner in index - 3..index {
+                        let slots = self.exec_node(py, env, inner, false)?;
+                        env.nodes[inner] = slots;
+                    }
+                    let slots = self.exec_node(py, env, index, false)?;
+                    env.nodes[index] = slots;
+                }
+            }
+            Some(Kind::ResidualAdd(a, b)) => {
+                let started = REPLAY_PROFILE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(std::time::Instant::now);
+                let slots = match self.residual_add(py, env, *a, *b)? {
+                    Some(out) => {
+                        REPLAY_VIEW_ONLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(started) = started {
+                            profile_add("aten.add.Tensor", started);
+                        }
+                        vec![out]
+                    }
+                    // The dispatcher, not the add kernel alone: a strided operand's sum keeps its
+                    // strides there, and a later `mean` adds up in the order they give (#536).
+                    None => self.exec_node(py, env, index, false)?,
+                };
+                env.nodes[index] = slots;
+            }
+            Some(Kind::Layer(layer)) => {
+                let started = REPLAY_PROFILE
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .then(std::time::Instant::now);
+                match self.decoder_layer(py, env, layer)? {
+                    Some(out) => {
+                        layer.count_parts();
+                        if let Some(started) = started {
+                            profile_add("fused.decoder_layer", started);
+                        }
+                        env.nodes[index] = vec![out];
+                        for &(node, receiver) in &layer.receivers {
+                            env.nodes[node] = vec![env.get(py, receiver)?.unbind()];
+                        }
+                    }
+                    // Its nodes one by one, each as it is issued without the layer.
+                    None => {
+                        for (member, kind) in &layer.members {
+                            self.issue(py, env, *member, Some(kind))?;
+                        }
+                    }
+                }
+            }
+            other => {
+                let slots = self.exec_node(py, env, index, matches!(other, Some(Kind::ViewOnly)))?;
+                env.nodes[index] = slots;
+            }
+        }
+        Ok(())
+    }
+
+    /// The nodes in recorded order. With `release`, a node's results are
+    /// dropped after the last node that reads them, as the eager program drops
+    /// its temporaries: held to the end, a 512-token prefill of SmolLM2-135M
+    /// kept every one of 2109 results alive, so each op wrote into memory the
+    /// process had not touched yet (#505). The returned `Env` then holds only
+    /// what the trace returns; reading anything else from it is the
+    /// "not produced" error.
+    fn run_releasing<'py>(
+        &self,
+        py: Python<'py>,
+        inputs: &Bound<'py, PyAny>,
+        release: bool,
+    ) -> PyResult<Env> {
         if is_active() {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "torch._C capture: cannot replay a trace while recording -- the replay's \
@@ -2609,12 +4934,14 @@ impl PyCaptureTrace {
             )));
         }
 
-        self.check_constants_are_fresh(py)?;
+        if !self.in_place {
+            self.check_constants_are_fresh(py)?;
+        }
 
         let mut env = Env {
             inputs: Vec::with_capacity(given.len()),
             consts: self.const_objects.iter().map(|c| c.clone_ref(py)).collect(),
-            nodes: Vec::with_capacity(self.nodes.len()),
+            nodes: (0..self.nodes.len()).map(|_| Vec::new()).collect(),
         };
         for (index, value) in given.iter().enumerate() {
             let tensor = value.cast::<PyTensorBase>().map_err(|_| {
@@ -2624,48 +4951,337 @@ impl PyCaptureTrace {
                     value.get_type().name().map(|n| n.to_string()).unwrap_or_default()
                 ))
             })?;
-            let seen = TensorMeta::of(tensor);
-            self.check_guard(index, &seen)?;
+            if !self.inputs[index].describes(tensor) {
+                self.check_guard(index, &TensorMeta::of(tensor))?;
+            }
             env.inputs.push(value.clone().unbind());
         }
 
-        for node in &self.nodes {
-            let args: PyResult<Vec<_>> = node.args.iter().map(|a| a.materialise(py, &env)).collect();
-            let args = PyTuple::new(py, args?)?;
-            let kwargs = PyDict::new(py);
-            for (name, arg) in &node.kwargs {
-                kwargs.set_item(name, arg.materialise(py, &env)?)?;
+        let release_after = release.then(|| self.release_after(py));
+        // The plan is a replay's: a trace read back for `backward` keeps every
+        // node's own result and is issued node by node.
+        let plan = release.then(|| self.plan(py));
+        let _narrow = plan.is_some_and(|p| p.narrow_masks > 0).then(crate::sdpa_decode::NarrowMasks::allow);
+        let (mut held, mut held_peak) = (0usize, 0usize);
+        for index in 0..self.nodes.len() {
+            let kind = plan.map(|p| &p.kinds[index]);
+            #[cfg(target_vendor = "apple")]
+            let blhd = plan.is_some_and(|p| p.blhd[index]);
+            #[cfg(target_vendor = "apple")]
+            if blhd {
+                crate::sdpa_metal::OUT_BLHD.with(|c| c.set(true));
             }
-            let produced =
-                crate::aten::aten_dispatch(py, &node.op, &args, Some(&kwargs))?.into_bound(py);
-            let slots = match sequence_items(&produced) {
-                Some(items) if node.sequence => items,
-                None if !node.sequence => vec![produced],
-                // A trace that recorded three results and got two back has met
-                // a shape it was not recorded under. Guarding the arity is the
-                // cheapest place dynamic shape shows itself -- `split` is the
-                // op where it will.
-                _ => {
-                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "torch._C capture: replaying {} returned a differently shaped result \
-                         than the recording did",
-                        node.op
-                    )))
+            self.issue(py, &mut env, index, kind).inspect_err(|err| self.note_where(py, &env, index, err))?;
+            // Not taken (an ineligible call): nothing may inherit the request.
+            // A stale flag would still give the right values, transposed strides.
+            #[cfg(target_vendor = "apple")]
+            if blhd {
+                crate::sdpa_metal::OUT_BLHD.with(|c| c.set(false));
+            }
+            held += 1;
+            held_peak = held_peak.max(held);
+            if let Some(after) = release_after {
+                for &done in &after[index] {
+                    drop(std::mem::take(&mut env.nodes[done]));
                 }
-            };
-            if slots.len() != node.outputs.len() {
-                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "torch._C capture: replaying {} returned {} results and the recording \
-                     had {}",
-                    node.op,
-                    slots.len(),
-                    node.outputs.len()
-                )));
+                held -= after[index].len();
             }
-            env.nodes.push(slots.into_iter().map(|s| s.unbind()).collect());
+        }
+        if release {
+            REPLAY_HELD_PEAK.store(held_peak, std::sync::atomic::Ordering::Relaxed);
         }
 
         Ok(env)
+    }
+
+    /// Adds to `err`, as a note, the node it came from and its operands' layouts:
+    /// an operator's own message says neither, and a replay has no Python frame.
+    fn note_where(&self, py: Python<'_>, env: &Env, index: usize, err: &PyErr) {
+        let node = &self.nodes[index];
+        let mut operands = Vec::new();
+        for arg in &node.args {
+            for_each_ref(arg, &mut |r| {
+                let Ok(value) = env.get(py, r) else { return };
+                let of = |name: &str| value.call_method0(name).map(|v| v.to_string()).unwrap_or_default();
+                let shape = value.getattr("shape").map(|v| v.to_string()).unwrap_or_default();
+                operands.push(format!("{shape} with strides {}", of("stride")));
+            });
+        }
+        let note = format!(
+            "torch._C capture: in the replay, at node {index} of {} ({}), whose operands are [{}]",
+            self.nodes.len(), node.op, operands.join("; ")
+        );
+        let _ = err.value(py).call_method1("add_note", (note,));
+    }
+
+    /// One recorded node, issued: its operands read out of `env`, the kernel
+    /// run, the result checked against what was recorded. `view_only` asks for
+    /// the dispatcher-free path of `aten::view_only_fast`; whatever it declines
+    /// goes through `aten_dispatch` as before.
+    fn exec_node(
+        &self,
+        py: Python<'_>,
+        env: &Env,
+        index: usize,
+        view_only: bool,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        self.exec_node_with(py, env, index, view_only, &[])
+    }
+
+    /// `exec_node` with the positional arguments in `swap` read from other values.
+    fn exec_node_with(
+        &self,
+        py: Python<'_>,
+        env: &Env,
+        index: usize,
+        view_only: bool,
+        swap: &[(usize, Ref)],
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        let node = &self.nodes[index];
+        let args: PyResult<Vec<_>> = node
+            .args
+            .iter()
+            .enumerate()
+            .map(|(k, a)| match swap.iter().find(|(at, _)| *at == k) {
+                Some((_, r)) => env.get(py, *r),
+                None => a.materialise(py, env),
+            })
+            .collect();
+        let args = PyTuple::new(py, args?)?;
+        // No dictionary for a node recorded without keywords (most of them).
+        let kwargs = if node.kwargs.is_empty() {
+            None
+        } else {
+            let kwargs = PyDict::new(py);
+            for (name, arg) in &node.kwargs {
+                kwargs.set_item(name, arg.materialise(py, env)?)?;
+            }
+            Some(kwargs)
+        };
+        let started = REPLAY_PROFILE
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(std::time::Instant::now);
+        let fast = if view_only {
+            crate::aten::view_only_fast(py, &node.op, &args, kwargs.as_ref())?
+        } else {
+            None
+        };
+        let produced = match fast {
+            Some(out) => {
+                REPLAY_VIEW_ONLY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                out.into_bound(py)
+            }
+            None if node.op == crate::quant::QUANTIZED_LINEAR_OP => {
+                REPLAY_QUANTIZED_LINEAR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::quant::quantized_linear_call(py, &args)?.into_bound(py)
+            }
+            None if node.op == crate::quant::QUANTIZED_EMBEDDING_OP => {
+                crate::quant::quantized_embedding_call(py, &args)?.into_bound(py)
+            }
+            None => {
+                REPLAY_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::aten::aten_dispatch(py, &node.op, &args, kwargs.as_ref())?.into_bound(py)
+            }
+        };
+        if let Some(started) = started {
+            profile_add(&node.op, started);
+        }
+        let slots = match sequence_items(&produced) {
+            Some(items) if node.sequence => items,
+            None if !node.sequence => vec![produced],
+            // A trace that recorded three results and got two back has met
+            // a shape it was not recorded under. Guarding the arity is the
+            // cheapest place dynamic shape shows itself -- `split` is the
+            // op where it will.
+            _ => {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "torch._C capture: replaying {} returned a differently shaped result \
+                     than the recording did",
+                    node.op
+                )))
+            }
+        };
+        if slots.len() != node.outputs.len() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "torch._C capture: replaying {} returned {} results and the recording \
+                 had {}",
+                node.op,
+                slots.len(),
+                node.outputs.len()
+            )));
+        }
+        // The arguments first: they hold the last references to what the
+        // caller releases next.
+        drop(args);
+        drop(kwargs);
+        Ok(slots.into_iter().map(|s| s.unbind()).collect())
+    }
+
+    /// The fused RMSNorm of `fused`, or `None` when this call is not one the
+    /// kernel takes (the reason is kept for `fusion()`), in which case the
+    /// caller issues the six recorded operators.
+    fn rms_norm_fused(
+        &self,
+        py: Python<'_>,
+        env: &Env,
+        fused: &RmsNorm,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let x = env.get(py, fused.x)?;
+        let weight = env.get(py, fused.weight)?;
+        let (Ok(x), Ok(weight)) = (x.extract::<PyTensorBase>(), weight.extract::<PyTensorBase>())
+        else {
+            note_fallback("an operand is not a tensor");
+            return Ok(None);
+        };
+        match crate::aten::rms_norm_f32_fused(py, &x, &weight, fused.eps, fused.weight_first)? {
+            Ok(out) => Ok(Some(out)),
+            Err(reason) => {
+                note_fallback(&reason);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The fused rotary embedding of `fused`, or `None` (reason kept) when this
+    /// call is not one the kernel takes.
+    fn rope_fused(&self, py: Python<'_>, env: &Env, fused: &Rope) -> PyResult<Option<Py<PyAny>>> {
+        let x = env.get(py, fused.x)?;
+        let cos = env.get(py, fused.cos)?;
+        let sin = env.get(py, fused.sin)?;
+        let (Ok(x), Ok(cos), Ok(sin)) =
+            (x.extract::<PyTensorBase>(), cos.extract::<PyTensorBase>(), sin.extract::<PyTensorBase>())
+        else {
+            note_fallback("an operand is not a tensor");
+            return Ok(None);
+        };
+        match crate::aten::rope_f32_fused(py, &x, &cos, &sin)? {
+            Ok(out) => Ok(Some(out)),
+            Err(reason) => {
+                note_fallback(&reason);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The fused SiLU times up of `fused`, or `None` (reason kept) when this
+    /// call is not one the kernel takes.
+    fn silu_mul_fused(
+        &self,
+        py: Python<'_>,
+        env: &Env,
+        fused: &SiluMul,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let gate = env.get(py, fused.gate)?;
+        let up = env.get(py, fused.up)?;
+        let (Ok(gate), Ok(up)) = (gate.extract::<PyTensorBase>(), up.extract::<PyTensorBase>()) else {
+            note_fallback("an operand is not a tensor");
+            return Ok(None);
+        };
+        match crate::aten::silu_mul_f32_fused(py, &gate, &up, fused.silu_first)? {
+            Ok(out) => Ok(Some(out)),
+            Err(reason) => {
+                note_fallback(&reason);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The whole layer, or `None` (reason kept, nothing written) when the
+    /// kernel does not take these operands.
+    fn decoder_layer(&self, py: Python<'_>, env: &Env, layer: &Layer) -> PyResult<Option<Py<PyAny>>> {
+        let refs = [layer.x, layer.norms[0].0, layer.norms[1].0, layer.cos, layer.sin, layer.length, layer.key, layer.value];
+        let mut held = Vec::with_capacity(16);
+        for r in refs.into_iter().chain(layer.weights).chain(layer.mask) {
+            match env.get(py, r)?.cast_into::<PyTensorBase>() {
+                Ok(t) => held.push(t),
+                Err(_) => {
+                    note_fallback("an operand is not a tensor");
+                    return Ok(None);
+                }
+            }
+        }
+        let done = {
+            let t: Vec<_> = held.iter().map(|t| t.borrow()).collect();
+            let weights: [&PyTensorBase; 7] = std::array::from_fn(|k| &*t[8 + k]);
+            crate::decoder_layer::decoder_layer_f32(
+                py,
+                &crate::decoder_layer::Operands {
+                    x: &t[0],
+                    norms: [(&t[1], layer.norms[0].1), (&t[2], layer.norms[1].1)],
+                    weights,
+                    cos: &t[3],
+                    sin: &t[4],
+                    length: &t[5],
+                    step: layer.step,
+                    key: &t[6],
+                    value: &t[7],
+                    mask: layer.mask.map(|_| &*t[15]),
+                    scale: layer.scale,
+                    is_causal: layer.is_causal,
+                    head_dim: layer.head_dim,
+                },
+            )?
+        };
+        match done {
+            Ok(out) => {
+                // What the dispatcher does for the receiver of an in-place operator.
+                for written in &held[5..8] {
+                    note_write(written);
+                }
+                Ok(Some(out))
+            }
+            Err(reason) => {
+                note_fallback(&reason);
+                Ok(None)
+            }
+        }
+    }
+
+    /// The cache append, all of it, or false with nothing written when
+    /// `aten::kv_append_f32` does not take these operands.
+    fn kv_append(&self, py: Python<'_>, env: &Env, append: &KvAppend) -> PyResult<bool> {
+        let (length, key, value) =
+            (env.get(py, append.length)?, env.get(py, append.key.0)?, env.get(py, append.value.0)?);
+        let (key_new, value_new) = (env.get(py, append.key.1)?, env.get(py, append.value.1)?);
+        let (Ok(length), Ok(key), Ok(value), Ok(key_new), Ok(value_new)) = (
+            length.cast::<PyTensorBase>(),
+            key.cast::<PyTensorBase>(),
+            value.cast::<PyTensorBase>(),
+            key_new.cast::<PyTensorBase>(),
+            value_new.cast::<PyTensorBase>(),
+        ) else {
+            note_fallback("an operand is not a tensor");
+            return Ok(false);
+        };
+        let done = crate::aten::kv_append_f32(
+            &length.borrow(),
+            append.step,
+            append.count,
+            [(&key.borrow(), &key_new.borrow()), (&value.borrow(), &value_new.borrow())],
+        )?;
+        if let Err(reason) = done {
+            note_fallback(&reason);
+            return Ok(false);
+        }
+        // What the dispatcher does for the receiver of an in-place operator.
+        for written in [length, key, value] {
+            note_write(written);
+        }
+        Ok(true)
+    }
+
+    /// The sum of a residual, or `None` when `aten::residual_add_f32` does not
+    /// take these operands and the add kernel has to.
+    fn residual_add(&self, py: Python<'_>, env: &Env, a: Ref, b: Ref) -> PyResult<Option<Py<PyAny>>> {
+        let (a, b) = (env.get(py, a)?, env.get(py, b)?);
+        match (a.cast::<PyTensorBase>(), b.cast::<PyTensorBase>()) {
+            (Ok(a), Ok(b)) => crate::aten::residual_add_f32(py, &a.borrow(), &b.borrow()),
+            _ => Ok(None),
+        }
+    }
+
+    fn plan(&self, py: Python<'_>) -> &Plan {
+        self.plan.get_or_init(|| build_plan(py, self))
     }
 
     fn check_guard(&self, index: usize, seen: &TensorMeta) -> PyResult<()> {
@@ -2706,6 +5322,46 @@ fn not_recording() -> PyErr {
 }
 
 #[pyfunction]
+#[pyo3(name = "_capture_replay_profile")]
+#[pyo3(signature = (enable = None))]
+fn capture_replay_profile<'py>(
+    py: Python<'py>,
+    enable: Option<bool>,
+) -> PyResult<Bound<'py, PyDict>> {
+    if let Some(enable) = enable {
+        REPLAY_PROFILE.store(enable, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut table = REPLAY_PROFILE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let out = PyDict::new(py);
+    for (op, (calls, nanoseconds)) in std::mem::take(&mut *table) {
+        out.set_item(op, (calls, nanoseconds))?;
+    }
+    Ok(out)
+}
+
+/// The most node results the last `replay` on any thread held at once
+/// (`torch._C._capture_replay_held_peak()`, issue #505): what shows that a
+/// result is let go after its last reader instead of at the end of the call.
+static REPLAY_HELD_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[pyfunction]
+#[pyo3(name = "_capture_replay_held_peak")]
+fn capture_replay_held_peak() -> usize {
+    REPLAY_HELD_PEAK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where a replay's time goes, by operator (issue #505): while on, `run` times
+/// each node's dispatch. `_capture_replay_profile(True)` turns it on,
+/// `_capture_replay_profile()` returns `{op: (calls, nanoseconds)}` since the
+/// last reading and empties the table. Off, a replay pays one relaxed load a
+/// node. The clock read costs about as much as the smallest operators do, so
+/// the table is for proportions between kinds, not for a sum.
+static REPLAY_PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REPLAY_PROFILE_TABLE: std::sync::Mutex<
+    std::collections::BTreeMap<String, (u64, u64)>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[pyfunction]
 #[pyo3(name = "_capture_active")]
 pub fn capture_active() -> bool {
     RECORDER.with(|cell| cell.borrow().is_some())
@@ -2725,8 +5381,8 @@ pub fn capture_reason() -> Option<String> {
 /// Begin recording. `inputs` are the tensors the trace is a function *of*;
 /// every other tensor it touches becomes a burned-in constant.
 #[pyfunction]
-#[pyo3(name = "_capture_begin")]
-pub fn capture_begin(py: Python<'_>, inputs: &Bound<'_, PyAny>) -> PyResult<()> {
+#[pyo3(name = "_capture_begin", signature = (inputs, in_place = false))]
+pub fn capture_begin(py: Python<'_>, inputs: &Bound<'_, PyAny>, in_place: bool) -> PyResult<()> {
     if capture_active() {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(
             "torch._C capture: already recording -- nested capture would have to decide \
@@ -2740,6 +5396,7 @@ pub fn capture_begin(py: Python<'_>, inputs: &Bound<'_, PyAny>) -> PyResult<()> 
     })?;
 
     let mut rec = Recorder::empty(false);
+    rec.in_place = in_place;
     for (index, value) in items.iter().enumerate() {
         let tensor = value.cast::<PyTensorBase>().map_err(|_| {
             pyo3::exceptions::PyTypeError::new_err(format!(
@@ -2834,6 +5491,9 @@ pub fn capture_end(py: Python<'_>, outputs: &Bound<'_, PyAny>) -> PyResult<PyCap
         const_stamps,
         unattributed_at,
         outputs: refs,
+        in_place: rec.in_place,
+        release_after: std::sync::OnceLock::new(),
+        plan: std::sync::OnceLock::new(),
     })
 }
 
@@ -3070,6 +5730,9 @@ pub fn eager_backward<'py>(
         const_stamps: rec.const_stamps,
         unattributed_at: rec.unattributed_at,
         outputs: vec![reference],
+        in_place: false,
+        release_after: std::sync::OnceLock::new(),
+        plan: std::sync::OnceLock::new(),
     };
     // **A freed graph behind an operand (issue #144).** Walk from `output`
     // over the nodes it depends on and look at the constants they read. A
@@ -3366,7 +6029,11 @@ fn eager_missing(py: Python<'_>, output: &Bound<'_, PyAny>, generic: &str) -> Py
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCaptureValue>()?;
     m.add_class::<PyCaptureTrace>()?;
+    m.add_class::<crate::guard_plan::PyGuardPlan>()?;
     m.add_function(wrap_pyfunction!(capture_active, m)?)?;
+    m.add_function(wrap_pyfunction!(capture_replay_profile, m)?)?;
+    m.add_function(wrap_pyfunction!(capture_replay_held_peak, m)?)?;
+    m.add_function(wrap_pyfunction!(capture_replay_counters, m)?)?;
     m.add_function(wrap_pyfunction!(capture_reason, m)?)?;
     m.add_function(wrap_pyfunction!(capture_begin, m)?)?;
     m.add_function(wrap_pyfunction!(capture_abandon, m)?)?;
@@ -3420,9 +6087,19 @@ mod tests {
     fn every_refusal_names_the_op_it_refuses() {
         for op in ["aten.add_.Tensor", "aten._local_scalar_dense.default", "aten.multinomial.default"]
         {
-            let reason = refusal_for(op).expect(op);
+            let reason = refusal_for(op, false).expect(op);
             assert!(reason.contains(op), "{reason}");
         }
-        assert!(refusal_for("aten.add.Tensor").is_none());
+        assert!(refusal_for("aten.add.Tensor", false).is_none());
+    }
+
+    #[test]
+    fn an_in_place_recording_takes_writes_and_still_refuses_the_rest() {
+        assert!(refusal_for("aten.add_.Tensor", true).is_none());
+        assert!(refusal_for("aten.index_copy_.default", true).is_none());
+        for op in ["aten._local_scalar_dense.default", "aten.multinomial.default", "aten.nonzero.default"] {
+            let reason = refusal_for(op, true).expect(op);
+            assert!(reason.contains(op), "{reason}");
+        }
     }
 }

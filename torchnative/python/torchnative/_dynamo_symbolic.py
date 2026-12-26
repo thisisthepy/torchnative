@@ -533,6 +533,17 @@ def _r_linear(func, args, kwargs, out):
     return [tuple(a[:-1]) + ((w[0],) if len(w) == 2 else ())]
 
 
+@rule("torchnative.quantized_linear")
+def _r_quantized_linear(func, args, kwargs, out):
+    # The weight is not an argument (`quant/__init__.py`): the width is the kernel's.
+    return [tuple(sizes_of(args[0])[:-1]) + (out.shape[-1],)]
+
+
+@rule("torchnative.quantized_embedding")
+def _r_quantized_embedding(func, args, kwargs, out):
+    return [tuple(sizes_of(args[0])) + (out.shape[-1],)]
+
+
 @rule("embedding")
 def _r_embedding(func, args, kwargs, out):
     w, idx = sizes_of(args[0]), sizes_of(args[1])
@@ -1171,7 +1182,11 @@ def _install_dispatch(fake_tensor_mod):
                 if m is not None:
                     hidden.append((a, m))
         try:
-            out = run_kernel(self, func, types, hargs, hkw)
+            # Through the fake-tensor cache (issue #443): with the symbols hidden this is
+            # a call on concrete metadata like any other, and exir's passes repeat it for
+            # every node of every delegate. A miss comes back to `_dispatch_impl` without
+            # symbols and runs the kernel.
+            out = orig_cached(self, func, types, hargs, hkw)
         finally:
             for a, m in hidden:
                 a.__dict__["_tn_sym"] = m

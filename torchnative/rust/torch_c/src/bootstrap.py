@@ -3539,6 +3539,7 @@ class _ArgPlan:
         "scalar_int",
         "int_list",
         "scalar_type",
+        "coerces",
         "default_source",
         "has_default",
         "predicate",
@@ -3564,6 +3565,8 @@ class _ArgPlan:
         # A `ScalarType` position, where a Python scalar type (`int`, `float`,
         # `bool`, `complex`) maps to its `torch.dtype` singleton (#268).
         self.scalar_type = bool(not is_list and base == "ScalarType")
+        # Whether any of the four rules above can change the value at all.
+        self.coerces = self.scalar_int or self.int_list or self.scalar_type
         # `_Argument.has_default_value()` is exactly this test. The SOURCE
         # text, not the value: `_is_schema_default` compares on the spelling.
         self.default_source = argument.default_source
@@ -3734,7 +3737,9 @@ class _Overloads:
             if not parameter.predicate(value):
                 return False
             # `coerce`'s rules, with their preconditions precomputed.
-            if (
+            if not parameter.coerces:
+                pass
+            elif (
                 parameter.sized_int_list
                 and isinstance(value, int)
                 and not isinstance(value, bool)
@@ -3814,7 +3819,9 @@ class _Overloads:
                     bound = None
                     break
                 # `coerce`'s rules, with their preconditions precomputed.
-                if (
+                if not parameter.coerces:
+                    pass
+                elif (
                     parameter.sized_int_list
                     and isinstance(value, int)
                     and not isinstance(value, bool)
@@ -6199,21 +6206,43 @@ def _fast_scalar_type_coerce(value):
     return value
 
 
-def _compile_fast_path(fn, name, entry, dispatch, is_method):
+def _inline_test(plan, value, predicate):
+    """Source that answers what `predicate(value)` answers for this argument,
+    without the call for the values that are nearly always there."""
+    if plan.is_list:
+        return f"{predicate}({value})"
+    if plan.base == "Tensor":
+        test = f"isinstance({value}, _tensorbase)"
+    elif plan.base in ("int", "SymInt"):
+        test = f"type({value}) is int or {predicate}({value})"
+    elif plan.base == "Scalar":
+        test = f"type({value}) is float or type({value}) is int or {predicate}({value})"
+    elif plan.base == "bool":
+        test = f"{value} is True or {value} is False"
+    else:
+        return f"{predicate}({value})"
+    return f"({value} is None or {test})" if plan.optional else f"({test})"
+
+
+def _compile_fast_path(entry, is_method):
+    """`entry`'s generated positional path: `args` to the dispatched result, or
+    `NotImplemented` when `resolve` has to decide."""
     skip = 1 if is_method else 0
     lines = [
         "def _fast(args):",
-        "    dispatch = getattr(_sys.modules.get('_C'), '_aten_dispatch', None) or getattr(_sys.modules.get('torch._C'), '_aten_dispatch', None)",
-        "    if dispatch is None: return NotImplemented",
+        # Read at every call: `tests/_support/arch_sweep.py` replaces it.
+        "    dispatch = getattr(_modules.get('_C'), '_aten_dispatch', None)",
+        "    if dispatch is None:",
+        "        dispatch = getattr(_modules.get('torch._C'), '_aten_dispatch', None)",
+        "        if dispatch is None: return NotImplemented",
         "    n_args = len(args)",
     ]
     if is_method:
         lines.append("    self = args[0]")
         lines.append("    n_args -= 1")
-        
 
+    checker = entry._checker_source()
     if not entry._armed:
-        checker = entry._checker_source()
         for plan, _key in entry._candidates:
             if not plan.armed:
                 plan.arm(checker)
@@ -6221,8 +6250,8 @@ def _compile_fast_path(fn, name, entry, dispatch, is_method):
 
     import sys
     g = {
-        "_sys": sys,
-        "NotImplemented": NotImplemented,
+        "_modules": sys.modules,
+        "_tensorbase": checker._tensor,
         # The fast path reproduces `resolve`'s COERCIONS as well as its
         # predicates. It used to reproduce only `sized_int_list`'s, which was
         # invisible while the predicates admitted nothing that needed the
@@ -6269,13 +6298,13 @@ def _compile_fast_path(fn, name, entry, dispatch, is_method):
             if is_method:
                 p_name = f"p_{c_idx}_0"
                 g[p_name] = plan.positional[0].predicate
-                conds.append(f"{p_name}(self)")
+                conds.append(_inline_test(plan.positional[0], "self", p_name))
             
             for i in range(L):
                 p_name = f"p_{c_idx}_{skip + i}"
                 g[p_name] = plan.positional[skip + i].predicate
                 arg_idx = i + 1 if is_method else i
-                conds.append(f"{p_name}(args[{arg_idx}])")
+                conds.append(_inline_test(plan.positional[skip + i], f"args[{arg_idx}]", p_name))
                 
             if conds:
                 lines.append(f"        if {' and '.join(conds)}:")
@@ -6314,8 +6343,7 @@ def _compile_fast_path(fn, name, entry, dispatch, is_method):
     lines.append("    return NotImplemented")
     source = "\n".join(lines)
     exec(source, g)
-    fn._fast = g["_fast"]
-    fn._compiled = True
+    return g["_fast"]
 
 
 # Replaced with `module._capture_active` at install time (see `_install_*`).
@@ -6444,11 +6472,14 @@ def _torch_level_function(name: str, dispatch, overloads):
 
     else:
 
+        fast = None
+
         def fn(*args, **kwargs):
+            nonlocal fast
             if _MODE_STACK:
                 return _through_torch_function_modes(fn, args, kwargs)
-            if not getattr(fn, "_compiled", False):
-                _compile_fast_path(fn, name, entry, dispatch, False)
+            if fast is None:
+                fast = _compile_fast_path(entry, False)
             # **The fast path is off while a capture records.** A recording
             # made through it carries no argument names -- `dispatch` is
             # called positionally, which is the whole saving -- so the same
@@ -6467,7 +6498,7 @@ def _torch_level_function(name: str, dispatch, overloads):
             # so it is guarded by `_fast` being reached at all -- and a capture
             # is not open during decode, which is where the saving was measured.
             if not kwargs and not _CAPTURE_ACTIVE():
-                res = fn._fast(args)
+                res = fast(args)
                 if res is not NotImplemented:
                     return res
             # `_strip_python_only_kwargs({})` is `({}, False)`, and `**kwargs`
@@ -6521,13 +6552,16 @@ def _tensor_method(name: str, dispatch, entry):
     """
     is_dunder = name.startswith("__") and name.endswith("__")
 
+    fast = None
+
     def method(self, *args, **kwargs):
-        if not getattr(method, "_compiled", False):
-            _compile_fast_path(method, name, entry, dispatch, True)
+        nonlocal fast
+        if fast is None:
+            fast = _compile_fast_path(entry, True)
         # See the `fn` branch above: a recording must not depend on whether the
         # caller spelled its arguments out.
         if not kwargs and not _CAPTURE_ACTIVE():
-            res = method._fast((self,) + args)
+            res = fast((self, *args))
             if res is not NotImplemented:
                 return res
         if kwargs:
@@ -7514,9 +7548,12 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
     # hold a tensor, and `TensorBase.__eq__` now answers with a mask.
     # `tuple.index(Ellipsis)` would compare its way there elementwise.
     def _expand_ellipsis(self, index):
-        ellipses = [k for k, item in enumerate(index) if item is Ellipsis]
-        if not ellipses:
+        for item in index:
+            if item is Ellipsis:
+                break
+        else:
             return index
+        ellipses = [k for k, item in enumerate(index) if item is Ellipsis]
         if len(ellipses) > 1:
             raise IndexError("an index can only have a single ellipsis ('...')")
         # A bool/uint8 mask consumes as many dims as it has (upstream's
@@ -7712,6 +7749,8 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                 )
         return dispatch("aten.index.Tensor", result, indices)
 
+    advanced_types = (tensorbase, list, tuple)
+
     def __getitem__(self, index):
         # A bare slice (`x[:]`, not `x[:, :]`) is upstream's one-slice fast
         # path: it always dispatches `slice.Tensor`, a full slice included.
@@ -7728,9 +7767,12 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         index = _index_tuple(index)
         index = _expand_ellipsis(self, index)
 
-        if any(
-            isinstance(item, tensorbase) or _is_sequence_index(item) for item in index
-        ):
+        advanced = False
+        for item in index:
+            if isinstance(item, advanced_types):
+                advanced = True
+                break
+        if advanced:
             if any(
                 not (
                     item is None
@@ -9861,8 +9903,13 @@ def _make_tensor_class_new(module, dispatch):
         Tensor(range(...))      between this and `torch.tensor`, which infers
     """
     base = module.TensorBase
+    base_new = base.__new__
 
     def __new__(cls, *args, **kwargs):
+        # The re-wrap below, tried first: every operator result comes through
+        # here, about 1,900 times in an eager SmolLM2-135M decode step.
+        if not kwargs and len(args) == 1 and isinstance(args[0], base):
+            return base_new(cls, args[0])
         device = kwargs.pop("device", None)
         if kwargs:
             # Upstream's own answer, in shape if not word for word: it reports
@@ -10513,44 +10560,15 @@ def _install_fx_node_base(module) -> None:
     ):
         if _stub in vars(node_base):
             delattr(node_base, _stub)
-    _immutable = []
-
-    def _immutable_collections():
-        # Lazy: `torch.fx` is not importable at bootstrap time. Upstream's
-        # node.cpp does the same lazy import for the same reason.
-        if not _immutable:
-            from torch.fx.immutable_collections import immutable_dict, immutable_list
-
-            _immutable.append((immutable_list, immutable_dict))
-        return _immutable[0]
-
-    def _fx_map_aggregate(a, fn):
-        """`fn` over every LEAF of an argument aggregate, structure preserved."""
-        if isinstance(a, tuple):
-            mapped = tuple(_fx_map_aggregate(e, fn) for e in a)
-            # namedtuples rebuild positionally, not from an iterable
-            return type(a)(*mapped) if hasattr(a, "_fields") else mapped
-        if isinstance(a, list):
-            immutable_list, _ = _immutable_collections()
-            return immutable_list(_fx_map_aggregate(e, fn) for e in a)
-        if isinstance(a, dict):
-            _, immutable_dict = _immutable_collections()
-            return immutable_dict(
-                (k, _fx_map_aggregate(v, fn)) for k, v in a.items()
-            )
-        if isinstance(a, slice):
-            return slice(
-                _fx_map_aggregate(a.start, fn),
-                _fx_map_aggregate(a.stop, fn),
-                _fx_map_aggregate(a.step, fn),
-            )
-        return fn(a)
-
-    def _fx_map_arg(a, fn):
-        """`fn` over every NODE in an argument aggregate, everything else
-        passed through. A `set` is a leaf here, not an aggregate -- measured
-        upstream, where `_fx_map_arg({a}, ...)` gives `{a}` back untouched."""
-        return _fx_map_aggregate(a, lambda x: fn(x) if isinstance(x, node_base) else x)
+    # Native, as upstream's are (torch/csrc/fx/node.cpp): `src/fx.rs`. The
+    # Python walk that was here was 34 of 354 profiled seconds of an
+    # ExecuTorch lowering (issue #443). Its measured rules (a namedtuple is
+    # rebuilt positionally, a list becomes `immutable_list`, a dict
+    # `immutable_dict`, a `set` and a `str` are leaves) moved with it, and
+    # `tests/bindings/test_bind5.py` still compares them with upstream.
+    module._fx_set_node_base(node_base)
+    _fx_map_aggregate = module._fx_map_aggregate
+    _fx_map_arg = module._fx_map_arg
 
     def __init__(self, graph, name, op, target, return_type=None):
         self.graph = graph
@@ -10664,8 +10682,6 @@ def _install_fx_node_base(module) -> None:
     _NodeIter.__module__ = "torch._C"
     _NodeIter.__qualname__ = _NodeIter.__name__ = "_NodeIter"
     module._NodeIter = _NodeIter
-    module._fx_map_arg = _fx_map_arg
-    module._fx_map_aggregate = _fx_map_aggregate
 
 
 def _install_dispatch_suppression(module) -> None:
@@ -11822,8 +11838,13 @@ def _install_library(module, schemas) -> None:
             #
             # Knowing an op's schema is not knowing how to run it: a defined
             # op with no live kernel still refuses by name at the door.
+            #
+            # The text is collapsed to single spaces first: upstream's parser
+            # skips whitespace, and a schema written over several lines
+            # (ExecuTorch's `backends/vulkan/custom_ops_lib.py`) used to fail
+            # the parse below and come back as the empty placeholder.
             try:
-                parsed = _Schema.parse(f"{self.ns}::{schema}")
+                parsed = _Schema.parse(f"{self.ns}::{' '.join(schema.split())}")
             except Exception:  # noqa: BLE001 -- a schema this cannot parse is
                 # not worth failing a registration over; the caller gets the
                 # same empty schema it got before.
@@ -14182,7 +14203,7 @@ def _install_cia(module, dispatch) -> None:
     def count(op_key, phase):
         row = counters.get(op_key)
         if row is None:
-            row = counters[op_key] = {"door": 0, "backend": 0, "op_dk": 0}
+            row = counters[op_key] = {"door": 0, "backend": 0, "op_dk": 0, "fake": 0}
         row[phase] += 1
 
     def overload(op_key):
@@ -14218,7 +14239,10 @@ def _install_cia(module, dispatch) -> None:
         `pre_dispatch_mode` reads the same stack for the same reason."""
         ops = sys.modules.get("torch._ops")
         current = getattr(ops, "_get_current_dispatch_mode_pre_dispatch", None)
-        return current is not None and current() is not None
+        # The stack is one for the process, the key is the pushing thread's (#586).
+        return (current is not None
+                and module._dispatch_tls_is_dispatch_key_included(module.DispatchKey.PreDispatch)
+                and current() is not None)
 
     def preserved(op_key):
         """`ExportedProgram.run_decompositions`'s
@@ -14248,6 +14272,36 @@ def _install_cia(module, dispatch) -> None:
         enabled = getattr(module, "_is_inference_mode_enabled", None)
         return bool(enabled is not None and enabled())
 
+    def fake_mode_alone(args, kwargs):
+        """The op is about to be decomposed above a FakeTensorMode that is the
+        only mode there is, on that mode's own fake tensors, with no autograd
+        graph to build. Then nothing but that mode can observe the
+        decomposition, and all it does with the pieces is compute the output's
+        metadata. Handing it the op itself gives the same metadata through its
+        own `func.decompose()` path, which its cache covers; decomposed here,
+        each piece is a separate dispatch every time (issue #443: exir's passes
+        re-run every node of every delegate, and `linear` -> `matmul` -> their
+        pieces was 23% of the first-call lowering on a host profile)."""
+        fake = sys.modules.get("torch._subclasses.fake_tensor")
+        if fake is None or module._len_torch_dispatch_stack() != 1:
+            return False
+        mode = module._get_dispatch_stack_at(0)
+        if type(mode) is not fake.FakeTensorMode:
+            return False
+        TensorBase = module.TensorBase
+        grad = module.is_grad_enabled()
+        seen = False
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, TensorBase):
+                if type(value) is not fake.FakeTensor or value.fake_mode is not mode:
+                    return False
+                if grad and value.requires_grad:
+                    return False
+                seen = True
+            elif isinstance(value, (list, tuple)) and any(isinstance(v, TensorBase) for v in value):
+                return False
+        return seen
+
     def _shim_cia_dispatch(phase, op_key, observable, /, *args, **kwargs):
         """The door's two calls for an armed op (aten.rs `call_cia_body`).
 
@@ -14264,7 +14318,13 @@ def _install_cia(module, dispatch) -> None:
         if phase == "door":
             if pre_dispatch_mode() or preserved(op_key) or below_autograd():
                 return no_cia
+            # aten.rs `call_cia_body` answers this case and the `backend` one
+            # below itself and does not call; the lines stay so the rule reads
+            # whole in one place.
             if op_key in native and not observable:
+                return no_cia
+            if fake_mode_alone(args, kwargs):
+                count(op_key, "fake")
                 return no_cia
         elif op_key in native:
             return no_cia
@@ -17041,6 +17101,32 @@ def _install_composites(module, varfns, dispatch) -> None:
     meshgrid.__module__ = "torch._C"
     setattr(varfns, "meshgrid", meshgrid)
 
+    def cartesian_prod(tensors):
+        """`torch._VF.cartesian_prod`, what `torch.cartesian_prod(*tensors)` calls.
+
+        Upstream's kernel (`aten/src/ATen/native/TensorShape.cpp`) is three
+        lines over ops this shim has: every tensor must be 1-D, one tensor is
+        returned as it is, otherwise `meshgrid(tensors, "ij")`, each grid
+        flattened, stacked on dimension 1. Reached on a phone by ExecuTorch's
+        Qualcomm builder for index_put, which enumerates the axes an index
+        leaves whole (Galaxy Z Flip4, 2026-12-13).
+        """
+        tensors = list(tensors)
+        for t in tensors:
+            if len(t.shape) != 1:
+                raise RuntimeError(
+                    f"Expect a 1D vector, but got shape {list(t.shape)}"
+                )
+        if len(tensors) == 1:
+            return tensors[0]
+        grids = meshgrid(tensors, indexing="ij")
+        flat = [dispatch("aten.reshape.default", g, [-1]) for g in grids]
+        return dispatch("aten.stack.default", flat, 1)
+
+    cartesian_prod.__name__ = cartesian_prod.__qualname__ = "cartesian_prod"
+    cartesian_prod.__module__ = "torch._C"
+    setattr(varfns, "cartesian_prod", cartesian_prod)
+
 
 def _install_behaviour(module, dispatch, transcribed, checker_source) -> None:
     """The names that have to *do* something for the import to finish.
@@ -18213,10 +18299,24 @@ def _install_behaviour(module, dispatch, transcribed, checker_source) -> None:
                 bound.append(overload)
         return chosen(bound[0]) if len(bound) == 1 else "default"
 
+    # The packets whose second argument is `Tensor?[] indices`. Upstream's
+    # argument parser turns any sequence given there into a list before a
+    # Python mode sees the call, so a traced graph holds a list whatever the
+    # caller wrote; `torch._decomp.decompositions._index_copy` writes a tuple.
+    # ExecuTorch's Qualcomm builder for index_put tests `isinstance(..., list)`
+    # (Galaxy Z Flip4, 2026-12-13: "'tuple' object has no attribute 'meta'").
+    _INDICES_PACKETS = frozenset((
+        "aten::index_put", "aten::index_put_", "aten::_unsafe_index_put",
+        "aten::index", "aten::_unsafe_index",
+    ))
+
     def _packet_callable(qualname, overloads):
         namespace, _, name = qualname.partition("::")
+        indices_list = qualname in _INDICES_PACKETS
 
         def op(*args, **kwargs):
+            if indices_list and len(args) > 1 and type(args[1]) is tuple:
+                args = (args[0], list(args[1])) + args[2:]
             overload = _packet_overload(qualname, overloads, args, kwargs)
             return dispatch(f"{namespace}.{name}.{overload or 'default'}", *args, **kwargs)
 
@@ -18420,6 +18520,8 @@ def _install_behaviour(module, dispatch, transcribed, checker_source) -> None:
     _install_generator_streams(module)
     _install_default_generator(module)
     _install_mps_backend(module)
+    _install_event(module)
+    _install_torch_compile()
     _install_backend_flag_toggles(module)
     _install_functionality_to_backend_keys(module)
     _install_dispatch_key_set(module)
@@ -18672,9 +18774,19 @@ def _install_dispatch_key_set(module) -> None:
             return "DispatchKeySet(CPU, ADInplaceOrView, AutogradCPU, AutocastCPU)"
         if device == "meta":
             return "DispatchKeySet(Meta, ADInplaceOrView, AutogradMeta)"
+        # mps and cuda (#536: Dynamo's fake tensors of a model on `mps`): the
+        # same rule, device only, in upstream's spelling as measured on
+        # wrappers of those devices (`_install_dispatch_keys_query` below)
+        # without the wrapper's own Python keys. Both are devices this shim
+        # has kernels behind now (Metal; CUDA wheels), so the refusal's reason
+        # no longer holds for them.
+        if device == "mps":
+            return "DispatchKeySet(MPS, ADInplaceOrView, AutogradMPS, AutocastMPS)"
+        if device == "cuda":
+            return "DispatchKeySet(CUDA, ADInplaceOrView, AutogradCUDA, AutocastCUDA)"
         raise NotImplementedError(
             f"torch._C._dispatch_key_set: this shim can describe the dispatch "
-            f"keys of a cpu or meta tensor and this one is on {device!r}. The "
+            f"keys of a cpu, meta, mps or cuda tensor and this one is on {device!r}. The "
             f"answer is used to decide whether two tensors dispatch alike, so a "
             f"guess here would be a silently wrong fake-tensor cache entry "
             f"rather than an error (bootstrap.py, docs/graph/EXPORT5.md §4)"
@@ -18982,7 +19094,7 @@ class _Tls(threading.local):
         _sync_functionalize_tls(self)
 
 
-#: `(torch._C._shim_functionalize_tls, DispatchKey.Functionalize)`, set by
+#: `(torch._C._shim_functionalize_tls, DispatchKey.Functionalize, DispatchKey.PreDispatch)`, set by
 #: `_install_functionalization`. Before that nothing can include the key.
 _FUNCTIONALIZE_TLS_SINK = None
 
@@ -18992,11 +19104,12 @@ def _sync_functionalize_tls(tls) -> None:
     sink = _FUNCTIONALIZE_TLS_SINK
     if sink is None:
         return
-    push, key = sink
+    push, key, pre_dispatch = sink
     included, excluded = tls._included, tls._excluded
     push(included is not None and included.has(key),
          excluded is not None and excluded.has(key),
-         tls._reapply_views)
+         tls._reapply_views,
+         included is not None and included.has(pre_dispatch))
 
 
 _TLS = _Tls()
@@ -19264,6 +19377,7 @@ def _install_mode_stack(C, put) -> None:
                 f"trying to set the current {_key_name(key)}, but one already exists"
             )
         _TLS.infra_modes[key] = mode
+        _note_depth()
 
     def _infra_in_order():
         return [
@@ -19278,8 +19392,19 @@ def _install_mode_stack(C, put) -> None:
             _set_infra(mode, _checked_key(key))
         else:
             _TLS.mode_stack.append(mode)
+            _note_depth()
+
+    def _note_depth():
+        # The door (aten.rs) reads this thread's depth as a thread-local number,
+        # so that no thread sees another one's modes (#586).
+        C._shim_dispatch_modes_tls(_len_torch_dispatch_stack())
 
     def _pop_torch_dispatch_stack(mode_key=None):
+        popped = _popped(mode_key)
+        _note_depth()
+        return popped
+
+    def _popped(mode_key):
         # Upstream's binding takes exactly one argument; the default is kept
         # because `aten.rs::dispatch_through_mode` calls this with none, and a
         # missing argument means `None` there.
@@ -19331,7 +19456,9 @@ def _install_mode_stack(C, put) -> None:
         return _TLS.infra_modes.get(_checked_key(mode_key))
 
     def _unset_dispatch_mode(mode_key):
-        return _TLS.infra_modes.pop(_checked_key(mode_key), None)
+        mode = _TLS.infra_modes.pop(_checked_key(mode_key), None)
+        _note_depth()
+        return mode
 
     def _only_lift_cpu_tensors():
         return _TLS.only_lift_cpu_tensors
@@ -19758,13 +19885,14 @@ def _install_dynamo_bool(C, put) -> None:
         _attach_module_catchall(guards)
         sys.modules[f"{prefix}._dynamo.guards"] = guards
     setattr(C._dynamo, "guards", guards)
-    state = {"value": False}
+    # Per thread, as the modes are (#586).
+    state = threading.local()
 
     def set_is_in_mode_without_ignore_compile_internals(value):
-        state["value"] = bool(value)
+        state.value = bool(value)
 
     def is_in_mode_without_ignore_compile_internals():
-        return state["value"]
+        return getattr(state, "value", False)
 
     put(guards, "set_is_in_mode_without_ignore_compile_internals",
         set_is_in_mode_without_ignore_compile_internals,
@@ -21344,7 +21472,8 @@ def _install_functionalization(module, varfns) -> None:
     module._shim_set_functionalize_hooks(lambda op: _functionalize_plan(C, op),
                                          _functionalize_redispatch, _functionalize_meta_check)
     global _FUNCTIONALIZE_TLS_SINK
-    _FUNCTIONALIZE_TLS_SINK = (module._shim_functionalize_tls, functionalize_key)
+    _FUNCTIONALIZE_TLS_SINK = (module._shim_functionalize_tls, functionalize_key,
+                               module.DispatchKey.PreDispatch)
     _sync_functionalize_tls(_TLS)
 
 
@@ -24294,6 +24423,143 @@ def _install_mps_backend(module) -> None:
     _mps_get_default_generator.__qualname__ = "_mps_get_default_generator"
     _mps_get_default_generator.__module__ = "torch._C"
     module._mps_get_default_generator = _mps_get_default_generator
+
+
+def _install_torch_compile() -> None:
+    """`torch.compile` is torchnative's engine (issue #505, owner 2026-11-08).
+
+    Upstream's `torch.compile` drives Dynamo through CPython's frame-evaluation
+    hook (PEP 523), which an abi3 extension cannot set, and it refuses outright
+    on Python 3.15. torchnative has its own engine for the same job
+    (`torchnative.compile`), so the name is answered by that engine.
+
+    The vendored `torch/__init__.py` is upstream's file unchanged, and it binds
+    `compile` after `torch._C` is imported, so nothing set here in the module's
+    dict would survive. A data descriptor on the module's class does: attribute
+    lookup asks the class before the instance dict. `torch.__dict__["compile"]`
+    stays upstream's function.
+
+    Without `torchnative.compile` on the path (the shim alone) the property
+    answers with upstream's function, which refuses as it did before.
+    """
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None or type(torch_mod) is not types.ModuleType:
+        return
+
+    class _TorchModule(types.ModuleType):
+        @property
+        def compile(self):
+            try:
+                from torchnative.compile import torch_compile
+            except ImportError:
+                return self.__dict__["compile"]
+            return torch_compile
+
+    _TorchModule.__name__ = _TorchModule.__qualname__ = "module"
+    torch_mod.__class__ = _TorchModule
+
+
+def _install_event(module) -> None:
+    """`torch.Event` on `mps` and `cpu` (SPEC S3.5, issue #146).
+
+    transformers 5.18 defers its stop check on `mps` by one step
+    (`generation/utils.py`, `StopCheck`): two slots of a host bool, a host
+    token buffer and `torch.Event(device=input_ids.device, blocking=True)`,
+    filled with `copy_(..., non_blocking=True)`, then `record()`, then
+    `synchronize()` on the other slot's event before reading it. With every
+    `Event` method a placeholder, each `generate` on mps under 5.18 stopped at
+    `Event.record`.
+
+    **mps.** There is one Metal queue per device here and it runs in order, so
+    an event needs no marker of its own: `record()` notes that there is work
+    to wait for, `synchronize()` drains the queue (`_shim_metal_synchronize`,
+    candle's `wait_until_completed`), which covers everything committed before
+    the record, and `wait()` is satisfied by the queue's order. `query()` after
+    a `record()` drains too and then answers True: a correct answer, reached
+    by blocking where upstream would poll. Draining instead of tracking a
+    marker is an agent proposal, not confirmed.
+
+    **cpu.** Upstream constructs a cpu event and answers `query()`, but
+    `record()` raises `cpu backend doesn't support events.`; so does this.
+
+    **Refused by name:** every other device, and `elapsed_time()` with
+    `enable_timing=True` (no timing is kept). Without it, upstream's own
+    ValueError.
+    """
+    Event = module.Event
+
+    def _kind(dev):
+        kind = getattr(dev, "type", None)
+        if kind is None:
+            kind = str(dev).split(":")[0]
+        return kind
+
+    def __init__(self, device=None, *, enable_timing=False, blocking=False, interprocess=False):
+        if device is None:
+            device = "mps" if module._mps_is_available() else "cpu"
+        if not isinstance(device, module.device):
+            device = module.device(device)
+        self._shim_device = device
+        self._shim_timing = bool(enable_timing)
+        self._shim_blocking = bool(blocking)
+        self._shim_recorded = False
+
+    def _refuse(self, what):
+        raise NotImplementedError(
+            f"not implemented in torch._C shim: Event.{what} on "
+            f"{self._shim_device.type!s}: events are built for mps (one in-order "
+            "Metal queue) and answered for cpu as upstream does; this device has no "
+            "queue to record on here"
+        )
+
+    def _device(self):
+        return self._shim_device
+
+    def record(self, stream=None):
+        kind = self._shim_device.type
+        if kind == "cpu":
+            raise RuntimeError("cpu backend doesn't support events.")
+        if kind != "mps":
+            _refuse(self, "record")
+        self._shim_recorded = True
+
+    def synchronize(self):
+        kind = self._shim_device.type
+        if kind not in ("mps", "cpu"):
+            _refuse(self, "synchronize")
+        if self._shim_recorded:
+            module._shim_metal_synchronize()
+
+    def query(self):
+        kind = self._shim_device.type
+        if kind not in ("mps", "cpu"):
+            _refuse(self, "query")
+        if self._shim_recorded:
+            module._shim_metal_synchronize()
+        return True
+
+    def wait(self, stream=None):
+        kind = self._shim_device.type
+        if kind not in ("mps", "cpu"):
+            _refuse(self, "wait")
+
+    def elapsed_time(self, end_event):
+        if not (self._shim_timing and getattr(end_event, "_shim_timing", False)):
+            raise ValueError("Both events must be created with argument 'enable_timing=True'.")
+        raise NotImplementedError(
+            "not implemented in torch._C shim: Event.elapsed_time: no timing is "
+            "kept for events here"
+        )
+
+    def __repr__(self):
+        d = self._shim_device
+        return (f"torch.Event device_type={d.type}, device_index="
+                f"{0 if d.index is None else d.index}, event_flag=0, event_id={id(self)}")
+
+    for fn in (__init__, record, synchronize, query, wait, elapsed_time, __repr__):
+        fn.__qualname__ = f"Event.{fn.__name__}"
+        setattr(Event, fn.__name__, fn)
+    Event.device = property(_device)
 
 
 def _install_generator_streams(module) -> None:

@@ -105,9 +105,23 @@ const LANES: usize = 8;
 
 /// Multiply-adds (`2 * rows * kv_len * head_dim`) from which a call is split
 /// across the pool. SmolLM2-135M at batch 4 against 74 keys is 340 thousand;
-/// one sequence against a 20-key cache is 23 thousand. Not measured; the
-/// environment variable exists so the bench can sweep it without a rebuild.
-pub const DEFAULT_THREAD_MADDS: usize = 1 << 16;
+/// one sequence against a 70-key cache is 81 thousand, against 910 keys a
+/// million.
+///
+/// Measured inside a decode step, not in a loop of this call alone (issue
+/// #505, Apple M1, 4 workers): in a loop the pool's workers are still spinning
+/// when the next call arrives and a split wins from 74 thousand up (20.8
+/// against 24.3 microseconds); between two attention calls of a real step
+/// there are about 70 other operators, the workers have gone to sleep, and the
+/// same 81-thousand call cost about 53 microseconds split against about 10 on
+/// one thread (9.4% against 1.8% of the step). The hand-off to sleeping
+/// workers is about 40 microseconds, which the split repays from about a
+/// million multiply-adds (167 against 96 microseconds at 1.2 million).
+pub const DEFAULT_THREAD_MADDS: usize = 1 << 20;
+
+/// The same between the steps of a decoder layer, where the workers have not
+/// gone to sleep since the last one.
+const HOT_THREAD_MADDS: usize = 1 << 14;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static THREAD_MADDS: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_MADDS);
@@ -144,6 +158,76 @@ pub fn apply_env() {
 
 /// Is this kernel routed on this build? On every build since #466; kept as
 /// a function so the counters and callers keep one answer to ask.
+/// `TORCHNATIVE_SDPA_DECODE_GROUP_TILES=0` keeps grouped-query decode on the
+/// one-row path, for an A/B on the same binary.
+fn group_tiles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("TORCHNATIVE_SDPA_DECODE_GROUP_TILES").as_deref(), Ok("0")))
+}
+
+thread_local! {
+    static NARROW_MASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, a mask may have fewer columns than there are keys: the ones it
+/// lacks are `-inf`. Only a replay holds it, for the masks it makes itself
+/// (`mask_from_bool`); a program's own mask of another width stays an error.
+pub(crate) struct NarrowMasks(bool);
+
+impl NarrowMasks {
+    pub(crate) fn allow() -> Self {
+        NarrowMasks(NARROW_MASKS.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for NarrowMasks {
+    fn drop(&mut self) {
+        NARROW_MASKS.with(|c| c.set(self.0));
+    }
+}
+
+/// `where(keep, 0.0, -inf)` as `float32`, up to the last column any row keeps:
+/// a static cache's mask is as wide as the cache has room, and all but the
+/// filled part is `-inf` in every row. `None` for a condition that is not a
+/// contiguous rank-4 host tensor of bytes, or that keeps nothing.
+pub(crate) fn mask_from_bool(keep: &Tensor) -> Option<candle_core::Result<Tensor>> {
+    let (b, h, l, s) = keep.dims4().ok()?;
+    if keep.dtype() != DType::U8 || !keep.device().is_cpu() || keep.elem_count() == 0 {
+        return None;
+    }
+    let (guard, layout) = keep.storage_and_layout();
+    let (start, end) = layout.contiguous_offsets()?;
+    let Storage::Cpu(CpuStorage::U8(data)) = &*guard else { return None };
+    let data = &data[start..end];
+    let mut width = 0;
+    for row in data.chunks_exact(s) {
+        // The empty tail in blocks, then the byte.
+        let mut tail = &row[width..];
+        while tail.len() >= 64 && tail[tail.len() - 64..].iter().fold(0, |a, &x| a | x) == 0 {
+            tail = &tail[..tail.len() - 64];
+        }
+        width += tail.iter().rposition(|&x| x != 0).map_or(0, |at| at + 1);
+    }
+    if width == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b * h * l * width);
+    for row in data.chunks_exact(s) {
+        out.extend(row[..width].iter().map(|&x| if x != 0 { 0.0f32 } else { f32::NEG_INFINITY }));
+    }
+    Some(Tensor::from_vec(out, (b, h, l, width), &Device::Cpu))
+}
+
+/// A mask of `NarrowMasks` at the full width `s`, for a kernel that knows no other.
+pub(crate) fn full_width(mask: &Tensor, s: usize) -> Option<candle_core::Result<Tensor>> {
+    let (b, h, l, width) = mask.dims4().ok()?;
+    if !NARROW_MASKS.with(|c| c.get()) || width == s || mask.dtype() != DType::F32 {
+        return None;
+    }
+    let rest = Tensor::full(f32::NEG_INFINITY, (b, h, l, s - width), mask.device());
+    Some(rest.and_then(|rest| Tensor::cat(&[mask, &rest], 3)))
+}
+
 pub fn routed() -> bool {
     true
 }
@@ -185,18 +269,22 @@ struct Problem<'a> {
     lse: usize,
 }
 
-/// The scaled dot-product attention of `q` against `k` and `v` through this
-/// kernel, or `None` when the operands are not a shape or layout it claims,
-/// in which case the caller continues to the general path exactly as before.
-/// Every `None` is a fall-through, never an error.
-pub fn try_attend(
+/// Whether `try_attend` takes these operands: everything it asks of them, so a
+/// caller that must not be declined later can ask first.
+pub fn claims(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: f64, is_causal: bool) -> bool {
+    mask_strides(q, k, v, mask, scale, is_causal).is_some()
+}
+
+/// The checks of `try_attend`: `None` for operands it does not take, else the
+/// mask's strides with zero on every broadcast axis (`None` without a mask).
+fn mask_strides(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     mask: Option<&Tensor>,
     scale: f64,
     is_causal: bool,
-) -> Option<candle_core::Result<(Tensor, Tensor)>> {
+) -> Option<Option<[usize; 4]>> {
     // `is_causal` with a mask is upstream's error case; the general path says
     // so. `is_causal` alone is claimed: the rule becomes the mask entry.
     if !ENABLED.load(Ordering::Relaxed) || !routed() || (is_causal && mask.is_some()) || !scale.is_finite() {
@@ -220,17 +308,17 @@ pub fn try_attend(
     if qs[3] != 1 || ks[3] != 1 || vs_[3] != 1 {
         return None;
     }
-    let mask_strides = match mask {
-        None => None,
+    match mask {
+        None => Some(None),
         Some(m) => {
             let dims = m.dims();
             let st = m.layout().stride();
             let full = [b, h, l, s];
             let mut strides = [0usize; 4];
             for axis in 0..4 {
-                if dims[axis] == 1 {
+                if dims[axis] == 1 && !(axis == 3 && s > 1 && NARROW_MASKS.with(|c| c.get())) {
                     strides[axis] = 0;
-                } else if dims[axis] == full[axis] {
+                } else if dims[axis] == full[axis] || (axis == 3 && dims[3] < s && NARROW_MASKS.with(|c| c.get())) {
                     strides[axis] = st[axis];
                 } else {
                     return None;
@@ -239,9 +327,28 @@ pub fn try_attend(
             if dims[3] != 1 && strides[3] != 1 {
                 return None;
             }
-            Some(strides)
+            Some(Some(strides))
         }
-    };
+    }
+}
+
+/// The scaled dot-product attention of `q` against `k` and `v` through this
+/// kernel, or `None` when the operands are not a shape or layout it claims,
+/// in which case the caller continues to the general path exactly as before.
+/// Every `None` is a fall-through, never an error.
+pub fn try_attend(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    is_causal: bool,
+) -> Option<candle_core::Result<(Tensor, Tensor)>> {
+    let mask_strides = mask_strides(q, k, v, mask, scale, is_causal)?;
+    let (b, h, l, d) = q.dims4().ok()?;
+    let (_, hk, mut s, _) = k.dims4().ok()?;
+    let mask_width = mask.map_or(s, |m| m.dims()[3]);
+    let (qs, ks, vs_) = (q.layout().stride(), k.layout().stride(), v.layout().stride());
 
     // The storage read guards live in this frame until the kernel has run;
     // the slices borrow them and are read only.
@@ -269,6 +376,11 @@ pub fn try_attend(
     }
     let mask = match (mask_data, mask_strides) {
         (Some(data), Some(st)) => {
+            // A narrow mask's missing columns are masked for every row: those keys
+            // are not read, as with `mask_extent`.
+            if st[3] != 0 {
+                s = s.min(mask_width);
+            }
             let need = (b - 1) * st[0] + (h - 1) * st[1] + (l - 1) * st[2] + (s - 1) * st[3] + 1;
             if data.len() < need {
                 return None;
@@ -276,6 +388,10 @@ pub fn try_attend(
             Some(Mask { data, s: st })
         }
         _ => None,
+    };
+    let s = match &mask {
+        Some(m) => mask_extent(m, [b, h, l, s]),
+        None => s,
     };
 
     let rows = b * h * l;
@@ -292,7 +408,16 @@ pub fn try_attend(
         v: Operand { data: v_data, s0: vs_[0], s1: vs_[1], s2: vs_[2] },
         mask,
         causal: is_causal,
-        tiled: l >= PREFILL_ROWS,
+        // Grouped-query decode (#536 follow-up): the `n_rep` query heads that
+        // read one key/value head share a tile, so each cache row is loaded
+        // once for all of them; every row keeps its own arithmetic. Only for a
+        // call that stays on one thread: a split one wants more units than the
+        // few groups give (SmolLM2, 3 groups: 2048 keys measured slower tiled).
+        tiled: l >= PREFILL_ROWS
+            || (h / hk > 1
+                && group_tiles()
+                && (b * h * l).saturating_mul(s).saturating_mul(d).saturating_mul(2)
+                    < THREAD_MADDS.load(Ordering::Relaxed)),
         scale: scale as f32,
         out: out.as_mut_ptr() as usize,
         lse: lse.as_mut_ptr() as usize,
@@ -301,23 +426,31 @@ pub fn try_attend(
     CALLS.fetch_add(1, Ordering::Relaxed);
     // The work is split in units: one row each on the decode path, one tile
     // of up to `TILE_ROWS` rows of one (batch, head) on the prefill path.
-    let units = if problem.tiled { b * h * l.div_ceil(TILE_ROWS) } else { rows };
+    let units = if problem.tiled { b * hk * (problem.n_rep * l).div_ceil(TILE_ROWS) } else { rows };
     let madds = rows.saturating_mul(s).saturating_mul(d).saturating_mul(2);
     let pool = candle_core::utils::barrier_pool();
     let participants = pool.n_workers() + 1;
-    if participants > 1 && units >= 2 && madds >= THREAD_MADDS.load(Ordering::Relaxed) {
+    let split_from = THREAD_MADDS.load(Ordering::Relaxed);
+    // Inside a decoder layer the workers are awake (`host_rows::Hot`).
+    let split_from = if crate::host_rows::hot() { split_from.min(HOT_THREAD_MADDS) } else { split_from };
+    if participants > 1 && units >= 2 && madds >= split_from {
         THREADED_CALLS.fetch_add(1, Ordering::Relaxed);
-        let per = units.div_ceil(participants);
-        pool.execute(|tid| {
-            let start = tid * per;
-            if start < units {
-                // SAFETY of the writes inside: thread `tid` owns the rows of
-                // units `start..end` of `out` and `lse` and no other thread
-                // writes them; both buffers outlive `execute`, which joins
-                // every worker before it returns; nothing reads them until then.
-                dispatch(&problem, start, units.min(start + per));
-            }
-        });
+        // SAFETY of the writes inside: a range of units owns its rows of `out`
+        // and `lse` and no other thread writes them; both buffers outlive
+        // `execute`, which joins every worker before it returns; nothing reads
+        // them until then.
+        if problem.tiled {
+            // Tiles differ in cost (`tile_extent`), as cores do in speed.
+            crate::host_rows::for_units(units, |start, end| dispatch(&problem, start, end));
+        } else {
+            let per = units.div_ceil(participants);
+            pool.execute(|tid| {
+                let start = tid * per;
+                if start < units {
+                    dispatch(&problem, start, units.min(start + per));
+                }
+            });
+        }
     } else {
         dispatch(&problem, 0, units);
     }
@@ -331,6 +464,38 @@ pub fn try_attend(
 }
 
 /// The `float32` CPU storage from `start`, or `None` for any other storage.
+/// The keys a call has to read: `1 + ` the last key column whose additive
+/// mask is not `-inf` in some row, or all `s` when every entry is `-inf` (that
+/// row's answer stays the one the full pass gives). Keys past it are skipped
+/// (issue #505): a static cache masks its unfilled tail, and each of those
+/// keys adds `exp(-inf) = 0` to the sum and `0 * v` to the output, so with a
+/// finite cache the result is bit-identical. A NaN or infinity stored in a
+/// skipped key or value row is not read, as `is_causal` does not read the keys
+/// past the diagonal. docs/perf/SDPA_DECODE.md §2.1.
+fn mask_extent(m: &Mask<'_>, [b, h, l, s]: [usize; 4]) -> usize {
+    if m.s[3] == 0 {
+        return s;
+    }
+    let span = |n: usize, st: usize| if st == 0 { 1 } else { n };
+    let mut keep = 0;
+    for bi in 0..span(b, m.s[0]) {
+        for hi in 0..span(h, m.s[1]) {
+            for i in 0..span(l, m.s[2]) {
+                let row = bi * m.s[0] + hi * m.s[1] + i * m.s[2];
+                let mut j = s;
+                while j > keep && m.data[row + (j - 1) * m.s[3]] == f32::NEG_INFINITY {
+                    j -= 1;
+                }
+                keep = keep.max(j);
+                if keep == s {
+                    return s;
+                }
+            }
+        }
+    }
+    if keep == 0 { s } else { keep }
+}
+
 fn f32_slice(storage: &Storage, start: usize) -> Option<&[f32]> {
     match storage {
         Storage::Cpu(CpuStorage::F32(data)) => data.get(start..),
@@ -431,8 +596,35 @@ fn units<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
     }
 }
 
-/// Row tiles `start..end`: tile `u` is rows `i0..i0 + n` of `(batch, head)`
-/// `u / per_head`, `i0 = (u % per_head) * TILE_ROWS`. Each row's scores,
+/// `mask_extent` for the rows of one tile: the keys past every row's last
+/// unmasked one are not read (issue #572). Under a causal mask that is about
+/// half of a prompt's keys. The same terms are left out as there, each `0` or
+/// `0 * v`, so with a finite cache the answer keeps its bits, and a NaN or
+/// infinity in a key this row must not see no longer reaches it. All `s` keys
+/// for a row that masks every one.
+#[inline(always)]
+fn tile_extent(p: &Problem<'_>, bi: usize, s: usize, rows: impl Iterator<Item = (usize, usize)>) -> usize {
+    let mut keep = 0;
+    for (hi, i) in rows {
+        let row = match &p.mask {
+            Some(m) if m.s[3] == 1 => {
+                let base = bi * m.s[0] + hi * m.s[1] + i * m.s[2];
+                let row = &m.data[base..base + s];
+                row.iter().rposition(|&e| e != f32::NEG_INFINITY).map_or(s, |j| j + 1)
+            }
+            None if p.causal => s.min(i + 1),
+            _ => s,
+        };
+        keep = keep.max(row);
+    }
+    keep
+}
+
+/// Row tiles `start..end`. The rows of one `(batch, key/value head)` are the
+/// `n_rep * q_len` rows of its query heads, numbered `g = r * q_len + i` for
+/// query head `kh * n_rep + r` and row `i` (contiguous in `out`); tile `u` is
+/// rows `g0..g0 + n` of group `u / per_group`, `g0 = (u % per_group) *
+/// TILE_ROWS`. With `n_rep == 1` that is rows `i0..i0 + n` of one head. Each row's scores,
 /// maximum, weights, sum, output and logsumexp are formed by exactly the
 /// operations `rows` performs for that row, in the same order; the tile only
 /// shares the loads of a key or value row between rows and interleaves their
@@ -440,22 +632,30 @@ fn units<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
 #[inline(always)]
 fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
     let (l, s, d) = (p.q_len, p.kv_len, p.head_dim);
-    let per_head = l.div_ceil(TILE_ROWS);
+    let group = p.n_rep * l;
+    let per_group = group.div_ceil(TILE_ROWS);
+    let kv_heads = p.heads / p.n_rep;
     let mut scores: Vec<f32> = vec![0f32; TILE_ROWS * s];
     let out = p.out as *mut f32;
     let lse = p.lse as *mut f32;
     for u in start..end {
-        let bh = u / per_head;
-        let (bi, hi) = (bh / p.heads, bh % p.heads);
-        let i0 = (u % per_head) * TILE_ROWS;
-        let n = TILE_ROWS.min(l - i0);
-        let kh = hi / p.n_rep;
+        let bk = u / per_group;
+        let (bi, kh) = (bk / kv_heads, bk % kv_heads);
+        let g0 = (u % per_group) * TILE_ROWS;
+        let n = TILE_ROWS.min(group - g0);
+        // (query head, row) of tile row `t`.
+        let at = |t: usize| {
+            let g = g0 + t.min(n - 1);
+            (kh * p.n_rep + g / l, g % l)
+        };
         let k_base = bi * p.k.s0 + kh * p.k.s1;
         let v_base = bi * p.v.s0 + kh * p.v.s1;
         let q_rows: [&[f32]; TILE_ROWS] = std::array::from_fn(|t| {
-            let i = i0 + t.min(n - 1);
+            let (hi, i) = at(t);
             &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i * p.q.s2..][..d]
         });
+
+        let s = tile_extent(p, bi, s, (0..n).map(at));
 
         // 1. the dot products, every row of the tile against two key rows at
         // a time, then per row in key order: `* scale + 0.0`, the mask entry
@@ -479,7 +679,7 @@ fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
         }
         let mut max = [f32::NEG_INFINITY; TILE_ROWS];
         for t in 0..n {
-            let i = i0 + t;
+            let (hi, i) = at(t);
             let row = &mut scores[t * s..(t + 1) * s];
             for w in row.iter_mut() {
                 *w = *w * p.scale + 0.0;
@@ -532,7 +732,7 @@ fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
                 *w /= sum[t];
             }
         }
-        let r0 = bh * l + i0;
+        let r0 = (bi * p.heads + kh * p.n_rep) * l + g0;
         let mut e0 = 0;
         while e0 < d {
             let w = CHUNK.min(d - e0);

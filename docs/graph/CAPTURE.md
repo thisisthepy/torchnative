@@ -44,11 +44,23 @@ if crate::capture::is_active() {
 
 ```python
 _C._capture_begin(inputs)      # inputs: 텐서의 list/tuple. 트레이스는 이것들의 함수다
+_C._capture_begin(inputs, in_place=True)   # 제자리 연산도 기록한다 (아래, issue #505)
 _C._capture_active()  -> bool
 _C._capture_reason()  -> str | None    # 기록 중에도 읽을 수 있다 (§4 의 폴백 경로)
 _C._capture_abandon()                  # 기록을 버린다
 _C._capture_end(outputs) -> CaptureTrace
 ```
+
+`in_place=True` 로 연 구간은 `index_copy_`, `add_` 같은 제자리 연산을 거절하지 않고 보통
+노드로 기록합니다. 그 트레이스(`trace.in_place == True`)는 단일 대입 그래프가 아니라 **순서가
+있는 스크립트**입니다. `replay` 가 노드를 기록된 순서대로, 참조가 가리키는 바로 그 객체에 대해
+같은 문으로 내보내므로, 제자리 노드는 프로그램이 쓴 곳(호출자의 입력, 상수, 앞 노드의 결과)에
+쓰고, 쓰기 전에 만든 뷰는 기록 때 공유하던 저장소를 그대로 공유합니다. 대신 두 가지를
+내려놓습니다: `backward` 는 이름을 대고 거절하고(읽은 값이 나중 쓰기로 사라짐), 상수 신선도
+검사는 하지 않습니다(순방향 재생은 eager 처럼 상수를 지금 값으로 읽음). 쓰는 곳은
+`torchnative.compile(model, backend="replay")` 입니다: 캡처한 그래프를 첫 호출에 기록하고 그 뒤로는
+재생하며, 기록기가 거절한 그래프는 eager 로 돌리고 이유를 `torchnative.compile.replay_stats()` 에
+남깁니다. 테스트는 `tests/export/test_compile_replay.py`.
 
 `CaptureTrace` 는 `.guards` · `.constants` · `.nodes` · `.outputs` · `.graph()` · `.replay(inputs)`
 와 `len()` · `repr()` 를 가집니다. 값 참조는 `CaptureValue` 라는 별도 타입이고 FX 처럼 읽힙니다.

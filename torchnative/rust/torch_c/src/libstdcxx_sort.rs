@@ -17,7 +17,7 @@
 //! `less` is the strict-weak "comes before" comparator. Positions are slice
 //! indices.
 
-type Cmp<'a, T> = &'a mut dyn FnMut(&T, &T) -> bool;
+// `C` is the comparator's own type, so that it is compiled into the algorithm.
 
 const S_THRESHOLD: usize = 16;
 
@@ -27,7 +27,7 @@ fn lg(n: usize) -> usize {
 }
 
 /// `__move_median_to_first(result, a, b, c)`
-fn move_median_to_first<T: Copy>(v: &mut [T], r: usize, a: usize, b: usize, c: usize, cmp: Cmp<T>) {
+fn move_median_to_first<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], r: usize, a: usize, b: usize, c: usize, cmp: &mut C) {
     if cmp(&v[a], &v[b]) {
         if cmp(&v[b], &v[c]) {
             v.swap(r, b);
@@ -46,12 +46,12 @@ fn move_median_to_first<T: Copy>(v: &mut [T], r: usize, a: usize, b: usize, c: u
 }
 
 /// `__unguarded_partition(first, last, pivot)`
-fn unguarded_partition<T: Copy>(
+fn unguarded_partition<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     mut first: usize,
     mut last: usize,
     pivot: usize,
-    cmp: Cmp<T>,
+    cmp: &mut C,
 ) -> usize {
     loop {
         while cmp(&v[first], &v[pivot]) {
@@ -70,14 +70,14 @@ fn unguarded_partition<T: Copy>(
 }
 
 /// `__unguarded_partition_pivot`
-fn unguarded_partition_pivot<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) -> usize {
+fn unguarded_partition_pivot<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, cmp: &mut C) -> usize {
     let mid = first + (last - first) / 2;
     move_median_to_first(v, first, first + 1, mid, last - 1, cmp);
     unguarded_partition(v, first + 1, last, first, cmp)
 }
 
 /// `__push_heap(first, hole, top, value)`
-fn push_heap<T: Copy>(v: &mut [T], first: usize, mut hole: usize, top: usize, value: T, cmp: Cmp<T>) {
+fn push_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, mut hole: usize, top: usize, value: T, cmp: &mut C) {
     // `(hole - 1) / 2` on a signed distance; hole == 0 never enters the loop
     // because then hole <= top.
     let mut parent = hole.wrapping_sub(1) / 2;
@@ -90,7 +90,7 @@ fn push_heap<T: Copy>(v: &mut [T], first: usize, mut hole: usize, top: usize, va
 }
 
 /// `__adjust_heap(first, hole, len, value)`
-fn adjust_heap<T: Copy>(v: &mut [T], first: usize, mut hole: usize, len: usize, value: T, cmp: Cmp<T>) {
+fn adjust_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, mut hole: usize, len: usize, value: T, cmp: &mut C) {
     let top = hole;
     let mut second = hole;
     // `len` >= 1 here, so `(len - 1) / 2` is the signed expression's value.
@@ -112,14 +112,14 @@ fn adjust_heap<T: Copy>(v: &mut [T], first: usize, mut hole: usize, len: usize, 
 }
 
 /// `__pop_heap(first, last, result)`
-fn pop_heap<T: Copy>(v: &mut [T], first: usize, last: usize, result: usize, cmp: Cmp<T>) {
+fn pop_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, result: usize, cmp: &mut C) {
     let value = v[result];
     v[result] = v[first];
     adjust_heap(v, first, 0, last - first, value, cmp);
 }
 
 /// `__make_heap`
-fn make_heap<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) {
+fn make_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, cmp: &mut C) {
     if last - first < 2 {
         return;
     }
@@ -136,7 +136,7 @@ fn make_heap<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) {
 }
 
 /// `__sort_heap`
-fn sort_heap<T: Copy>(v: &mut [T], first: usize, mut last: usize, cmp: Cmp<T>) {
+fn sort_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, mut last: usize, cmp: &mut C) {
     while last - first > 1 {
         last -= 1;
         pop_heap(v, first, last, last, cmp);
@@ -144,7 +144,7 @@ fn sort_heap<T: Copy>(v: &mut [T], first: usize, mut last: usize, cmp: Cmp<T>) {
 }
 
 /// `__heap_select(first, middle, last)`
-fn heap_select<T: Copy>(v: &mut [T], first: usize, middle: usize, last: usize, cmp: Cmp<T>) {
+fn heap_select<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, middle: usize, last: usize, cmp: &mut C) {
     make_heap(v, first, middle, cmp);
     let mut i = middle;
     while i < last {
@@ -156,13 +156,13 @@ fn heap_select<T: Copy>(v: &mut [T], first: usize, middle: usize, last: usize, c
 }
 
 /// `__partial_sort(first, middle, last)`
-fn partial_sort_range<T: Copy>(v: &mut [T], first: usize, middle: usize, last: usize, cmp: Cmp<T>) {
+fn partial_sort_range<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, middle: usize, last: usize, cmp: &mut C) {
     heap_select(v, first, middle, last, cmp);
     sort_heap(v, first, middle, cmp);
 }
 
 /// `__unguarded_linear_insert(last)`
-fn unguarded_linear_insert<T: Copy>(v: &mut [T], mut last: usize, cmp: Cmp<T>) {
+fn unguarded_linear_insert<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], mut last: usize, cmp: &mut C) {
     let val = v[last];
     let mut next = last - 1;
     while cmp(&val, &v[next]) {
@@ -174,7 +174,7 @@ fn unguarded_linear_insert<T: Copy>(v: &mut [T], mut last: usize, cmp: Cmp<T>) {
 }
 
 /// `__insertion_sort(first, last)`
-fn insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) {
+fn insertion_sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, cmp: &mut C) {
     if first == last {
         return;
     }
@@ -192,7 +192,7 @@ fn insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) 
 }
 
 /// `__introsort_loop(first, last, depth_limit)`
-fn introsort_loop<T: Copy>(v: &mut [T], first: usize, mut last: usize, mut depth: usize, cmp: Cmp<T>) {
+fn introsort_loop<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, mut last: usize, mut depth: usize, cmp: &mut C) {
     while last - first > S_THRESHOLD {
         if depth == 0 {
             partial_sort_range(v, first, last, last, cmp);
@@ -206,7 +206,7 @@ fn introsort_loop<T: Copy>(v: &mut [T], first: usize, mut last: usize, mut depth
 }
 
 /// `__final_insertion_sort(first, last)`
-fn final_insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) {
+fn final_insertion_sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, cmp: &mut C) {
     if last - first > S_THRESHOLD {
         insertion_sort(v, first, first + S_THRESHOLD, cmp);
         for i in first + S_THRESHOLD..last {
@@ -218,7 +218,7 @@ fn final_insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cm
 }
 
 /// `std::sort(v.begin(), v.end(), less)`.
-pub fn sort<T: Copy>(v: &mut [T], less: &mut dyn FnMut(&T, &T) -> bool) {
+pub fn sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], less: &mut C) {
     let n = v.len();
     if n == 0 {
         return;
@@ -228,13 +228,13 @@ pub fn sort<T: Copy>(v: &mut [T], less: &mut dyn FnMut(&T, &T) -> bool) {
 }
 
 /// `std::partial_sort(v.begin(), v.begin() + middle, v.end(), less)`.
-pub fn partial_sort<T: Copy>(v: &mut [T], middle: usize, less: &mut dyn FnMut(&T, &T) -> bool) {
+pub fn partial_sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], middle: usize, less: &mut C) {
     let n = v.len();
     partial_sort_range(v, 0, middle, n, less);
 }
 
 /// `std::nth_element(v.begin(), v.begin() + nth, v.end(), less)` (`__introselect`).
-pub fn nth_element<T: Copy>(v: &mut [T], nth: usize, less: &mut dyn FnMut(&T, &T) -> bool) {
+pub fn nth_element<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], nth: usize, less: &mut C) {
     let (mut first, mut last) = (0usize, v.len());
     if first == last || nth == last {
         return;

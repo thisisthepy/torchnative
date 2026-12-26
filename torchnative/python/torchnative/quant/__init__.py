@@ -29,6 +29,9 @@ it does not calibrate, and it has no importance matrix. Every scale comes from
 the block it belongs to and nothing else.
 """
 
+import itertools
+import weakref
+
 import torch
 
 __all__ = [
@@ -97,6 +100,28 @@ def FORMATS():
     return list(_STATIC_FORMATS)
 
 
+# Under `torch.compile` a block-quantised weight cannot be traced: dynamo makes a
+# fake tensor of every tensor it reads, and a quantised tensor has no dense
+# storage to describe (issue #540). So a compiled forward does not read
+# `qweight` at all. It calls the custom op below with the layer's handle, an int
+# that dynamo treats as a constant, and the op looks the layer up when it runs.
+# What runs is `_C._quantized_linear`, which a capture records as one node, so
+# the replay back end replays the quantised product itself.
+_LAYERS = weakref.WeakValueDictionary()
+_HANDLES = itertools.count(1)
+
+
+@torch.library.custom_op("torchnative::quantized_linear", mutates_args=())
+def _quantized_linear_op(x: torch.Tensor, handle: int) -> torch.Tensor:
+    layer = _LAYERS[handle]
+    return torch._C._quantized_linear(x, layer.qweight, layer.bias)
+
+
+@_quantized_linear_op.register_fake
+def _(x, handle):
+    return x.new_empty((*x.shape[:-1], _LAYERS[handle].out_features))
+
+
 class QuantizedLinear(torch.nn.Module):
     """`nn.Linear` with a block-quantised weight.
 
@@ -136,6 +161,8 @@ class QuantizedLinear(torch.nn.Module):
         # returns a plain `torch.Tensor` and never a `Parameter`.
         self.qweight = qweight
         self.bias = bias
+        self._handle = next(_HANDLES)
+        _LAYERS[self._handle] = self
 
     @classmethod
     def from_linear(cls, mod, fmt):
@@ -237,6 +264,8 @@ class QuantizedLinear(torch.nn.Module):
         return result
 
     def forward(self, x):
+        if torch.compiler.is_compiling():
+            return _quantized_linear_op(x, self._handle)
         if self.qweight is None:
             raise RuntimeError(
                 "QuantizedLinear was asked to run before its weight arrived. "
@@ -252,6 +281,110 @@ class QuantizedLinear(torch.nn.Module):
         )
 
 
+@torch.library.custom_op("torchnative::quantized_embedding", mutates_args=())
+def _quantized_embedding_op(ids: torch.Tensor, handle: int) -> torch.Tensor:
+    return torch._C._quantized_embedding(ids, _LAYERS[handle].qweight)
+
+
+@_quantized_embedding_op.register_fake
+def _(ids, handle):
+    return ids.new_empty((*ids.shape, _LAYERS[handle].embedding_dim), dtype=torch.float32)
+
+
+class QuantizedEmbedding(torch.nn.Embedding):
+    """`nn.Embedding` that reads its rows from a block-quantised weight.
+
+    A tied model needs its table once: `lm_head` multiplies by the blocks and
+    this module reads the rows it is asked for from the same ones, so no dense
+    copy stays alive. The blocks are a plain attribute, as in `QuantizedLinear`,
+    and for the same reasons.
+
+    `over(module, qweight)` turns an embedding into one in place. A subclass
+    with its own `forward` (Gemma scales the rows) keeps it: its
+    `super().forward` lands here.
+
+    `module.to(device)` leaves the blocks on the CPU, where rows are read, and
+    the rows go to the device of the ids.
+    """
+
+    _kinds = {}
+
+    @classmethod
+    def pending(cls, module, fmt=None, readers=()):
+        """`module` as a `QuantizedEmbedding` whose table is still to come (`adopt`).
+
+        `fmt` is what a dense table is quantised to, and `readers` are the tied
+        `QuantizedLinear`s that get the same blocks."""
+        kind = type(module)
+        if kind is torch.nn.Embedding:
+            quantised = cls
+        else:
+            quantised = cls._kinds.get(kind)
+            if quantised is None:
+                quantised = cls._kinds[kind] = type(f"Quantized{kind.__name__}", (kind, cls), {})
+        module.__class__ = quantised
+        module.qweight = None
+        module._pending = (fmt, tuple(readers))
+        module._handle = next(_HANDLES)
+        _LAYERS[module._handle] = module
+        return module
+
+    @classmethod
+    def over(cls, module, qweight):
+        """`module`, reading its rows from `qweight` from now on."""
+        cls.pending(module).adopt(qweight)
+        return module
+
+    @staticmethod
+    def takes(module):
+        """Whether the rows alone are what `module` computes from its weight."""
+        return (
+            isinstance(module, torch.nn.Embedding)
+            and not isinstance(module, QuantizedEmbedding)
+            and module.max_norm is None
+        )
+
+    def adopt(self, qweight):
+        """Take the blocks, or a dense table to quantise."""
+        fmt, readers = self._pending
+        qweight = getattr(qweight, "qweight", qweight)
+        if fmt is not None:
+            qweight = torch._C._quantize(qweight, fmt)
+        if tuple(qweight.shape) != (self.num_embeddings, self.embedding_dim):
+            raise ValueError(
+                f"quantised table of shape {tuple(qweight.shape)} for an embedding of "
+                f"({self.num_embeddings}, {self.embedding_dim})"
+            )
+        self.qweight = qweight
+        for reader in readers:
+            reader.qweight = qweight
+        self._pending = (None, ())
+        self._parameters.pop("weight", None)
+        # transformers initialises what a checkpoint left empty, by class: not this one.
+        self._is_hf_initialized = True
+
+    def __getattr__(self, name):
+        # Callers ask the table for its device, dtype and shape, which the blocks
+        # answer; a dense operation on them is refused by name.
+        if name == "weight" and self.__dict__.get("qweight") is not None:
+            if torch.compiler.is_compiling():
+                # Dynamo cannot describe the blocks. NaN: only the description is meant.
+                return torch.full((1, 1), float("nan")).expand(self.num_embeddings, self.embedding_dim)
+            return self.qweight
+        return super().__getattr__(name)
+
+    def forward(self, input):
+        if torch.compiler.is_compiling():
+            return _quantized_embedding_op(input, self._handle)
+        if self.qweight is None:
+            raise RuntimeError("QuantizedEmbedding was asked to run before its table arrived.")
+        return torch._C._quantized_embedding(input, self.qweight)
+
+    def extra_repr(self):
+        blocks = None if self.qweight is None else torch._C._quantized_format(self.qweight)
+        return f"{self.num_embeddings}, {self.embedding_dim}, format={blocks}"
+
+
 class _Report:
     """What `quantize_` did, and what it refused to do.
 
@@ -264,6 +397,7 @@ class _Report:
     def __init__(self, fmt):
         self.format = fmt
         self.replaced = []
+        self.shared = []  # embeddings that read the blocks of a replaced, tied layer
         self.skipped = []
         self.dense_bytes = 0
         self.quantized_bytes = 0
@@ -288,6 +422,8 @@ class _Report:
             f"({self.ratio:.2f}x); unreplaced parameters are unchanged"
             if self.replaced else "weight bytes 0 -> 0",
         ]
+        if self.shared:
+            lines.append(f"  reading a replaced layer's blocks: {', '.join(self.shared)}")
         reasons = {}
         for name, why in self.skipped:
             reasons.setdefault(why, []).append(name)
@@ -323,6 +459,13 @@ def quantize_(model, format="q8_0", predicate=None):
                 continue
             targets.append((module, child_name, full, child))
 
+    # A tied table is read from the blocks its `lm_head` got: the dense one would
+    # stay alive for the embedding alone.
+    tables = {}
+    for name, module in model.named_modules():
+        if QuantizedEmbedding.takes(module):
+            tables.setdefault(id(module.weight), []).append((name, module))
+
     for parent, child_name, full, child in targets:
         try:
             replacement = QuantizedLinear.from_linear(child, format)
@@ -333,6 +476,9 @@ def quantize_(model, format="q8_0", predicate=None):
         report.replaced.append(full)
         report.dense_bytes += child.weight.numel() * 4
         report.quantized_bytes += torch._C._quantized_nbytes(replacement.qweight)
+        for name, table in tables.pop(id(child.weight), ()):
+            QuantizedEmbedding.over(table, replacement.qweight)
+            report.shared.append(name)
 
     # **A no-op is an error, not an empty report.** This walks `named_children`
     # and rebinds with `setattr`, so it can only replace a module that has a
@@ -396,23 +542,18 @@ def storage_bytes(model):
     Measured: without the dedupe this function claimed 226 MB of dense weight
     for a model holding 113 MB of it.
 
-    That identity has a consequence worth knowing before quantising:
-    **replacing a tied `lm_head` breaks the tie and costs memory.** The dense
-    tensor stays alive inside the embedding, and the quantised head is an
-    additional copy -- so on SmolLM2-135M, `format="q8_0"` over everything
-    lands at 2.10x while the same format *skipping* `lm_head` lands at 2.38x
-    (docs/graph/QUANT2.md §5.4). It is still worth doing for speed, because the
-    dense `lm_head` is where the time is; it is a trade and not a free win.
+    A quantised tied `lm_head` keeps the tie: the embedding reads its rows from
+    the same blocks (`QuantizedEmbedding`), which are counted once as well.
     """
     dense = 0
     quantised = 0
     seen = set()
     for module in model.modules():
-        if isinstance(module, QuantizedLinear):
+        if isinstance(module, (QuantizedLinear, QuantizedEmbedding)):
             if id(module.qweight) not in seen:
                 seen.add(id(module.qweight))
                 quantised += torch._C._quantized_nbytes(module.qweight)
-            tensors = [module.bias] if module.bias is not None else []
+            tensors = [p for p in module.parameters(recurse=False)]
         else:
             tensors = list(module.parameters(recurse=False)) + list(
                 module.buffers(recurse=False)

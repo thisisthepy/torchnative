@@ -64,6 +64,24 @@ on:
         required: false
         default: true
 
+      arm64_quant_only:
+        description: >-
+          Issue #541: run only the arm64-quant job (the shim and the quantised
+          kernel tests on ubuntu-24.04-arm, which has i8mm) and none of the
+          others. A quick check of a kernel branch, never a replacement for the gate.
+        type: boolean
+        required: false
+        default: false
+
+      android_c_only:
+        description: >-
+          Issue #505: build only the Android `_C` (cp313-abi3 and free-threaded
+          3.15t, no optional feature) and keep both as artifacts,
+          to measure a branch on a phone. Runs no test and none of the other jobs.
+        type: boolean
+        required: false
+        default: false
+
 permissions:
   contents: read
 
@@ -88,6 +106,7 @@ jobs:
   # Copied from publish-pypi.yml's `vendor` job rather than re-derived. A Linux
   # runner vendors the macOS tree with a pure `pip download` (never executed).
   vendor:
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -143,6 +162,35 @@ jobs:
       # runs again inside the ledger on each runner; this one only fails fast.
       - name: every suite is on CI or local-only
         run: python .github/scripts/gate_suites.py check
+
+  # ------------------------------------------------------------- arm64-quant
+  # Issue #541: ubuntu-24.04-arm is the only machine here with i8mm, so `smmla`
+  # runs nowhere else. The tests import `_C` alone, so no torch tree is vendored:
+  # install_shim.sh only needs the directory to exist.
+  arm64-quant:
+    name: quantised kernels (linux arm64, i8mm)
+    if: ${{ inputs.arm64_quant_only && !inputs.android_c_only }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: numpy, at the gate's version
+        run: python -m pip install "$(grep -m1 '^numpy==' .github/scripts/gate-requirements.txt)"
+
+      - name: build the shim
+        run: |
+          mkdir -p torchnative/python/torch
+          bash scripts/vendor/install_shim.sh
+
+      - name: the quantised kernels, by name
+        run: bash .github/scripts/quant_rows.sh torchnative/python/torch/_C.abi3.so
 
   # ------------------------------------------------------------ bench-decode
   # Issue #475: the acceptance number (bfloat16 decode not slower than float32)
@@ -215,6 +263,7 @@ jobs:
   linux:
     name: gate (linux, device-free)
     needs: vendor
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ${{ inputs.linux_runner || 'ubuntu-24.04' }}
     timeout-minutes: 180
     env:
@@ -315,6 +364,18 @@ jobs:
           grep -E '^(FAIL|X86KNOWN|SUMMARY|EXIT=)' "$RUNNER_TEMP/golden.log"
           exit 0
 
+      # Issue #541: the arm64 runner is the only CI machine with i8mm, so the
+      # `smmla` kernel is checked here by name: the first run fails if another
+      # kernel answered. The second and third force the other two paths.
+      - name: quantised rows, smmla, sdot and ggml (issue 541)
+        if: always() && runner.arch == 'ARM64'
+        run: |
+          grep -m1 Features /proc/cpuinfo
+          export PYTHONPATH="$TORCH_C_STAGE:tests/_support:tests"
+          TORCHNATIVE_EXPECT_ROWS_KERNEL=smmla python tests/numerics/test_qgemm.py
+          TORCHNATIVE_EXPECT_ROWS_KERNEL=sdot TORCHNATIVE_I8MM=0 python tests/numerics/test_qgemm.py
+          TORCHNATIVE_EXPECT_ROWS_KERNEL=ggml TORCHNATIVE_INTERLEAVE=0 python tests/numerics/test_qgemm.py
+
       # Issue #437: the Linux example (examples/linux/run.py), on the shim this
       # job installed, after the gate and the golden step so it never changes
       # what they measured (leader, 2026-11-26: the aarch64 Linux example runs
@@ -409,6 +470,7 @@ jobs:
   macos:
     name: gate (macos VM, no GPU claim, shard ${{ matrix.shard }}/3)
     needs: vendor
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 180
     strategy:
@@ -508,8 +570,9 @@ jobs:
       # Issue #437: examples/ios, built by the toolchain plugin and run in the simulator the way
       # toolchain's ios-e2e runs its usage-example (leader, 2026-11-27). Shard 3 only, after the gate,
       # so it never changes what the gate measured. The script checks out pypackpack, toolchain and
-      # python-multiplatform at develop and publishes them to mavenLocal (printing their SHAs) until
-      # they are on Maven Central, builds torchnative's cp315t simulator wheel, the app, and reads
+      # python-multiplatform at develop and publishes them to mavenLocal (printing their SHAs), the
+      # only place they come from (owner, 2026-12-11: no Maven Central publishing), builds
+      # torchnative's cp315t simulator wheel, the app, and reads
       # the common task's line from the app's Documents. Its exit code is the step's.
       # Run 45990525704: python-multiplatform-ksp's typedpythonGateBundle runs `uv build` while
       # the script publishes to mavenLocal, and this runner has no uv. Pinned as pypackpack's CI
@@ -518,6 +581,13 @@ jobs:
         if: ${{ always() && matrix.shard == 3 }}
         with:
           version: "0.13.6"
+
+      # python-multiplatform's build applies the fork's Compose Gradle plugins 1.13.0-rc01-ext.2, which
+      # Maven Central does not carry (python-multiplatform#349). Its own action builds them into
+      # mavenLocal from compose-multiplatform-extended, cached per commit.
+      - name: The fork's Compose Gradle plugins in mavenLocal
+        if: ${{ always() && matrix.shard == 3 }}
+        uses: thisisthepy/python-multiplatform/.github/actions/compose-plugins-local@develop
 
       - name: examples/ios (issue 437, shard 3)
         if: ${{ always() && matrix.shard == 3 }}
@@ -544,6 +614,7 @@ jobs:
   windows:
     name: gate (windows, MSVC)
     needs: vendor
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: windows-latest
     timeout-minutes: 180
     env:
@@ -654,6 +725,98 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # -------------------------------------------------------------- android-c
+  # Only on request (android_c_only): the extension a phone measurement needs,
+  # without the shared Mac. The ABIs, API levels and Python prefixes are
+  # publish-pypi.yml's; no optional feature is on (the free-threaded wheel's
+  # `executorch-qnn` adds a back end that CPU measurements do not touch).
+  android-c:
+    name: android-c (${{ matrix.abi }}, no device)
+    if: ${{ inputs.android_c_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { abi: abi3, python: "3.13", platform: "21", flags: "", file: _C.abi3.so }
+          - { abi: cp315t, python: "3.15", platform: "24", flags: "--no-default-features", file: _C.so }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: materialise the candle forks
+        run: sh scripts/vendor/vendor_candle.sh
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # torch_c's serializer embeds three ExecuTorch schemas, which are not in
+      # the tree (issue #498).
+      - name: fetch the ExecuTorch schemas
+        run: python scripts/vendor/fetch_upstream.py --only exir
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: target CPython 3.13 (bundled, Android prefix only)
+        if: matrix.abi == 'abi3'
+        env:
+          BUNDLE_URL: ${{ vars.TARGET_PYTHON_BUNDLE_URL }}
+          BUNDLE_SHA256: ${{ vars.TARGET_PYTHON_BUNDLE_SHA256 }}
+        run: |
+          set -eu
+          test -n "${BUNDLE_URL:-}" && test -n "${BUNDLE_SHA256:-}" || { echo "::error::TARGET_PYTHON_BUNDLE_URL or TARGET_PYTHON_BUNDLE_SHA256 is unset (docs/platform/PUBLISH_CI.md §3)"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/tp"
+          curl -sSfL "$BUNDLE_URL" -o "$RUNNER_TEMP/python.tar.gz"
+          echo "${BUNDLE_SHA256}  $RUNNER_TEMP/python.tar.gz" | shasum -a 256 -c -
+          tar -C "$RUNNER_TEMP/tp" -xzf "$RUNNER_TEMP/python.tar.gz" --wildcards '*aarch64-linux-android/prefix/lib/*'
+          echo "PYO3_CROSS_LIB_DIR=$RUNNER_TEMP/tp/aarch64-linux-android/prefix/lib" >> "$GITHUB_ENV"
+          ls "$RUNNER_TEMP/tp/aarch64-linux-android/prefix/lib/libpython3.13.so"
+
+      # The same file and sha256 as publish-pypi.yml's Android job.
+      - name: target CPython 3.15t (python-multiplatform, Android prefix)
+        if: matrix.abi == 'cp315t'
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/tp"
+          curl -sSfL "https://github.com/thisisthepy/python-multiplatform/releases/download/cpython-3.15.0t-mobile/python-3.15.0t-aarch64-linux-android.tar.gz" -o "$RUNNER_TEMP/python.tar.gz"
+          echo "40995c530c3e454d829b4fdea8404d8c0b0e58f60c2d41d400daa1fb0ab65991  $RUNNER_TEMP/python.tar.gz" | shasum -a 256 -c -
+          tar -C "$RUNNER_TEMP/tp" -xzf "$RUNNER_TEMP/python.tar.gz"
+          echo "PYO3_CROSS_LIB_DIR=$RUNNER_TEMP/tp/prefix/lib" >> "$GITHUB_ENV"
+          ls "$RUNNER_TEMP/tp/prefix/lib/libpython3.15t.so"
+
+      - name: the NDK
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" || { echo "::error::no NDK at '$ndk'"; exit 1; }
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "NDK_BIN=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+
+      - name: cross-build _C
+        working-directory: torchnative/rust/torch_c
+        env:
+          PYO3_CROSS: "1"
+          PYO3_CROSS_PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          set -eux
+          cargo ndk -t arm64-v8a --platform ${{ matrix.platform }} build --release ${{ matrix.flags }}
+          mkdir -p "$RUNNER_TEMP/android-c"
+          cp target/aarch64-linux-android/release/lib_C.so "$RUNNER_TEMP/android-c/${{ matrix.file }}"
+
+      - name: check the artefact
+        run: python .github/scripts/android_so_check.py "$NDK_BIN" "$RUNNER_TEMP/android-c/${{ matrix.file }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-c-${{ matrix.abi }}
+          path: ${{ runner.temp }}/android-c/${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 7
+
   # ----------------------------------------------------------- android-build
   # Issue #350, step R3: torch_c cross-built for arm64-v8a at API 21 the way
   # publish-pypi.yml's android-arm64-v8a job builds the wheel's `_C` (rustup
@@ -665,14 +828,32 @@ jobs:
   # Standalone (no vendored tree needed); the report job does not read it.
   android-build:
     name: android-build (aarch64-linux-android, no device)
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
+      # The candle forks are not in the tree (issue #498): they are crates.io
+      # 0.11.0 plus the patches in torchnative/rust/vendor, and every cargo
+      # call needs them on disk because [patch.crates-io] names their paths.
+      - name: materialise the candle forks
+        shell: bash
+        run: sh scripts/vendor/vendor_candle.sh
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+
+      # No upstream source is in the tree (issue #498, AGENTS.md section 15.3): the
+      # ExecuTorch runtime, XNNPACK and exir trees are fetched at their pinned
+      # commits and generated here. Upstream's codegen needs torch's torchgen.
+      - name: fetch and generate the upstream trees
+        run: |
+          set -eux
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_WHEEL_VERSION}"
+          python -m pip install pyyaml==6.0.3
+          python scripts/vendor/fetch_upstream.py
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -726,6 +907,25 @@ jobs:
           cargo ndk -t arm64-v8a --platform 21 build --release --features executorch
           cp "$so" "$RUNNER_TEMP/lib_C.executorch.so"
 
+      # Issue #21: the Qualcomm back end beside XNNPACK. Its sources are generated
+      # from the ExecuTorch checkout already in the cache, and the SDK headers
+      # (4.6 MB of the 1.35 GB archive) are read by byte range. Nothing of the
+      # SDK is linked or staged; this only proves the feature builds and links.
+      - name: cross-build _C with the QNN back end
+        working-directory: torchnative/rust/torch_c
+        env:
+          PYO3_CROSS: "1"
+          PYO3_CROSS_PYTHON_VERSION: "3.13"
+        run: |
+          set -eux
+          export PYO3_CROSS_LIB_DIR="$RUNNER_TEMP/tp/aarch64-linux-android/prefix/lib"
+          TORCHNATIVE_QNN_HEADERS="$(python ../../../scripts/vendor/fetch_upstream.py --only qnn | tail -n 1)"
+          export TORCHNATIVE_QNN_HEADERS
+          test -f "$TORCHNATIVE_QNN_HEADERS/include/QNN/QnnInterface.h"
+          cargo ndk -t arm64-v8a --platform 24 build --release --features executorch-qnn
+          cp target/aarch64-linux-android/release/lib_C.so "$RUNNER_TEMP/lib_C.qnn.so"
+          python ../../../.github/scripts/android_so_check.py "$NDK_BIN" "$RUNNER_TEMP/lib_C.qnn.so"
+
       - name: sizes, with and without the feature
         run: |
           set -eu
@@ -769,7 +969,7 @@ jobs:
 
   report:
     needs: [linux, macos, windows]
-    if: always()
+    if: ${{ always() && !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -829,6 +1029,7 @@ jobs:
   ppp-wheel-linux:
     name: wheel via pypackpack (linux x86_64)
     needs: vendor
+    if: ${{ !inputs.arm64_quant_only && !inputs.android_c_only }}
     runs-on: ${{ inputs.linux_runner || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:

@@ -42,18 +42,20 @@
 //! **"only something that actually delivered bytes may set this"**. `_shim_fill`
 //! takes a buffer, `from_file` reads a file; a plain allocation sets nothing.
 //!
-//! # `from_file` and why a copy is the right answer
+//! # `from_file` maps the file
 //!
 //! `torch.load(mmap=True)` and safetensors' default backend both arrive at
 //! `UntypedStorage.from_file(path, shared, nbytes)`, and both pass
 //! `shared=False`, because `torch.serialization.get_default_mmap_options()` is
-//! `mmap.MAP_PRIVATE`. A private mapping is copy-on-write: measured on upstream
-//! 2.13.0, writing through one does not change the file, and a second mapping
-//! of the same file does not see the write. Its observable contents are exactly
-//! the file's bytes. So reading those bytes into a buffer is not an
-//! approximation of `shared=False` -- it is the same object, differing only in
-//! residency (eager and whole, rather than lazy and per page) and in
-//! `_get_filename()`, which upstream itself answers `None` for `shared=False`.
+//! `mmap.MAP_PRIVATE`. It is a private, copy-on-write mapping here too: writing
+//! through one does not change the file, and a second mapping of the same file
+//! does not see the write. `_get_filename()` answers `None` for it, as upstream.
+//!
+//! The file used to be read into a buffer, which has the same contents and
+//! costs the whole checkpoint in memory until the load ends: 1.5 GB for
+//! Qwen3-0.6B, on a phone (issue #579). A mapping's pages are the system's to
+//! drop. Where a file cannot be mapped (an empty one, a target without
+//! mappings) it is still read.
 //!
 //! `shared=True` is a different request and is refused by name. It means
 //! `MAP_SHARED`: writes must reach the file and other processes. A copy cannot
@@ -66,6 +68,7 @@
 //! which upstream's loader uses to tell storages apart -- unrelated to where
 //! the bytes actually live. The buffer is behind an `Arc` and a view holds an
 //! offset into it, which is what a mapping's slice is.
+use std::io::Read;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
@@ -74,10 +77,60 @@ use pyo3::types::{PyBytes, PyDict, PyModule, PySlice, PyTuple, PyType};
 use crate::device::PyDevice;
 use crate::err::not_implemented;
 
+/// The backing bytes of a storage.
+enum Buffer {
+    Owned(Vec<u8>),
+    /// A private mapping: a write copies the page and never reaches the file.
+    Mapped(memmap2::MmapMut),
+    /// A CPU tensor's own memory, `len` bytes at `at`, which the tensor keeps
+    /// alive (issue #586). Read only: every write door refuses such a storage.
+    Lent { at: usize, len: usize, _of: candle_core::Tensor },
+}
+
+impl std::ops::Deref for Buffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Buffer::Owned(bytes) => bytes,
+            Buffer::Mapped(map) => map,
+            // SAFETY: `at` is the first byte of the `Vec` in the tensor's candle
+            // storage, `len` its size in bytes, and `_of` keeps it. As upstream,
+            // a thread that writes to the tensor meanwhile races with this.
+            Buffer::Lent { at, len, .. } => unsafe { std::slice::from_raw_parts(*at as *const u8, *len) },
+        }
+    }
+}
+
+impl std::ops::DerefMut for Buffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Buffer::Owned(bytes) => bytes,
+            Buffer::Mapped(map) => map,
+            Buffer::Lent { .. } => unreachable!("a storage lent by a tensor refuses every write by name"),
+        }
+    }
+}
+
+/// The first `len` bytes of `file`, mapped where that can be done.
+fn file_bytes(mut file: std::fs::File, len: usize) -> std::io::Result<Buffer> {
+    if len > 0 {
+        // SAFETY: the mapping is private, so nothing else writes to it. As with
+        // upstream's, truncating the file while it is mapped is the caller's
+        // to avoid: reading a page beyond the end then ends the process.
+        if let Ok(map) = unsafe { memmap2::MmapOptions::new().len(len).map_copy(&file) } {
+            return Ok(Buffer::Mapped(map));
+        }
+    }
+    let mut bytes = Vec::with_capacity(len);
+    file.by_ref().take(len as u64).read_to_end(&mut bytes)?;
+    Ok(Buffer::Owned(bytes))
+}
+
 #[pyclass(name = "StorageBase", module = "torch._C", subclass)]
 pub struct PyStorageBase {
     /// The backing bytes, shared with any views taken of this storage.
-    buf: Arc<Vec<u8>>,
+    buf: Arc<Buffer>,
     /// Where this storage starts inside `buf`. Non-zero only for a view.
     off: usize,
     /// How many bytes of `buf` this storage is.
@@ -85,9 +138,9 @@ pub struct PyStorageBase {
     /// **Identity, for a storage that is a snapshot of somebody else's bytes.**
     /// Zero when this storage owns what it holds.
     ///
-    /// `TensorBase.untyped_storage()` cannot lend candle's buffer out as a
-    /// `StorageBase` -- candle owns it -- so it copies (`snapshot` below, and
-    /// docs/models/SAVE.md §3). A copy alone would lose the one thing `torch.save`
+    /// `TensorBase.untyped_storage()` makes a new handle to candle's buffer at
+    /// every call (`snapshot` below, and docs/models/SAVE.md §3). A handle alone
+    /// would lose the one thing `torch.save`
     /// reads a storage's address *for*: `torch/serialization.py:1235` keys the
     /// record table on `storage._cdata`, so two tensors that are views of one
     /// buffer must answer with one value or the file loses that they were
@@ -233,10 +286,9 @@ impl PyStorageBase {
         if self.origin != 0 {
             not_implemented(format!(
                 "torch._C shim: {op} on a storage returned by \
-                 TensorBase.untyped_storage(). That storage is a *snapshot* of \
-                 the tensor's bytes, not a window onto them -- candle owns its \
-                 buffer and cannot lend it out -- so a write here would be \
-                 invisible to the tensor it came from. Refused rather than \
+                 TensorBase.untyped_storage(). That storage is a read-only \
+                 *snapshot* of the tensor: candle owns the buffer and does \
+                 not take writes from outside. Refused rather than \
                  accepted silently: write to the tensor instead \
                  (docs/models/SAVE.md §3, storage.rs)"
             ))
@@ -267,14 +319,14 @@ pub fn set_storage_class(cls: Py<PyAny>) {
     let _ = STORAGE_CLASS.set(cls);
 }
 
-/// A storage holding `bytes`, identified as a copy of the buffer at `origin`.
+/// The `nbytes` bytes a tensor lends, identified as the buffer at `origin`.
 ///
 /// `TensorBase.untyped_storage()`'s other half. `filled` is set because bytes
-/// really did arrive -- the module docstring's invariant is "only something
-/// that actually delivered bytes may set this", and a snapshot delivers them.
+/// really are there -- the module docstring's invariant is "only something
+/// that actually delivered bytes may set this", and the tensor's are.
 pub fn snapshot(
     py: Python<'_>,
-    bytes: Vec<u8>,
+    nbytes: usize,
     origin: usize,
     lent: Option<(usize, candle_core::Tensor)>,
 ) -> PyResult<Py<PyAny>> {
@@ -283,7 +335,7 @@ pub fn snapshot(
         None => Bound::new(
             py,
             PyStorageBase {
-                buf: Arc::new(Vec::new()),
+                buf: Arc::new(Buffer::Owned(Vec::new())),
                 off: 0,
                 len: 0,
                 origin: 0,
@@ -298,9 +350,12 @@ pub fn snapshot(
     };
     {
         let mut me = obj.cast::<PyStorageBase>()?.borrow_mut();
-        me.len = bytes.len();
+        me.len = nbytes;
         me.off = 0;
-        me.buf = Arc::new(bytes);
+        me.buf = Arc::new(match &lent {
+            Some((at, of)) => Buffer::Lent { at: *at, len: nbytes, _of: of.clone() },
+            None => Buffer::Owned(Vec::new()), // a tensor of no elements
+        });
         me.origin = origin;
         me.filled = true;
         me.lent = lent;
@@ -330,7 +385,7 @@ pub fn meta(
         None => Bound::new(
             py,
             PyStorageBase {
-                buf: Arc::new(Vec::new()),
+                buf: Arc::new(Buffer::Owned(Vec::new())),
                 off: 0,
                 len: 0,
                 origin: 0,
@@ -345,7 +400,7 @@ pub fn meta(
     };
     {
         let mut me = obj.cast::<PyStorageBase>()?.borrow_mut();
-        me.buf = Arc::new(Vec::new());
+        me.buf = Arc::new(Buffer::Owned(Vec::new()));
         me.off = 0;
         me.len = 0;
         me.meta_len = Some(nbytes);
@@ -422,7 +477,7 @@ impl PyStorageBase {
             }
         };
         Ok(Self {
-            buf: Arc::new(vec![0u8; size]),
+            buf: Arc::new(Buffer::Owned(vec![0u8; size])),
             off: 0,
             len: size,
             origin: 0,
@@ -475,7 +530,7 @@ impl PyStorageBase {
     ///
     /// The entry point `torch.load(mmap=True)` (`serialization.py:1594`) and
     /// safetensors' default `mmap` backend both reach. See the module docstring
-    /// for why `shared=False` is answered with a read and `shared=True` is
+    /// for what `shared=False` answers with and why `shared=True` is
     /// refused rather than approximated.
     ///
     /// The two errors are upstream's, reproduced with upstream's wording
@@ -505,38 +560,28 @@ impl PyStorageBase {
             )));
         }
         let nbytes = nbytes as u64;
-        let meta = std::fs::metadata(filename).map_err(|e| {
+        let unreadable = |e: std::io::Error| {
             pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "unable to open file <{filename}> in read-only mode: {} ({})",
                 io_reason(&e),
                 e.raw_os_error().unwrap_or(0)
             ))
-        })?;
-        let size = meta.len();
-        if nbytes > size {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+        };
+        let too_small = |size: u64| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "file <{filename}> size <{size}> is smaller than the required \
                  mapping size <{nbytes}>"
-            )));
-        }
-        let want = nbytes as usize;
-        let mut data = std::fs::read(filename).map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "unable to open file <{filename}> in read-only mode: {} ({})",
-                io_reason(&e),
-                e.raw_os_error().unwrap_or(0)
             ))
-        })?;
-        // The file may have grown between the stat and the read; a mapping of
-        // `nbytes` sees only the first `nbytes` either way.
-        if data.len() < want {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "file <{filename}> size <{}> is smaller than the required \
-                 mapping size <{nbytes}>",
-                data.len()
-            )));
+        };
+        let file = std::fs::File::open(filename).map_err(unreadable)?;
+        let size = file.metadata().map_err(unreadable)?.len();
+        if nbytes > size {
+            return Err(too_small(size));
         }
-        data.truncate(want);
+        let data = file_bytes(file, nbytes as usize).map_err(unreadable)?;
+        if (data.len() as u64) < nbytes {
+            return Err(too_small(data.len() as u64));
+        }
         let obj = cls.call1((0usize,))?;
         {
             let mut me = obj.cast::<PyStorageBase>()?.borrow_mut();
