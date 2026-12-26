@@ -90,6 +90,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "aten.max_pool2d_with_indices.default",
     "aten.baddbmm.default",
     "aten.bernoulli_.float",
+    "aten.__rshift__.Scalar",
     "aten.bitwise_and.Scalar",
     "aten.bitwise_and.Tensor",
     "aten.bitwise_not.default",
@@ -4160,6 +4161,7 @@ fn dense_follows_operands(op: &str) -> bool {
                 | "aten.floor_divide.default"
                 | "aten.div.Scalar_mode"
                 | "aten.div.Tensor_mode"
+                | "aten.__rshift__.Scalar"
                 | "aten.bitwise_and.Scalar"
                 | "aten.bitwise_and.Tensor"
                 | "aten.bitwise_or.Scalar"
@@ -7432,6 +7434,7 @@ fn aten_dispatch_inner(
         "aten.bitwise_xor.Tensor" => bitwise_binary(py, args, kwargs, "aten.bitwise_xor.Tensor", Bitwise::Xor),
         "aten.bitwise_xor.Scalar" => bitwise_scalar(py, args, kwargs, "aten.bitwise_xor.Scalar", Bitwise::Xor),
         "aten.bitwise_not.default" => bitwise_not_default(py, args, kwargs),
+        "aten.__rshift__.Scalar" => rshift_scalar(py, args, kwargs),
 
         "aten.cos.default" => unary_float(py, args, kwargs, "aten.cos.default", Unary::Cos),
         "aten.acos.default" => acos_default(py, args, kwargs),
@@ -15487,6 +15490,45 @@ fn bitwise_scalar(
         .and_then(|t| t.fast_to(storage))
         .map_err(|e| candle_err(op, e))?;
     finish(py, out, tag)
+}
+
+/// `aten::__rshift__.Scalar(Tensor self, Scalar other) -> Tensor`: `x >> 4`, which
+/// is how transformers takes two 4-bit weights out of a `uint8` (issue #596). The
+/// sign is kept, and a shift by the width or more, or by a negative number, leaves
+/// the sign alone (`0` or `-1`), as upstream has it.
+fn rshift_scalar(
+    py: Python<'_>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Py<PyAny>> {
+    const OP: &str = "aten.__rshift__.Scalar";
+    let input = tensor_arg(OP, args, kwargs, 0, "self")?;
+    let other = scalar_arg(OP, args, kwargs, 1, "other")?.ok_or_else(|| missing(OP, "other"))?;
+    let tag = input.tag();
+    if tag.is_floating_point() || !other.is_int() {
+        let name = if tag.is_floating_point() { scalar_type_name(tag) } else { "Float" };
+        return Err(not_implemented(format!("\"rshift_cpu\" not implemented for '{name}'")));
+    }
+    if tag == TorchDType::Bool {
+        return Err(not_implemented(format!("{OP}: a bool receiver, which upstream widens to int64")));
+    }
+    let shift = u32::try_from(other.as_i64()).unwrap_or(63).min(63);
+    let source = input.tensor()?;
+    let storage = PyDtype::new(tag).storage(OP)?;
+    let flat = source.flatten_all().map_err(|e| candle_err(OP, e))?;
+    let out = if storage == candle_core::DType::U8 {
+        let shifted = |x: u8| x.checked_shr(shift).unwrap_or(0);
+        flat.to_vec1::<u8>()
+            .and_then(|v| Tensor::from_vec(v.into_iter().map(shifted).collect::<Vec<u8>>(), source.dims(), source.device()))
+    } else {
+        flat.to_dtype(candle_core::DType::I64)
+            .and_then(|t| t.to_vec1::<i64>())
+            .and_then(|v| {
+                Tensor::from_vec(v.into_iter().map(|x| x >> shift).collect::<Vec<i64>>(), source.dims(), source.device())
+            })
+            .and_then(|t| t.fast_to(storage))
+    };
+    finish(py, out.map_err(|e| candle_err(OP, e))?, tag)
 }
 
 /// `aten::bitwise_not(Tensor self) -> Tensor`. Logical negation on `bool`,

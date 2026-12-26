@@ -445,6 +445,7 @@ elif family == "binary_and_comparisons":
             record(op, tag, lambda op=op, mk=mk: call_op(op, mk(), mk()))
 
     INT_BINARY_SCALAR = (
+        "aten.__rshift__.Scalar",
         "aten.bitwise_and.Scalar",
         "aten.bitwise_or.Scalar",
         "aten.bitwise_xor.Scalar",

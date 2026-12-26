@@ -304,6 +304,7 @@ SUITES = {
     "models/test_cbpath.py": BOTH,
     "models/test_gguf.py": BOTH,
     "models/test_quantized_embedding.py": BOTH,
+    "models/test_gemma_quant.py": BOTH,
     "models/test_kvcache.py": BOTH,
     "models/test_cbwalls.py": BOTH,
     "models/test_device_map.py": BOTH,
