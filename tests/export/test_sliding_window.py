@@ -85,8 +85,8 @@ def test_every_token_past_the_window_runs_from_the_graphs_with_the_same_logits()
         assert compiled.wait(300), compiled.error
         got, ran = _counted(lambda: _logits(fast, static_cache(plain.config, room), ids, turns))
         assert torch.equal(got, want), turns
-        # One token into an empty cache has no graph: that call runs uncompiled.
-        graphs = sum(new for _, new in turns) - (turns[0][0] == 1)
+        # One token into an empty cache too: the cache gets its keys and values before that call (#611).
+        graphs = sum(new for _, new in turns)
         assert ran == {"replayed": graphs, "eager": 0, "captured": 0}, (ran, replay_stats()["reasons"])
         compiled.stop()
 

@@ -84,6 +84,74 @@ def test_an_in_place_trace_writes_where_the_program_wrote():
     print("ok   compile_replay: an in-place trace writes into the tensors it is given, and a view taken before the write sees it")
 
 
+def test_a_record_made_from_its_own_data_replays_the_same():
+    """Issue #639: `_capture_restore` reads `CaptureTrace.graph()` back. Results, writes, fused
+    kernels and `agrees` must not tell the two apart; data that does not hold is a `ValueError`."""
+    got = _imports()
+    if got is None:
+        _skip.skip("vendored tree not built")
+        return
+    torch, _ = got
+    torch.manual_seed(0)
+    w = torch.randn(8, 3)
+    x, pos, cache = torch.randn(2, 1, 4), torch.tensor([2]), torch.zeros(2, 4, 4)
+    with torch.no_grad():
+        torch._C._capture_begin([cache, x, pos], in_place=True)
+        out = _step(torch, cache, x, pos, w)
+        first, second = torch.split(out, 1)
+        out = torch.cat([first, second], dim=0).to(torch.float64)
+        out = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + 1e-6)
+        trace = torch._C._capture_end([out, cache])
+    restore = torch._C._capture_restore
+    again = restore(trace.graph(), trace.constant_values, in_place=trace.in_place)
+    assert again.in_place and trace.agrees(again) is None, trace.agrees(again)
+    assert again.graph() == trace.graph() and again.fusion() == trace.fusion()
+    x2, pos2 = torch.randn(2, 1, 4), torch.tensor([1])
+    caches = torch.ones(2, 4, 4), torch.ones(2, 4, 4)
+    with torch.no_grad():
+        (want, _), (have, kept) = trace.replay([caches[0], x2, pos2]), again.replay([caches[1], x2, pos2])
+    assert torch.equal(have, want) and torch.equal(*caches) and kept is caches[1]
+    assert not torch.equal(caches[1], torch.ones(2, 4, 4))
+
+    value = torch._C._capture_value
+    n = len(trace)
+
+    def broken(change, constants=None):
+        graph = trace.graph()
+        change(graph)
+        try:
+            restore(graph, trace.constant_values if constants is None else constants, in_place=True)
+        except ValueError as e:
+            return str(e)
+        raise AssertionError("a record that does not hold was taken")
+
+    nested = []
+    for _ in range(9):
+        nested = [nested]
+    for change, says in (
+        (lambda g: g.pop("nodes"), "nodes"),
+        (lambda g: g["nodes"][0].update(op="aten.no_such.op"), "no operator"),
+        (lambda g: g["nodes"][0].update(args=[value("node", 0)]), "names no value"),  # its own result
+        (lambda g: g["nodes"][0].update(args=[value("node", 1)]), "names no value"),  # a later one
+        (lambda g: g["nodes"][0].update(args=[value("input", 3)]), "names no value"),
+        (lambda g: g["nodes"][0].update(args=[value("const", 0, 1)]), "names no value"),
+        (lambda g: g["nodes"][0].update(args=[nested]), "too deeply"),
+        (lambda g: g["nodes"][0].update(args=[w]), "is a tensor"),
+        (lambda g: g["nodes"][0].update(outputs=[]), "returns one value"),
+        (lambda g: g["nodes"][0].update(sequence="yes"), "sequence"),
+        (lambda g: g.update(outputs=[value("node", n)]), "names no value"),
+        (lambda g: g.update(outputs=[3]), "no value"),
+        (lambda g: g["placeholders"][0].update(shape=[2, -4]), "shape"),
+        (lambda g: g["placeholders"][0].update(shape=[2**40, 2**40]), "no tensor has the shape"),
+        (lambda g: g["placeholders"][0].update(dtype="torch.float99"), "no dtype"),
+        (lambda g: g["constants"][0].update(shape=[3, 8]), "another shape"),
+    ):
+        assert says in broken(change), (says, broken(change))
+    assert "constants for a record" in broken(lambda g: None, [])
+    assert "not a tensor" in broken(lambda g: None, [1.0] * len(trace.constants))
+    print("ok   compile_replay: a record read back from its data is the same record, and data that does not hold is refused")
+
+
 def test_a_replay_hands_back_tensors_and_leaves_promotion_as_it_found_it():
     """Issue #505: while a replay issues its nodes their results stay `TensorBase` (no
     `Tensor.__new__` per result); what it hands back must be `torch.Tensor` all the same,

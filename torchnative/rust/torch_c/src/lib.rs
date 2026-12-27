@@ -64,7 +64,6 @@ mod sdpa_decode;
 mod host_alloc;
 mod bf16_linear;
 mod half_linear;
-#[cfg(target_arch = "aarch64")]
 mod tanh_lanes;
 mod host_rows;
 mod decoder_layer;

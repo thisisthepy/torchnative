@@ -1,4 +1,4 @@
-"""`tanh` and `gelu(approximate="tanh")` of `f32`, four values at a time on aarch64 (issue #643).
+"""`tanh` and `gelu(approximate="tanh")` of `f32` in one pass (issue #643).
 
 Held to numpy's float64: no less accurate than with the C library's `tanh`, and
 the same bits for a value wherever it stands, alone or among others.
@@ -59,6 +59,14 @@ def test_a_value_has_one_answer():
             assert np.array_equal(run(x[:length]), together[:length])
         many = run(np.tile(x, 200))  # enough for several threads
         assert np.array_equal(many, np.tile(together, 200))
+
+
+def test_gelu_is_what_it_is_lowered_to():
+    """Upstream's decomposition, by the operators a delegate gets, has gelu's bits."""
+    x = _values()
+    cube = x * x * x
+    inner = np.float32(BETA) * (x + np.float32(0.044715) * cube)
+    assert np.array_equal(_gelu(x), np.float32(0.5) * x * (1 + _tanh(inner)))
 
 
 def test_the_ends():

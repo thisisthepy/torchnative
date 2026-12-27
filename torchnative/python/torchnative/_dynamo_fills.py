@@ -586,6 +586,31 @@ def _guard_backward(C, state) -> None:
     engine.run_backward = run_backward
 
 
+def plain_node_stacks() -> None:
+    """The stack Dynamo writes on every node it makes, without the `^^^^` under each line (issue #611).
+
+    `OutputGraph._create_proxy` formats the stack once per operator. To decide whether to draw
+    the marks, Python 3.13 parses the source of each frame every time: more than a third of a
+    compile. The file, line, function and source line of each frame stay. Only this module's
+    name `traceback` is replaced, so all other tracebacks look as before.
+    """
+    import traceback
+
+    from torch._dynamo import output_graph
+
+    if output_graph.traceback is not traceback:
+        return
+
+    class StackSummary(traceback.StackSummary):
+        @classmethod
+        def from_list(cls, frames):
+            return super().from_list([(f.filename, f.lineno, f.name, f.line) for f in frames])
+
+    plain = types.ModuleType("traceback", traceback.__doc__)
+    plain.__dict__.update({k: v for k, v in vars(traceback).items() if not k.startswith("__")}, StackSummary=StackSummary)
+    output_graph.traceback = plain
+
+
 _relaxation_lock = threading.Lock()  # two models may be compiled at once (#586)
 _relaxation_depth = 0
 _orig_assert_metadata_eq = None
