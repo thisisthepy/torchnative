@@ -4,10 +4,15 @@ import os
 import subprocess
 import sys
 
+_VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "torchnative", "python")
+# The gate's own process may find upstream's torch, which has a `set_num_threads` too.
+_OURS = 'import os, torch\nassert hasattr(torch._C, "_aten_implemented"), "not torchnative: " + torch.__file__\n'
+
 
 def _run(code, **env):
     clean = {k: v for k, v in os.environ.items() if k not in ("RAYON_NUM_THREADS", "CANDLE_NUM_THREADS")}
-    done = subprocess.run([sys.executable, "-c", "import os, torch\n" + code], capture_output=True, text=True, env={**clean, **env})
+    clean.update(PYTHONPATH=os.path.realpath(_VENDOR_DIR), TORCH_USE_RTLD_GLOBAL="1")
+    done = subprocess.run([sys.executable, "-c", _OURS + code], capture_output=True, text=True, env={**clean, **env})
     assert done.returncode == 0, done.stderr[-2000:]
     return done.stdout.split()
 
