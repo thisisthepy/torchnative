@@ -87,6 +87,8 @@
 //! Below that, query heads that share a key/value head are computed together,
 //! four or two at a time, so that their keys and values are read once. Threads
 //! take tiles, or rows, as they get to them, so a fast core takes more.
+//! The one exception is a long prompt on Apple, `PROMPT_ROWS` or more rows of one
+//! sequence: `blas_block`. Its rows are near their one-row calls, not equal.
 //! One row per pass measured 2.4 to 3 times slower than the general path on
 //! prefills of 128 to 2048 rows; `tests/bench/bench_sdpa_decode.py` measures it. The reference kernel (`crate::flash`), when switched on,
 //! keeps its path.
@@ -131,6 +133,10 @@ static THREAD_MADDS: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_MADDS);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static THREADED_CALLS: AtomicU64 = AtomicU64::new(0);
 static PREFILL_TILES: AtomicU64 = AtomicU64::new(0);
+/// Units of more than one tile.
+static PREFILL_BLOCKS: AtomicU64 = AtomicU64::new(0);
+/// Calls whose products were BLAS's (`blas_block`).
+static BLAS_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Query rows from which a call is computed in row tiles (#467): below this a
 /// call is decode-shaped and takes one row per pass over the cache.
@@ -142,9 +148,27 @@ pub const PREFILL_ROWS: usize = 32;
 /// so the tile size decides speed only, never a bit.
 const TILE_ROWS: usize = 4;
 
+/// Query rows of one head that `blas_block` computes together. A constant, so
+/// that the blocks, and with them the bits, do not depend on the threads.
+/// Qwen3-0.6B, a prompt of 512 tokens on an M1: blocks of 64, 128 and 256 rows
+/// take 87, 90 and 100 ms on 4 threads, 230, 245 and 274 ms on one.
+const BLAS_ROWS: usize = 64;
+
+/// Query rows of one sequence from which `try_attend` takes `blas_block` on
+/// Apple. From as many rows on, the products of a quantised prompt are float
+/// GEMMs there (`quant::interleaved_dense_rows`).
+const PROMPT_ROWS: usize = 96;
+
 /// Output columns a tile keeps in registers across the keys (four NEON or
 /// two AVX2 registers per row).
 const CHUNK: usize = 16;
+
+/// Rows of one head that go over the same keys before the next ones are read, at most. More read
+/// the keys less often; fewer leave more units for the threads.
+const BLOCK_ROWS: usize = 64;
+
+/// Floats of the key or value rows a block goes over before the next (16 KiB).
+const VALUE_BLOCK: usize = 1 << 12;
 
 /// Read the switches once, at module initialisation.
 pub fn apply_env() {
@@ -166,6 +190,12 @@ pub fn apply_env() {
 fn group_tiles() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("TORCHNATIVE_SDPA_DECODE_GROUP_TILES").as_deref(), Ok("0")))
+}
+
+/// `TORCHNATIVE_SDPA_BLOCK_ROWS`: `BLOCK_ROWS` or fewer, 4 for single tiles, for an A/B on the same binary.
+fn block_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| std::env::var("TORCHNATIVE_SDPA_BLOCK_ROWS").ok().and_then(|raw| raw.trim().parse().ok()).unwrap_or(BLOCK_ROWS))
 }
 
 thread_local! {
@@ -264,8 +294,11 @@ struct Problem<'a> {
     /// `scale_and_causal_mask` applies), as the `-inf` entry a mask would add.
     causal: bool,
     /// `q_len >= PREFILL_ROWS`: units are row tiles, not rows.
-    /// Rows of a tile, `TILE_ROWS` or 2; 0 for the rows one by one.
+    /// Rows of a tile, `TILE_ROWS` or 2; 0 for the rows one by one; `BLAS_ROWS`
+    /// for `blas_block`.
     tile: usize,
+    /// Rows of a unit, which one thread takes: `tile`, or a block of tiles.
+    unit: usize,
     scale: f32,
     /// `rows * head_dim` floats, row `r` at `r * head_dim`.
     out: usize,
@@ -276,13 +309,34 @@ struct Problem<'a> {
 /// Whether `try_attend` takes these operands: everything it asks of them, so a
 /// caller that must not be declined later can ask first.
 pub fn claims(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: f64, is_causal: bool) -> bool {
-    mask_strides(q, k, v, mask, scale, is_causal).is_some()
+    query_of(q).is_some_and(|q| mask_strides(q, k, v, mask, scale, is_causal).is_some())
+}
+
+/// `claims` for `attend_row`'s query of `heads` heads.
+pub fn claims_row(heads: usize, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: f64, is_causal: bool) -> bool {
+    let d = k.dims().last().copied().unwrap_or(0);
+    mask_strides(row_query(heads, d), k, v, mask, scale, is_causal).is_some()
+}
+
+/// The shape of a query, `(batch, heads, rows, head size)`, and its strides.
+type Query = ([usize; 4], [usize; 4]);
+
+fn query_of(q: &Tensor) -> Option<Query> {
+    if q.dtype() != DType::F32 || !matches!(q.device(), Device::Cpu) {
+        return None;
+    }
+    Some((q.dims().try_into().ok()?, q.layout().stride().try_into().ok()?))
+}
+
+/// One row for each of `heads` heads, one after another.
+fn row_query(heads: usize, d: usize) -> Query {
+    ([1, heads, 1, d], [heads * d, d, d, 1])
 }
 
 /// The checks of `try_attend`: `None` for operands it does not take, else the
 /// mask's strides with zero on every broadcast axis (`None` without a mask).
 fn mask_strides(
-    q: &Tensor,
+    (q_dims, qs): Query,
     k: &Tensor,
     v: &Tensor,
     mask: Option<&Tensor>,
@@ -294,12 +348,12 @@ fn mask_strides(
     if !ENABLED.load(Ordering::Relaxed) || !routed() || (is_causal && mask.is_some()) || !scale.is_finite() {
         return None;
     }
-    for t in [q, k, v].into_iter().chain(mask) {
+    for t in [k, v].into_iter().chain(mask) {
         if t.dtype() != DType::F32 || !matches!(t.device(), Device::Cpu) || t.rank() != 4 {
             return None;
         }
     }
-    let (b, h, l, d) = q.dims4().ok()?;
+    let [b, h, l, d] = q_dims;
     let (kb, hk, s, kd) = k.dims4().ok()?;
     let (vb, vhk, vs, vd) = v.dims4().ok()?;
     if b == 0 || h == 0 || l == 0 || d == 0 || s == 0 || hk == 0 {
@@ -308,7 +362,7 @@ fn mask_strides(
     if kb != b || vb != b || vhk != hk || vs != s || kd != d || vd != d || h % hk != 0 {
         return None;
     }
-    let (qs, ks, vs_) = (q.layout().stride(), k.layout().stride(), v.layout().stride());
+    let (ks, vs_) = (k.layout().stride(), v.layout().stride());
     if qs[3] != 1 || ks[3] != 1 || vs_[3] != 1 {
         return None;
     }
@@ -348,19 +402,66 @@ pub fn try_attend(
     scale: f64,
     is_causal: bool,
 ) -> Option<candle_core::Result<(Tensor, Tensor)>> {
-    let mask_strides = mask_strides(q, k, v, mask, scale, is_causal)?;
-    let (b, h, l, d) = q.dims4().ok()?;
+    let query = query_of(q)?;
+    let [b, h, l, d] = query.0;
+    let (q_guard, q_layout) = q.storage_and_layout();
+    let q_data = f32_slice(&q_guard, q_layout.start_offset())?;
+    let mut out = vec![0f32; b * h * l * d];
+    let mut lse = vec![0f32; b * h * l];
+    // A batch keeps the promise that a sequence's rows are those of its own call.
+    let blas = cfg!(all(target_vendor = "apple", not(torch_c_no_accelerate))) && b == 1 && l >= PROMPT_ROWS;
+    attend_into(q_data, query, k, v, mask, scale, is_causal, blas, &mut out, &mut lse)?;
+    Some(
+        Tensor::from_vec(out, (b, h, l, d), &Device::Cpu)
+            .and_then(|out| Tensor::from_vec(lse, (b, h, l), &Device::Cpu).map(|lse| (out, lse))),
+    )
+}
+
+/// `try_attend` for one row of each head, `q` and `out` with the heads one after
+/// another and `lse` with a float for each; `None` where that declines.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_row(
+    q: &[f32],
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    is_causal: bool,
+    out: &mut [f32],
+    lse: &mut [f32],
+) -> Option<()> {
+    let query = row_query(lse.len(), q.len() / lse.len().max(1));
+    out.fill(0.0);
+    lse.fill(0.0);
+    attend_into(q, query, k, v, mask, scale, is_causal, false, out, lse)
+}
+
+/// The kernel behind both: `out` holds a row of the head size for each row of
+/// the query and `lse` a float, all zero.
+#[allow(clippy::too_many_arguments)]
+fn attend_into(
+    q_data: &[f32],
+    query: Query,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    is_causal: bool,
+    blas: bool,
+    out: &mut [f32],
+    lse: &mut [f32],
+) -> Option<()> {
+    let mask_strides = mask_strides(query, k, v, mask, scale, is_causal)?;
+    let ([b, h, l, d], qs) = query;
     let (_, hk, mut s, _) = k.dims4().ok()?;
     let mask_width = mask.map_or(s, |m| m.dims()[3]);
-    let (qs, ks, vs_) = (q.layout().stride(), k.layout().stride(), v.layout().stride());
+    let (ks, vs_) = (k.layout().stride(), v.layout().stride());
 
     // The storage read guards live in this frame until the kernel has run;
     // the slices borrow them and are read only.
-    let (q_guard, q_layout) = q.storage_and_layout();
     let (k_guard, k_layout) = k.storage_and_layout();
     let (v_guard, v_layout) = v.storage_and_layout();
     let mask_held = mask.map(|m| m.storage_and_layout());
-    let q_data = f32_slice(&q_guard, q_layout.start_offset())?;
     let k_data = f32_slice(&k_guard, k_layout.start_offset())?;
     let v_data = f32_slice(&v_guard, v_layout.start_offset())?;
     let mask_data = match &mask_held {
@@ -372,7 +473,9 @@ pub fn try_attend(
     let extent = |len: usize, st: &[usize], dims: [usize; 4]| -> bool {
         len >= (dims[0] - 1) * st[0] + (dims[1] - 1) * st[1] + (dims[2] - 1) * st[2] + dims[3]
     };
-    if !extent(q_data.len(), qs, [b, h, l, d])
+    if out.len() != b * h * l * d
+        || lse.len() != b * h * l
+        || !extent(q_data.len(), &qs, [b, h, l, d])
         || !extent(k_data.len(), ks, [b, hk, s, d])
         || !extent(v_data.len(), vs_, [b, hk, s, d])
     {
@@ -404,8 +507,6 @@ pub fn try_attend(
     let s = s - lead;
 
     let rows = b * h * l;
-    let mut out = vec![0f32; rows * d];
-    let mut lse = vec![0f32; rows];
     let madds = rows.saturating_mul(s).saturating_mul(d).saturating_mul(2);
     let pool = candle_core::utils::barrier_pool();
     let participants = pool.n_workers() + 1;
@@ -415,16 +516,28 @@ pub fn try_attend(
     let split = participants > 1 && rows >= 2 && madds >= split_from;
     // Grouped-query decode: query heads that read one key/value head share a
     // tile, so each cache row is loaded once for all of them; every row keeps
-    // its own arithmetic. A split call needs a tile for each thread. Where the
-    // groups are too few it takes pairs of rows, and else the rows one by one
-    // (SmolLM2, 3 groups on 4 threads: 2048 keys measured slower in whole groups).
+    // its own arithmetic. A split call needs a tile for each thread, or for three
+    // of four: a thread without one costs less than reading the cache twice
+    // (SmolLM2, 3 groups of 2048 keys on an M1: 89 microseconds on 3 threads, 124
+    // in pairs of rows on 4). Where the groups are fewer it takes pairs of rows,
+    // and else the rows one by one.
     let tiles_of = |tile: usize| b * hk * (h / hk * l).div_ceil(tile);
-    let tile = if l >= PREFILL_ROWS {
+    // BLAS takes the distance between two rows, which is at least their length.
+    let tile = if blas && l >= BLAS_ROWS && [qs[2], ks[2], vs_[2]].iter().all(|&row| row >= d) {
+        BLAS_ROWS
+    } else if l >= PREFILL_ROWS {
         TILE_ROWS
     } else if h == hk || !group_tiles() {
         0
     } else {
-        [TILE_ROWS, 2].into_iter().find(|&tile| !split || tiles_of(tile) >= participants).unwrap_or(0)
+        [TILE_ROWS, 2].into_iter().find(|&tile| !split || 4 * tiles_of(tile) >= 3 * participants).unwrap_or(0)
+    };
+    // A long prompt's tiles in blocks, as large as leaves every thread four or more. A row's bits do
+    // not depend on it.
+    let unit = if tile == TILE_ROWS && l >= PREFILL_ROWS {
+        [64, 32, 16, 8].into_iter().filter(|&unit| unit <= block_rows()).find(|&unit| tiles_of(unit) >= 4 * participants).unwrap_or(tile)
+    } else {
+        tile
     };
     let problem = Problem {
         heads: h,
@@ -438,6 +551,7 @@ pub fn try_attend(
         mask,
         causal: is_causal,
         tile,
+        unit,
         scale: scale as f32,
         out: out.as_mut_ptr() as usize,
         lse: lse.as_mut_ptr() as usize,
@@ -447,7 +561,11 @@ pub fn try_attend(
     // The work is split in units: one row each on the decode path, one tile
     // of rows of one (batch, key/value head) else. The threads take them as
     // they get to them: tiles differ in cost (`tile_extent`), cores in speed.
-    let units = if tile > 0 { tiles_of(tile) } else { rows };
+    let units = match tile {
+        0 => rows,
+        BLAS_ROWS => b * h * l.div_ceil(BLAS_ROWS),
+        _ => tiles_of(unit),
+    };
     if split && units >= 2 {
         THREADED_CALLS.fetch_add(1, Ordering::Relaxed);
         // SAFETY of the writes inside: a range of units owns its rows of `out`
@@ -458,13 +576,15 @@ pub fn try_attend(
     } else {
         dispatch(&problem, 0, units);
     }
-    if tile > 0 {
-        PREFILL_TILES.fetch_add(units as u64, Ordering::Relaxed);
+    if tile == BLAS_ROWS {
+        BLAS_CALLS.fetch_add(1, Ordering::Relaxed);
+    } else if tile > 0 {
+        PREFILL_TILES.fetch_add(tiles_of(tile) as u64, Ordering::Relaxed);
+        if unit > tile {
+            PREFILL_BLOCKS.fetch_add(units as u64, Ordering::Relaxed);
+        }
     }
-    Some(
-        Tensor::from_vec(out, (b, h, l, d), &Device::Cpu)
-            .and_then(|out| Tensor::from_vec(lse, (b, h, l), &Device::Cpu).map(|lse| (out, lse))),
-    )
+    Some(())
 }
 
 /// The `float32` CPU storage from `start`, or `None` for any other storage.
@@ -621,6 +741,10 @@ fn dot<const FMA: bool>(q: &[f32], k: &[f32]) -> f32 {
 /// Units `start..end`: rows, or row tiles on the prefill path.
 #[inline(always)]
 fn units<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
+    #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+    if p.tile == BLAS_ROWS {
+        return (start..end).for_each(|u| blas_block(p, u));
+    }
     if p.tile > 0 {
         tiles::<FMA>(p, start, end)
     } else {
@@ -652,76 +776,172 @@ fn tile_extent(p: &Problem<'_>, bi: usize, s: usize, rows: impl Iterator<Item = 
     keep
 }
 
-/// Row tiles `start..end`. The rows of one `(batch, key/value head)` are the
-/// `n_rep * q_len` rows of its query heads, numbered `g = r * q_len + i` for
-/// query head `kh * n_rep + r` and row `i` (contiguous in `out`); tile `u` is
-/// rows `g0..g0 + n` of group `u / per_group`, `g0 = (u % per_group) *
-/// p.tile`. With `n_rep == 1` that is rows `i0..i0 + n` of one head. Each row's scores,
-/// maximum, weights, sum, output and logsumexp are formed by exactly the
-/// operations `rows` performs for that row, in the same order; the tile only
-/// shares the loads of a key or value row between rows and interleaves their
-/// independent chains.
+/// Units `start..end` of `p.unit` rows, each a tile or a block of tiles. The rows of one
+/// `(batch, key/value head)` are the `n_rep * q_len` rows of its query heads, numbered
+/// `g = r * q_len + i` for query head `kh * n_rep + r` and row `i` (contiguous in `out`);
+/// unit `u` is rows `g0..g0 + n` of group `u / per_group`, `g0 = (u % per_group) * p.unit`.
+/// With `n_rep == 1` that is rows `i0..i0 + n` of one head.
 #[inline(always)]
 fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
+    thread_local! {
+        static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let group = p.n_rep * p.q_len;
-    let per_group = group.div_ceil(p.tile);
-    let mut scores: Vec<f32> = vec![0f32; p.tile * p.kv_len];
-    for u in start..end {
-        let g0 = (u % per_group) * p.tile;
-        match p.tile.min(group - g0) {
-            1 => tile::<FMA, 1>(p, u / per_group, g0, 1, &mut scores),
-            2 => tile::<FMA, 2>(p, u / per_group, g0, 2, &mut scores),
-            n => tile::<FMA, TILE_ROWS>(p, u / per_group, g0, n, &mut scores),
+    let per_group = group.div_ceil(p.unit);
+    SCORES.with(|held| {
+        let mut scores = held.borrow_mut();
+        if scores.len() < p.unit * p.kv_len {
+            scores.resize(p.unit * p.kv_len, 0.0);
+        }
+        for u in start..end {
+            let g0 = (u % per_group) * p.unit;
+            block::<FMA>(p, u / per_group, g0, p.unit.min(group - g0), &mut scores);
+        }
+    })
+}
+
+/// Where a tile's rows are: `n` rows from `g0` of group `bk`, and the keys they read.
+#[derive(Clone, Copy)]
+struct Tile {
+    bk: usize,
+    g0: usize,
+    n: usize,
+    s: usize,
+}
+
+impl Tile {
+    /// (query head, row) of the tile's row `t`; past the last one, the last one.
+    #[inline(always)]
+    fn at(&self, p: &Problem<'_>, t: usize) -> (usize, usize) {
+        let g = self.g0 + t.min(self.n - 1);
+        (self.bk % (p.heads / p.n_rep) * p.n_rep + g / p.q_len, g % p.q_len)
+    }
+
+    /// (batch, key/value head).
+    #[inline(always)]
+    fn head(&self, p: &Problem<'_>) -> (usize, usize) {
+        let kv_heads = p.heads / p.n_rep;
+        (self.bk / kv_heads, self.bk % kv_heads)
+    }
+}
+
+/// `$call` with the constant `N` the smallest width that holds `$n` rows.
+macro_rules! by_rows {
+    ($n:expr, $f:ident::<$fma:ident>($($arg:expr),*)) => {
+        match $n {
+            1 => $f::<$fma, 1>($($arg),*),
+            2 => $f::<$fma, 2>($($arg),*),
+            3 => $f::<$fma, 3>($($arg),*),
+            _ => $f::<$fma, TILE_ROWS>($($arg),*),
+        }
+    };
+}
+
+/// The rows `g0..g0 + n` of group `bk` in tiles of `p.tile`, their scores in rows of
+/// `p.kv_len` floats.
+///
+/// All tiles go over one part of the keys, which stays in the first cache, before any goes on to
+/// the next, and over the values likewise: tile by tile, a long prompt reads all its keys and
+/// values again for every four rows (issue #663). Each row's scores, maximum, weights, sum, output
+/// and logsumexp are formed by exactly the operations `rows` performs for that row, in the same
+/// order; which rows go together decides when, not what.
+#[inline(always)]
+fn block<const FMA: bool>(p: &Problem<'_>, bk: usize, g0: usize, n: usize, scores: &mut [f32]) {
+    let width = p.kv_len;
+    let mut tiles = [(Tile { bk, g0, n: 0, s: 0 }, [0f32; TILE_ROWS], [0f32; TILE_ROWS]); BLOCK_ROWS / 2];
+    let count = n.div_ceil(p.tile);
+    let mut longest = 0;
+    for (c, (tile, ..)) in tiles[..count].iter_mut().enumerate() {
+        *tile = Tile { bk, g0: g0 + c * p.tile, n: p.tile.min(n - c * p.tile), s: 0 };
+        tile.s = tile_extent(p, tile.head(p).0, width, (0..tile.n).map(|t| tile.at(p, t)));
+        longest = longest.max(tile.s);
+    }
+    // Both a multiple of four keys, which `dot_keys_neon` takes at a time.
+    let part = (VALUE_BLOCK / p.head_dim).next_multiple_of(4);
+
+    // 1. the dot products.
+    for j0 in (0..longest).step_by(part) {
+        for (c, (tile, ..)) in tiles[..count].iter().enumerate() {
+            let keys = j0..tile.s.min(j0 + part);
+            if !keys.is_empty() {
+                by_rows!(tile.n, tile_scores::<FMA>(p, tile, keys, &mut scores[c * p.tile * width..]));
+            }
+        }
+    }
+    // 2. the weights.
+    for (c, (tile, max, sum)) in tiles[..count].iter_mut().enumerate() {
+        by_rows!(tile.n, tile_weights::<FMA>(p, tile, &mut scores[c * p.tile * width..], max, sum));
+    }
+    // 3. the weighted sums.
+    for j0 in (0..longest).step_by(part) {
+        for (c, (tile, ..)) in tiles[..count].iter().enumerate() {
+            let keys = j0..tile.s.min(j0 + part);
+            if !keys.is_empty() {
+                by_rows!(tile.n, tile_sums::<FMA>(p, tile, keys, &scores[c * p.tile * width..]));
+            }
+        }
+    }
+    for (tile, max, sum) in &tiles[..count] {
+        let (bi, kh) = tile.head(p);
+        let r0 = (bi * p.heads + kh * p.n_rep) * p.q_len + tile.g0;
+        for t in 0..tile.n {
+            // SAFETY: row `r0 + t` belongs to this unit, which only this call writes.
+            unsafe { *(p.lse as *mut f32).add(r0 + t) = sum[t].ln() + max[t] };
         }
     }
 }
 
-/// The tile of rows `g0..g0 + n` of group `bk`, computed `N >= n` rows wide.
+/// The dot products of a tile's rows with `keys`, from a multiple of four on: every row against
+/// four or two key rows at a time.
 #[inline(always)]
-fn tile<const FMA: bool, const N: usize>(p: &Problem<'_>, bk: usize, g0: usize, n: usize, scores: &mut [f32]) {
-    let (l, s, d) = (p.q_len, p.kv_len, p.head_dim);
-    let kv_heads = p.heads / p.n_rep;
-    let out = p.out as *mut f32;
-    let lse = p.lse as *mut f32;
-    let (bi, kh) = (bk / kv_heads, bk % kv_heads);
-    // (query head, row) of tile row `t`.
-    let at = |t: usize| {
-        let g = g0 + t.min(n - 1);
-        (kh * p.n_rep + g / l, g % l)
-    };
+fn tile_scores<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, keys: std::ops::Range<usize>, scores: &mut [f32]) {
+    let (width, d, n) = (p.kv_len, p.head_dim, tile.n);
+    let (bi, kh) = tile.head(p);
     let k_base = bi * p.k.s0 + kh * p.k.s1;
-    let v_base = bi * p.v.s0 + kh * p.v.s1;
     let q_rows: [&[f32]; N] = std::array::from_fn(|t| {
-        let (hi, i) = at(t);
+        let (hi, i) = tile.at(p, t);
         &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i * p.q.s2..][..d]
     });
-
-    let s = tile_extent(p, bi, s, (0..n).map(at));
-
-    // 1. the dot products, every row of the tile against two key rows at
-    // a time, then per row in key order: `* scale + 0.0`, the mask entry
-    // or the causal `-inf`, and the maximum (NaN if any score is NaN).
-    let mut j = 0;
-    while j + 1 < s {
+    let std::ops::Range { start: mut j, end } = keys;
+    #[cfg(target_arch = "aarch64")]
+    if d % LANES == 0 {
+        j = dot_keys_neon(&q_rows, &p.k, k_base, j..end, width, n, scores);
+    }
+    while j + 1 < end {
         let k0 = &p.k.data[k_base + j * p.k.s2..][..d];
         let k1 = &p.k.data[k_base + (j + 1) * p.k.s2..][..d];
         let (d0, d1) = dot_tile2::<FMA, N>(&q_rows, k0, k1);
         for t in 0..n {
-            scores[t * s + j] = d0[t];
-            scores[t * s + j + 1] = d1[t];
+            scores[t * width + j] = d0[t];
+            scores[t * width + j + 1] = d1[t];
         }
         j += 2;
     }
-    if j < s {
+    if j < end {
         let dots = dot_tile::<FMA, N>(&q_rows, &p.k.data[k_base + j * p.k.s2..][..d]);
         for t in 0..n {
-            scores[t * s + j] = dots[t];
+            scores[t * width + j] = dots[t];
         }
     }
-    let mut max = [f32::NEG_INFINITY; N];
+}
+
+/// From the dot products of a tile's rows to their weights: per row in key order `* scale + 0.0`,
+/// the mask entry or the causal `-inf`, and the maximum (NaN if any score is NaN); `exp(score -
+/// max)`, four lanes at a time where the target has NEON (the lanes answer `exp_s`'s bits); each
+/// row's sum in key order, the rows' chains interleaved; and each weight over it.
+#[inline(always)]
+fn tile_weights<const FMA: bool, const N: usize>(
+    p: &Problem<'_>,
+    tile: &Tile,
+    scores: &mut [f32],
+    max: &mut [f32; TILE_ROWS],
+    sum: &mut [f32; TILE_ROWS],
+) {
+    let (width, s, n) = (p.kv_len, tile.s, tile.n);
+    let bi = tile.head(p).0;
     for t in 0..n {
-        let (hi, i) = at(t);
-        let row = &mut scores[t * s..(t + 1) * s];
+        let (hi, i) = tile.at(p, t);
+        let row = &mut scores[t * width..][..s];
         for w in row.iter_mut() {
             *w = *w * p.scale + 0.0;
         }
@@ -742,84 +962,271 @@ fn tile<const FMA: bool, const N: usize>(p: &Problem<'_>, bk: usize, g0: usize, 
                 *w += f32::NEG_INFINITY;
             }
         }
-        let mut mx = f32::NEG_INFINITY;
-        let mut nan = false;
-        for &w in row.iter() {
-            nan |= w.is_nan();
-            mx = if w > mx { w } else { mx };
-        }
-        max[t] = if nan { f32::NAN } else { mx };
+        max[t] = row_max(row);
+        exp_shifted(row, max[t]);
     }
-
-    // 2. the weights `exp(score - max)`, four lanes at a time where the
-    // target has NEON (the lanes answer `exp_s`'s bits), then each row's
-    // sum in key order, the rows' chains interleaved.
-    for t in 0..n {
-        exp_shifted(&mut scores[t * s..(t + 1) * s], max[t]);
-    }
-    let mut sum = [0f32; N];
+    let mut total = [0f32; N];
     for j in 0..s {
         for t in 0..n {
-            sum[t] += scores[t * s + j];
+            total[t] += scores[t * width + j];
         }
     }
-
-    // 3. the weighted sums. `p[j] = w[j] / sum` in place, then the output
-    // in column chunks of `CHUNK` held in registers across every key: each
-    // element is still `sum over j in key order of p[j] * v[j][e]`, one
-    // fused multiply-add per term, from zero.
     for t in 0..n {
-        for w in scores[t * s..(t + 1) * s].iter_mut() {
-            *w /= sum[t];
+        sum[t] = total[t];
+        for w in scores[t * width..][..s].iter_mut() {
+            *w /= total[t];
         }
     }
-    let r0 = (bi * p.heads + kh * p.n_rep) * l + g0;
+}
+
+/// The terms of `keys` added to a tile's outputs, in column chunks of `CHUNK` held in registers:
+/// each element is `sum over j in key order of p[j] * v[j][e]`, one fused multiply-add per term,
+/// from the zeros `out` was made with.
+#[inline(always)]
+fn tile_sums<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, keys: std::ops::Range<usize>, scores: &[f32]) {
+    let (width, d, n) = (p.kv_len, p.head_dim, tile.n);
+    let (bi, kh) = tile.head(p);
+    let v_base = bi * p.v.s0 + kh * p.v.s1;
+    let r0 = (bi * p.heads + kh * p.n_rep) * p.q_len + tile.g0;
+    // SAFETY: rows `r0 .. r0 + n` of `out` belong to this unit, which only this
+    // call writes (see `try_attend`).
+    let out_rows = unsafe { std::slice::from_raw_parts_mut((p.out as *mut f32).add(r0 * d), n * d) };
+    let p_rows: [&[f32]; N] = std::array::from_fn(|t| &scores[t.min(n - 1) * width..][..tile.s]);
     let mut e0 = 0;
     while e0 < d {
         let w = CHUNK.min(d - e0);
         let mut acc = [[0f32; CHUNK]; N];
+        for t in 0..n {
+            acc[t][..w].copy_from_slice(&out_rows[t * d + e0..][..w]);
+        }
         #[cfg(target_arch = "aarch64")]
         let neon = w == CHUNK;
         #[cfg(not(target_arch = "aarch64"))]
         let neon = false;
         if neon {
             #[cfg(target_arch = "aarch64")]
-            {
-                let p_rows: [&[f32]; N] = std::array::from_fn(|t| &scores[t.min(n - 1) * s..][..s]);
-                acc = chunk_neon(p_rows, &p.v, v_base, e0, s);
-            }
+            chunk_neon(&mut acc, p_rows, &p.v, v_base, e0, keys.clone());
         } else if w == CHUNK {
-            for j in 0..s {
+            for j in keys.clone() {
                 let v: &[f32; CHUNK] = p.v.data[v_base + j * p.v.s2 + e0..][..CHUNK].try_into().unwrap();
                 for t in 0..N {
-                    let pj = scores[t.min(n - 1) * s + j];
+                    let pj = p_rows[t][j];
                     for e in 0..CHUNK {
                         acc[t][e] = madd::<FMA>(pj, v[e], acc[t][e]);
                     }
                 }
             }
         } else {
-            for j in 0..s {
+            for j in keys.clone() {
                 let v = &p.v.data[v_base + j * p.v.s2 + e0..][..w];
                 for t in 0..n {
-                    let pj = scores[t * s + j];
+                    let pj = p_rows[t][j];
                     for e in 0..w {
                         acc[t][e] = madd::<FMA>(pj, v[e], acc[t][e]);
                     }
                 }
             }
         }
-        // SAFETY: rows `r0 .. r0 + n` of `out` belong to unit `u`, which
-        // only this call writes (see `try_attend`).
         for t in 0..n {
-            let out_row = unsafe { std::slice::from_raw_parts_mut(out.add((r0 + t) * d + e0), w) };
-            out_row.copy_from_slice(&acc[t][..w]);
+            out_rows[t * d + e0..][..w].copy_from_slice(&acc[t][..w]);
         }
         e0 += w;
     }
-    for t in 0..n {
-        unsafe { *lse.add(r0 + t) = sum[t].ln() + max[t] };
+}
+
+/// Block `u` of a prompt: up to `BLAS_ROWS` query rows of one head, the scores
+/// and the weighted sums each one product of Accelerate's, which has the chip's
+/// matrix unit. What `tile` computes, but the products and the sum of the
+/// weights are added in another order, so a row is near its one-row call and
+/// not equal to it. Its bits depend on the shapes only, not on the threads.
+#[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+fn blas_block(p: &Problem<'_>, u: usize) {
+    extern "C" {
+        // The BLAS symbol, by reference and by columns, as in `quant::multiply_tiles`.
+        fn sgemm_(
+            transa: *const u8, transb: *const u8, m: *const i32, n: *const i32, k: *const i32, alpha: *const f32,
+            a: *const f32, lda: *const i32, b: *const f32, ldb: *const i32, beta: *const f32, c: *mut f32, ldc: *const i32,
+        );
     }
+    thread_local! {
+        static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let (l, d) = (p.q_len, p.head_dim);
+    let per_head = l.div_ceil(BLAS_ROWS);
+    let (head, i0) = (u / per_head, u % per_head * BLAS_ROWS);
+    let (bi, hi) = (head / p.heads, head % p.heads);
+    let kh = hi / p.n_rep;
+    let n = BLAS_ROWS.min(l - i0);
+    let s = tile_extent(p, bi, p.kv_len, (i0..i0 + n).map(|i| (hi, i)));
+    // The slices check that what the products read is there.
+    let q = &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i0 * p.q.s2..][..(n - 1) * p.q.s2 + d];
+    let k = &p.k.data[bi * p.k.s0 + kh * p.k.s1..][..(s - 1) * p.k.s2 + d];
+    let v = &p.v.data[bi * p.v.s0 + kh * p.v.s1..][..(s - 1) * p.v.s2 + d];
+    let r0 = head * l + i0;
+    // SAFETY: rows `r0 .. r0 + n` of `out` and `lse` belong to block `u`, which only
+    // this call writes, and both outlive it (see `attend_into`).
+    let (out, lse) = unsafe {
+        (
+            std::slice::from_raw_parts_mut((p.out as *mut f32).add(r0 * d), n * d),
+            std::slice::from_raw_parts_mut((p.lse as *mut f32).add(r0), n),
+        )
+    };
+    let int = |x: usize| x as i32;
+    SCORES.with_borrow_mut(|scores| {
+        scores.resize(scores.len().max(n * s), 0.0);
+        let scores = &mut scores[..n * s];
+        // SAFETY: by columns, the keys are `d x s`, the queries `d x n` and the
+        // scores `s x n`, all inside their slices.
+        unsafe {
+            sgemm_(
+                &b'T', &b'N', &int(s), &int(n), &int(d), &p.scale,
+                k.as_ptr(), &int(p.k.s2), q.as_ptr(), &int(p.q.s2),
+                &0f32, scores.as_mut_ptr(), &int(s),
+            );
+        }
+        for (t, row) in scores.chunks_exact_mut(s).enumerate() {
+            let i = i0 + t;
+            if let Some(m) = &p.mask {
+                let base = bi * m.s[0] + hi * m.s[1] + i * m.s[2];
+                if m.s[3] == 1 {
+                    for (w, &e) in row.iter_mut().zip(&m.data[base..base + s]) {
+                        *w += e;
+                    }
+                } else {
+                    let e = m.data[base];
+                    row.iter_mut().for_each(|w| *w += e);
+                }
+            } else if p.causal {
+                row[(i + 1).min(s)..].fill(f32::NEG_INFINITY);
+            }
+            let max = row_max(row);
+            exp_shifted(row, max);
+            let mut sums = [0f32; 2 * LANES];
+            let parts = row.chunks_exact(sums.len());
+            let rest: f32 = parts.remainder().iter().sum();
+            for part in parts {
+                for (sum, w) in sums.iter_mut().zip(part) {
+                    *sum += w;
+                }
+            }
+            let sum = sums.iter().sum::<f32>() + rest;
+            row.iter_mut().for_each(|w| *w /= sum);
+            lse[t] = sum.ln() + max;
+        }
+        // SAFETY: the values are `d x s`, the weights `s x n` and the output
+        // `d x n`, all inside their slices.
+        unsafe {
+            sgemm_(
+                &b'N', &b'N', &int(d), &int(n), &int(s), &1f32,
+                v.as_ptr(), &int(p.v.s2), scores.as_ptr(), &int(s),
+                &0f32, out.as_mut_ptr(), &int(d),
+            );
+        }
+    });
+}
+
+/// The largest value, or NaN if any is.
+#[inline(always)]
+fn row_max(row: &[f32]) -> f32 {
+    let mut max = f32::NEG_INFINITY;
+    let mut nan = false;
+    let mut rest = row;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        let fours = row.chunks_exact(4);
+        rest = fours.remainder();
+        // SAFETY: each load reads the four floats of its chunk.
+        unsafe {
+            let mut top = vdupq_n_f32(max);
+            let mut same = vdupq_n_u32(u32::MAX);
+            for four in fours {
+                let x = vld1q_f32(four.as_ptr());
+                same = vandq_u32(same, vceqq_f32(x, x));
+                top = vmaxnmq_f32(top, x);
+            }
+            max = vmaxnmvq_f32(top);
+            nan = vminvq_u32(same) == 0;
+        }
+    }
+    for &w in rest {
+        nan |= w.is_nan();
+        max = if w > max { w } else { max };
+    }
+    if nan { f32::NAN } else { max }
+}
+
+/// The dot products of a tile's first `n` rows with `keys`, four at a time, into
+/// `scores[t * width + j]`; gives back the first key that is left. Each is `dot`'s result: the `LANES` partial sums of four products are
+/// turned round, so that one vector addition adds the next lane to all four.
+/// The head dimension is a multiple of `LANES`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dot_keys_neon<const N: usize>(q: &[&[f32]; N], k: &Operand<'_>, base: usize, keys: std::ops::Range<usize>, width: usize, n: usize, scores: &mut [f32]) -> usize {
+    let end = keys.start + keys.len() / 4 * 4;
+    let d = q[0].len();
+    for j in (keys.start..end).step_by(4) {
+        let rows: [&[f32]; 4] = std::array::from_fn(|c| &k.data[base + (j + c) * k.s2..][..d]);
+        let mut t = 0;
+        while t < n {
+            // As many query rows as the registers hold sums of.
+            let m = if n - t == 4 { 2 } else { n - t };
+            match m {
+                1 => dot_4keys::<1>([q[t]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
+                2 => dot_4keys::<2>([q[t], q[t + 1]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
+                _ => dot_4keys::<3>([q[t], q[t + 1], q[t + 2]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
+            }
+            t += m;
+        }
+    }
+    end
+}
+
+/// Four key rows with each of `M` query rows, all of one length, a multiple of
+/// `LANES`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dot_4keys<const M: usize>(q: [&[f32]; M], k: &[&[f32]; 4], mut put: impl FnMut(usize, [f32; 4])) {
+    use std::arch::aarch64::*;
+    let d = k[0].len();
+    assert!(d % LANES == 0 && k.iter().chain(&q).all(|row| row.len() == d));
+    // SAFETY: every load reads `at..at + 4` with `at + 4 <= d`.
+    unsafe {
+        let mut acc = [[[vdupq_n_f32(0.0); 4]; 2]; M];
+        for t in (0..d).step_by(LANES) {
+            for half in 0..2 {
+                let at = t + 4 * half;
+                let keys: [float32x4_t; 4] = std::array::from_fn(|c| vld1q_f32(k[c].as_ptr().add(at)));
+                for r in 0..M {
+                    let x = vld1q_f32(q[r].as_ptr().add(at));
+                    for c in 0..4 {
+                        acc[r][half][c] = vfmaq_f32(acc[r][half][c], x, keys[c]);
+                    }
+                }
+            }
+        }
+        for (r, halves) in acc.iter().enumerate() {
+            let [a, b] = halves.map(|h| turned(h));
+            let mut sum = a[0];
+            for lane in [a[1], a[2], a[3], b[0], b[1], b[2], b[3]] {
+                sum = vaddq_f32(sum, lane);
+            }
+            let mut x = [0f32; 4];
+            vst1q_f32(x.as_mut_ptr(), sum);
+            put(r, x);
+        }
+    }
+}
+
+/// Lane `l` of each of the four, together in vector `l`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn turned(v: [std::arch::aarch64::float32x4_t; 4]) -> [std::arch::aarch64::float32x4_t; 4] {
+    use std::arch::aarch64::*;
+    let (a, b) = (vtrnq_f32(v[0], v[1]), vtrnq_f32(v[2], v[3]));
+    let low = |x, y| vcombine_f32(vget_low_f32(x), vget_low_f32(y));
+    let high = |x, y| vcombine_f32(vget_high_f32(x), vget_high_f32(y));
+    [low(a.0, b.0), low(a.1, b.1), high(a.0, b.0), high(a.1, b.1)]
 }
 
 /// `dot` of each of `N` query rows with one key row, each in exactly
@@ -1055,19 +1462,26 @@ fn dot_tile_neon<const N: usize>(q: &[&[f32]; N], k: &[f32]) -> [f32; N] {
     })
 }
 
-/// One full `CHUNK` of the weighted sum for a tile: `acc[t][e] += p[t][j] *
-/// v[j][e]` for `j` in key order, each a fused multiply-add per lane.
+/// One full `CHUNK` of the weighted sum for a tile: `out[t][e] += p[t][j] *
+/// v[j][e]` for the `keys` in order, each a fused multiply-add per lane.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn chunk_neon<const N: usize>(p_rows: [&[f32]; N], v: &Operand<'_>, v_base: usize, e0: usize, s: usize) -> [[f32; CHUNK]; N] {
+fn chunk_neon<const N: usize>(
+    out: &mut [[f32; CHUNK]; N],
+    p_rows: [&[f32]; N],
+    v: &Operand<'_>,
+    v_base: usize,
+    e0: usize,
+    keys: std::ops::Range<usize>,
+) {
     use std::arch::aarch64::*;
-    let mut out = [[0f32; CHUNK]; N];
     // SAFETY: row `j` of the value cache holds `head_dim >= e0 + CHUNK`
     // floats from `v_base + j * s2` (the extent check in `try_attend`);
-    // `p_rows[t]` holds `s` weights.
+    // `p_rows[t]` holds a weight for each key.
     unsafe {
-        let mut acc = [[vdupq_n_f32(0.0); CHUNK / 4]; N];
-        for j in 0..s {
+        let mut acc: [[float32x4_t; CHUNK / 4]; N] =
+            std::array::from_fn(|t| std::array::from_fn(|c| vld1q_f32(out[t].as_ptr().add(4 * c))));
+        for j in keys {
             let vp = v.data[v_base + j * v.s2 + e0..][..CHUNK].as_ptr();
             let vv = [vld1q_f32(vp), vld1q_f32(vp.add(4)), vld1q_f32(vp.add(8)), vld1q_f32(vp.add(12))];
             for t in 0..N {
@@ -1083,7 +1497,6 @@ fn chunk_neon<const N: usize>(p_rows: [&[f32]; N], v: &Operand<'_>, v_base: usiz
             }
         }
     }
-    out
 }
 
 /// Rows `row_start..row_end` of the problem, in the order the module docs
@@ -1174,7 +1587,9 @@ fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
     d.set_item("prefill_rows", PREFILL_ROWS)?;
     d.set_item("exp", "polynomial (Cephes expf, Cody-Waite), one op sequence for vector lanes and scalar")?;
     d.set_item("tile_rows", TILE_ROWS)?;
+    d.set_item("blas_calls", BLAS_CALLS.load(Ordering::Relaxed))?;
     d.set_item("prefill_tiles", PREFILL_TILES.load(Ordering::Relaxed))?;
+    d.set_item("prefill_blocks", PREFILL_BLOCKS.load(Ordering::Relaxed))?;
     Ok(d.into_any().unbind())
 }
 

@@ -66,14 +66,15 @@ impl PackedIntegers {
         }
     }
 
-    /// What multiplied two or more rows last, in any thread: as `kernel`, or `None`.
+    /// What multiplied two or more rows last, in any thread: as `kernel`, `gemm`, or `None`.
     #[staticmethod]
     fn ran() -> Option<&'static str> {
         match RAN.load(Ordering::Relaxed) {
             0 => None,
             1 => Some("plain"),
             2 => Some("sdot"),
-            _ => Some("smmla"),
+            3 => Some("smmla"),
+            _ => Some("gemm"),
         }
     }
 
@@ -98,10 +99,21 @@ impl PackedIntegers {
     }
 
     /// The products of each row of `x` with each row of the table, a row of `x`
-    /// after the other. Exact: at most 2^14 times the columns.
-    pub(crate) fn multiply(&self, x: &[i8]) -> Vec<f32> {
+    /// after the other. Exact: at most 2^14 times the columns. `finish(at, part)`
+    /// is given each part of an output row once its sums are there, from column `at` on.
+    pub(crate) fn multiply(&self, x: &[i8], finish: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
         let (parts, width) = (8 / self.bits, self.cols * self.bits / 8);
         let count = x.len() / self.cols;
+        #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+        if crate::quant::dense_rows(GEMM_FROM).is_some_and(|rows| rows != 0 && count >= rows) && self.exact_in_floats(x) {
+            RAN.store(4, Ordering::Relaxed);
+            return self.multiply_as_floats(x, finish);
+        }
+        #[cfg(target_arch = "aarch64")]
+        if count >= PANEL && matrix_product() && width.is_multiple_of(16) {
+            RAN.store(3, Ordering::Relaxed);
+            return self.multiply_panels(x, finish);
+        }
         // Values `i * parts + part` of a row of `x` side by side, for each `part`.
         let mut split = vec![0i8; x.len()];
         for (split, x) in split.chunks_exact_mut(self.cols).zip(x.chunks_exact(self.cols)) {
@@ -164,6 +176,11 @@ impl PackedIntegers {
                     }
                 }
             }
+            let (from, to) = (start * UNIT, self.rows.min(end * UNIT));
+            for i in 0..count {
+                // SAFETY: as in `put`: these columns are this thread's.
+                finish(from, unsafe { std::slice::from_raw_parts_mut((base as *mut f32).add(i * self.rows + from), to - from) });
+            }
         };
         let units = self.rows.div_ceil(UNIT);
         if count * self.map.len() < SPLIT_FROM {
@@ -174,9 +191,115 @@ impl PackedIntegers {
         out
     }
 
+    /// Whether every sum on the way to a product with `x` is an integer that a float holds,
+    /// in whatever order it is added up: none is above 2^24.
+    #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+    fn exact_in_floats(&self, x: &[i8]) -> bool {
+        let most = (1u32 << 24) >> (self.bits - 1);
+        // No row that is short enough can be too large.
+        self.cols as u32 <= most >> 7
+            || x.chunks_exact(self.cols).all(|x| x.iter().map(|x| x.unsigned_abs() as u32).sum::<u32>() <= most)
+    }
+
+    /// `multiply` by Accelerate's float GEMM, which Apple's matrix unit runs: the same bits
+    /// where `exact_in_floats` holds, and for a long prompt in a fraction of the time.
+    #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+    fn multiply_as_floats(&self, x: &[i8], finish: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
+        let mut floats = vec![0f32; x.len()];
+        crate::host_rows::split_out(&mut floats, self.cols, SPLIT_FROM, |row, out| {
+            out.iter_mut().zip(&x[row * self.cols..]).for_each(|(out, &x)| *out = x as f32);
+        });
+        let mut out = crate::quant::multiply_tiles(&floats, self.rows, self.cols, |row, from, width, tile| {
+            for (row, out) in (row..).zip(tile.chunks_exact_mut(width)) {
+                self.unpack(row, from, out);
+            }
+            Ok(())
+        })
+        .expect("unpacking does not fail");
+        crate::host_rows::split_out_of(&mut out, self.rows, |_, row| {
+            // A sum of zeros may be -0.0, which no integer is.
+            row.iter_mut().for_each(|out| *out += 0.0);
+            finish(0, row);
+        });
+        out
+    }
+
+    /// `multiply` for a prompt. Rows of `x` lie in panels of [`PANEL`], and four rows
+    /// of the table are taken apart once for all of them, [`DEPTH`] columns at a time,
+    /// so that these and a panel stay in the first cache.
+    ///
+    /// The columns are not in their order, but in the one a register of the table has
+    /// them: of each 16 bytes, the first value of every byte, then the second ...
+    #[cfg(target_arch = "aarch64")]
+    fn multiply_panels(&self, x: &[i8], finish: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
+        let (parts, width) = (8 / self.bits, self.cols * self.bits / 8);
+        let (count, cols, rows) = (x.len() / self.cols, self.cols, self.rows);
+        let panels = count.div_ceil(PANEL);
+        let mut packed = vec![0i8; panels * PANEL * cols];
+        crate::host_rows::split_out_of(&mut packed, PANEL * cols, |panel, to| {
+            for (row, x) in x[panel * PANEL * cols..].chunks_exact(cols).take(PANEL).enumerate() {
+                for (chunk, x) in x.chunks_exact(16 * parts).enumerate() {
+                    for part in 0..parts {
+                        for half in 0..2 {
+                            let to = &mut to[((chunk * parts + part) * 2 + half) * 8 * PANEL + 8 * row..][..8];
+                            for (i, to) in to.iter_mut().enumerate() {
+                                *to = x[(8 * half + i) * parts + part];
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let added = if self.bits == 8 { 0 } else { 1i32 << (self.bits - 1) };
+        let less: Vec<i32> = x.chunks_exact(cols).map(|x| added * x.iter().map(|&x| x as i32).sum::<i32>()).collect();
+
+        let mut out = vec![0f32; count * rows];
+        let base = out.as_mut_ptr() as usize;
+        let run = |start: usize, end: usize| {
+            let (from, to) = (start * UNIT, rows.min(end * UNIT));
+            let mut apart = vec![0i8; AT_ONCE * DEPTH.min(cols)];
+            let mut sums = vec![[[0i32; AT_ONCE]; PANEL]; panels];
+            for first in (from..to).step_by(AT_ONCE) {
+                sums.fill([[0; AT_ONCE]; PANEL]);
+                for column in (0..cols).step_by(DEPTH) {
+                    let depth = DEPTH.min(cols - column);
+                    // Past the last row it is taken again, and its sums are left.
+                    let of = |i: usize| {
+                        let at = (first + i).min(rows - 1) * width + column * self.bits / 8;
+                        &self.map[at..at + depth * self.bits / 8]
+                    };
+                    let apart = &mut apart[..AT_ONCE * depth];
+                    // SAFETY: the CPU has the instructions.
+                    unsafe {
+                        match self.bits {
+                            2 => neon::take_apart::<2, 4>(std::array::from_fn(of), apart),
+                            4 => neon::take_apart::<4, 2>(std::array::from_fn(of), apart),
+                            _ => neon::take_apart::<8, 1>(std::array::from_fn(of), apart),
+                        }
+                        for (panel, sums) in sums.iter_mut().enumerate() {
+                            neon::panel(apart, &packed[PANEL * (panel * cols + column)..][..PANEL * depth], sums);
+                        }
+                    }
+                }
+                for (i, (sums, less)) in sums.iter().flatten().zip(&less).enumerate() {
+                    for (row, sum) in (first..to.min(first + AT_ONCE)).zip(sums) {
+                        // SAFETY: `i < count`, `row < rows`, and only this thread has `row`.
+                        unsafe { *(base as *mut f32).add(i * rows + row) = (sum - less) as f32 };
+                    }
+                }
+            }
+            for i in 0..count {
+                // SAFETY: as above.
+                finish(from, unsafe { std::slice::from_raw_parts_mut((base as *mut f32).add(i * rows + from), to - from) });
+            }
+        };
+        crate::host_rows::for_units(rows.div_ceil(UNIT), run);
+        out
+    }
+
     /// `multiply` of floats: they are not rounded to 8 bits, but to steps of a 16256th
     /// of the largest value of their row, `128 * high + low` with 8 bits in each.
-    pub(crate) fn multiply_floats(&self, x: &[f32]) -> Vec<f32> {
+    pub(crate) fn multiply_floats(&self, x: &[f32], finish: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
         const LARGEST: f32 = 127.0 * 128.0;
         let mut halves = vec![0i8; 2 * x.len()];
         let mut steps = Vec::with_capacity(x.len() / self.cols);
@@ -193,11 +316,18 @@ impl PackedIntegers {
             }
             steps.push(step);
         }
-        let sums = self.multiply(&halves);
-        let mut out = Vec::with_capacity(sums.len() / 2);
-        for (sums, step) in sums.chunks_exact(2 * self.rows).zip(steps) {
+        let sums = self.multiply(&halves, |_, _| ());
+        const PART: usize = 1 << 10;
+        let mut out = vec![0f32; sums.len() / 2];
+        for ((out, sums), step) in out.chunks_exact_mut(self.rows).zip(sums.chunks_exact(2 * self.rows)).zip(steps) {
             let (high, low) = sums.split_at(self.rows);
-            out.extend(high.iter().zip(low).map(|(high, low)| (128.0 * high + low) * step));
+            crate::host_rows::split_out(out, PART, 1 << 14, |part, out| {
+                let at = part * PART;
+                for ((out, high), low) in out.iter_mut().zip(&high[at..]).zip(&low[at..]) {
+                    *out = (128.0 * high + low) * step;
+                }
+                finish(at, out);
+            });
         }
         out
     }
@@ -252,8 +382,13 @@ impl PackedIntegers {
 
     /// The values of row `at` as floats, which hold them exactly.
     pub(crate) fn unpack_row(&self, at: usize, out: &mut [f32]) {
-        let width = self.cols * self.bits / 8;
-        let row = &self.map[at * width..(at + 1) * width];
+        self.unpack(at, 0, out);
+    }
+
+    /// The values of row `at` from `from` on, both that and their number whole bytes.
+    fn unpack(&self, at: usize, from: usize, out: &mut [f32]) {
+        let start = (at * self.cols + from) * self.bits / 8;
+        let row = &self.map[start..start + out.len() * self.bits / 8];
         match self.bits {
             8 => out.iter_mut().zip(row).for_each(|(out, &v)| *out = v as i8 as f32),
             4 => {
@@ -276,11 +411,25 @@ impl PackedIntegers {
 /// Rows of `x` that are multiplied side by side.
 const AT_ONCE: usize = 4;
 
+/// Rows of the input in a panel of `multiply_panels`, which takes that many or more.
+#[cfg(target_arch = "aarch64")]
+const PANEL: usize = 8;
+
+/// Columns that `multiply_panels` takes together: 20 kB of a panel and 10 kB of the
+/// table. A multiple of the 64 values that 16 bytes hold at most.
+#[cfg(target_arch = "aarch64")]
+const DEPTH: usize = 2560;
+
 /// For `_PackedIntegers.ran`.
 static RAN: AtomicU8 = AtomicU8::new(0);
 
 /// Rows of the table that a thread takes together: the outputs of a cache line.
 const UNIT: usize = 16;
+
+/// Rows of `x` from which Apple's float GEMM is the faster one, on an M1 with 4 threads; with 1 it is
+/// at 32 already. The bits are the same, so nothing but time depends on it.
+#[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+const GEMM_FROM: usize = 64;
 
 /// Bytes read from which a product is split over the threads.
 const SPLIT_FROM: usize = 1 << 16;
@@ -321,7 +470,7 @@ fn tail(bits: usize, row: &[u8], x: &[i8], from: usize) -> i32 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{tail, AT_ONCE};
+    use super::{tail, AT_ONCE, PANEL};
     use std::arch::aarch64::*;
 
     /// `acc` plus the products of four neighbours each: SDOT.
@@ -433,6 +582,57 @@ mod neon {
             out[2 * pair + 1] = [vgetq_lane_s32::<2>(sum), vgetq_lane_s32::<3>(sum)];
         }
         out
+    }
+
+    /// The values of the same columns of four rows, in the order of `multiply_panels`:
+    /// eight of the first row, eight of the second ..., then the next eight of each.
+    #[target_feature(enable = "dotprod")]
+    pub(super) fn take_apart<const BITS: usize, const PARTS: usize>(rows: [&[u8]; AT_ONCE], out: &mut [i8]) {
+        let width = rows[0].len();
+        assert!(width.is_multiple_of(16) && rows.iter().all(|row| row.len() == width) && out.len() == AT_ONCE * PARTS * width);
+        for at in (0..width).step_by(16) {
+            // SAFETY: 16 bytes from `at + 16 <= width` on of each row, and 64 times `PARTS` of `out` for them.
+            unsafe {
+                let row = |i: usize| vreinterpretq_u64_u8(vld1q_u8(rows[i].as_ptr().add(at)));
+                for (pair, (one, two)) in [(row(0), row(1)), (row(2), row(3))].into_iter().enumerate() {
+                    for (half, both) in [vzip1q_u64(one, two), vzip2q_u64(one, two)].into_iter().enumerate() {
+                        for (part, values) in values::<BITS, PARTS>(vreinterpretq_u8_u64(both)).into_iter().enumerate() {
+                            vst1q_s8(out.as_mut_ptr().add(4 * PARTS * at + 64 * part + 32 * half + 16 * pair), values);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds the products of a panel's rows with the four rows `take_apart` gave.
+    #[target_feature(enable = "dotprod,i8mm")]
+    pub(super) fn panel(rows: &[i8], x: &[i8], sums: &mut [[i32; AT_ONCE]; PANEL]) {
+        assert!(rows.len().is_multiple_of(8 * AT_ONCE) && x.len() * AT_ONCE == rows.len() * PANEL);
+        let mut acc = [[vdupq_n_s32(0); AT_ONCE / 2]; PANEL / 2];
+        for (rows, x) in rows.chunks_exact(8 * AT_ONCE).zip(x.chunks_exact(8 * PANEL)) {
+            // SAFETY: two registers of `rows` and four of `x`.
+            unsafe {
+                let rows = [vld1q_s8(rows.as_ptr()), vld1q_s8(rows.as_ptr().add(16))];
+                for (i, acc) in acc.iter_mut().enumerate() {
+                    let x = vld1q_s8(x.as_ptr().add(16 * i));
+                    for (acc, rows) in acc.iter_mut().zip(rows) {
+                        *acc = smmla(*acc, x, rows);
+                    }
+                }
+            }
+        }
+        for (i, acc) in acc.into_iter().enumerate() {
+            for (j, acc) in acc.into_iter().enumerate() {
+                // One row of `x` by both rows, then the other.
+                let mut four = [0i32; 4];
+                // SAFETY: four values.
+                unsafe { vst1q_s32(four.as_mut_ptr(), acc) };
+                for (k, sum) in four.into_iter().enumerate() {
+                    sums[2 * i + k / 2][2 * j + k % 2] += sum;
+                }
+            }
+        }
     }
 
     /// `row` by fewer rows of `x` than `AT_ONCE`, one by one.

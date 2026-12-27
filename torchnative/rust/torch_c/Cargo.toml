@@ -66,6 +66,8 @@ candle-core = { version = "0.11.0", default-features = false }
 # dependency stops matching and the build says so, instead of the call silently
 # tuning a crate nobody calls any more.
 gemm = "0.19.0"
+# Only to ask its pools for their size (`_started_threads`); candle and gemm compute on them.
+rayon = "1.12"
 
 # The `float16`/`bfloat16` scalar types, named for the same reason `gemm` is:
 # `src/reduced.rs` calls them, and the version is the one candle-core already

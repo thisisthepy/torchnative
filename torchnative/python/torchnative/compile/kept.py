@@ -375,7 +375,7 @@ def _read_answer(data):
 _LAYER = r"L\['kwargs'\]\['past_key_values'\]\.layers\[(\d+)\]"
 #: The parts of a call that are read for every token, with where they are.
 _WEIGHT = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.(_parameters|_buffers)\['([^']+)'\]")
-_ATTRIBUTE = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.([A-Za-z]\w*) (==|is) ([^\[\]()]+)")
+_ATTRIBUTE = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.((?!__)[A-Za-z_]\w*) (==|is) ([^\[\]()]+)")
 _NO_WEIGHT = re.compile(_WEIGHT.pattern + " is None")
 _ONE_OBJECT = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.(\w+) is L\['self'\]((?:\._modules\['[^']+'\])*)\.(\w+)")
 _IN_LAYER = re.compile(_LAYER + r"\.(\w+)(?:\.size\(\)\[(\d+)\])?")
@@ -384,12 +384,13 @@ _OF_SIZES = re.compile(r"L\['kwargs'\].*\.(size|stride)\(\)")
 
 
 def _flat(kwargs, cache_name="past_key_values"):
-    """The arguments of a call apart from the cache; masks may come as one for each kind of layer."""
+    """The arguments of a call apart from the cache; masks may come as one for each kind of layer. Those are in the
+    order of their names: transformers makes that dict from a set, whose order differs from one process to the next."""
     for name, value in kwargs.items():
         if name == cache_name:
             continue
         if type(value) is dict:
-            for key, item in value.items():
+            for key, item in sorted(value.items(), key=lambda held: str(held[0])):
                 if type(item) is tuple:  # the keys and values of a kind of layer, for a drafter
                     for i, one in enumerate(item):
                         yield (name, key, i), one
@@ -650,6 +651,7 @@ class KeptGraphs:
 
     def __init__(self, graphs, forward):
         self.graphs, self.forward = graphs, forward
+        self.met = False  # whether one of them was for a call
 
     def __call__(self, fn, loc):
         """`(answer,)`, or None when no graph is for this call."""
@@ -658,6 +660,7 @@ class KeptGraphs:
         for at, graph in enumerate(self.graphs):
             found = graph.fits(loc)
             if found is not None:
+                self.met = True
                 if at:  # the next token asks for the same one
                     self.graphs = [graph, *(g for g in self.graphs if g is not graph)]
                 return (graph.run(found, loc["kwargs"].get("past_key_values")),)
@@ -813,7 +816,8 @@ def _shape_of(model):
                 held.append([key, list(value.shape), str(value.dtype), str(value.device), repr(small)])
             elif _is_packed(value):  # its place in the file follows from the file and the config
                 held.append([key, "packed"])
-        found.append([name, type(module).__module__, type(module).__qualname__, held])
+        # By name: a module may register its buffers in the order of a set, as Gemma 4's rotary embedding does.
+        found.append([name, type(module).__module__, type(module).__qualname__, sorted(held, key=lambda one: one[0])])
     return found
 
 

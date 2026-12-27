@@ -13,6 +13,7 @@ layer the kernel does not know (a bias on the output projection) taken anyway.
 
 import os
 import pathlib
+import platform
 import sys
 
 _TESTS_DIR = pathlib.Path(__file__).resolve().parents[1]
@@ -51,9 +52,9 @@ FAMILIES = {
 }
 
 
-def _run(torch, layers, fmt, prompt, kv_heads=2, family="Llama", **config):
-    """Logits of `prompt` tokens and six decode steps, the caches, and the replay's counters after the
-    first two calls (which record)."""
+def _run(torch, layers, fmt, prompt, kv_heads=2, family="Llama", batch=1, step=1, **config):
+    """Logits of `prompt` tokens and six decode steps of `step` tokens, the caches, and the replay's counters
+    after the first two calls (which record)."""
     import torchnative.compile as C
     from torchnative.quant import quantize_
     import transformers
@@ -65,7 +66,7 @@ def _run(torch, layers, fmt, prompt, kv_heads=2, family="Llama", **config):
         cfg = getattr(transformers, family + "Config")(
             vocab_size=96, hidden_size=128, intermediate_size=1536, num_hidden_layers=LAYERS,
             num_attention_heads=4, num_key_value_heads=kv_heads,
-            max_position_embeddings=128, **FAMILIES[family], **config)
+            max_position_embeddings=256, **FAMILIES[family], **config)
         cfg._attn_implementation = "sdpa"
         model = getattr(transformers, family + "ForCausalLM")(cfg).eval()
         with torch.no_grad():
@@ -77,15 +78,15 @@ def _run(torch, layers, fmt, prompt, kv_heads=2, family="Llama", **config):
                     p.copy_(torch.randn(p.shape))
         quantize_(model, fmt)
         C.attach_to_module(model, backend="replay")
-        ids = torch.randint(0, 96, (1, prompt + 6))
+        ids = torch.randint(0, 96, (batch, prompt + 6 * step))
         got = []
         with torch.no_grad():
             for _ in range(2):  # the first pass records, the second replays every shape
-                cache = StaticCache(config=cfg, max_cache_len=64)
+                cache = StaticCache(config=cfg, max_cache_len=64 if prompt + 6 * step <= 64 else 160)
                 torch._C._capture_replay_counters(True)
                 got = [model(ids[:, :prompt], past_key_values=cache, use_cache=True).logits.clone()]
-                for k in range(prompt, prompt + 6):
-                    got.append(model(ids[:, k : k + 1], past_key_values=cache, use_cache=True).logits.clone())
+                for k in range(prompt, prompt + 6 * step, step):
+                    got.append(model(ids[:, k : k + step], past_key_values=cache, use_cache=True).logits.clone())
                 counters = torch._C._capture_replay_counters(True)
         for layer in cache.layers:
             got += [layer.keys.clone(), layer.values.clone(), torch.tensor(int(layer.get_seq_length()))]
@@ -100,6 +101,13 @@ def _same(torch, have, want, what):
         assert torch.equal(h, w), f"{what}: value {k} of {len(have)} differs"
 
 
+def _one_token(counters, steps):
+    """The calls of one token went through the layer's kept memory (#609) where weights are interleaved, which
+    is on 64-bit Arm only: without this check a kernel that always took the general steps would pass here."""
+    want = steps * LAYERS if platform.machine() in ("arm64", "aarch64") else 0
+    assert counters["one_token_layers"] == want, counters
+
+
 def test_a_layer_run_whole_equals_its_parts_bit_for_bit():
     """Grouped and ungrouped heads, q4_0 and q8_0, a short prompt, a prompt long enough for the attention's
     row tiles, and six decode steps: seven calls of two layers each run as `decoder_layers`, and the
@@ -112,6 +120,7 @@ def test_a_layer_run_whole_equals_its_parts_bit_for_bit():
         have, whole = _run(torch, True, fmt, prompt, kv_heads)
         assert apart["decoder_layers"] == 0, apart
         assert whole["decoder_layers"] == 7 * LAYERS and whole["fused_fallbacks"] == 0, whole
+        _one_token(whole, 6 + (prompt == 1))
         for part in ("fused_rms_norm", "fused_rope", "fused_silu_mul", "fused_kv_append", "quantized_linear", "gqa_sdpa"):
             assert whole[part] == apart[part], (part, whole, apart)
         _same(torch, have, want, f"{fmt}, {kv_heads} key/value heads, prompt {prompt}")
@@ -130,6 +139,7 @@ def test_the_layer_of_every_supported_architecture_runs_whole():
             have, whole = _run(torch, True, fmt, prompt, family=family)
             assert apart["decoder_layers"] == 0, (family, apart)
             assert whole["decoder_layers"] == 7 * LAYERS and whole["fused_fallbacks"] == 0, (family, whole)
+            _one_token(whole, 6)
             for part in ("fused_rms_norm", "fused_rope", "fused_silu_mul", "fused_kv_append", "quantized_linear", "gqa_sdpa"):
                 assert whole[part] == apart[part], (family, part, whole, apart)
             _same(torch, have, want, f"{family}, {fmt}, prompt {prompt}")
@@ -167,13 +177,110 @@ def _layer(torch, x, w, q, cos, sin, length, key, value, mask, leak=False):
     at = torch.arange(l) + length
     length.add_(l)
     keys, values = key.index_copy_(2, at, ks), value.index_copy_(2, at, vs)
-    out = torch.nn.functional.scaled_dot_product_attention(qs, keys, values, attn_mask=mask, scale=d**-0.5)
+    out = torch.nn.functional.scaled_dot_product_attention(qs, keys, values, attn_mask=mask, scale=d**-0.5,
+                                                           enable_gqa=qs.shape[1] != keys.shape[1])
     o = linear(out.transpose(1, 2).contiguous().reshape(b, l, -1).contiguous(), 3)
     h = x + o
     m = rms(h, w[1], 1e-2)
     y = h + linear(torch.nn.functional.silu(linear(m, 4)) * linear(m, 5), 6)
     y = rms(y, w[0], 1e-5)
     return (y, o) if leak else (y,)
+
+
+# From this many rows of one sequence the attention is made of float GEMMs on Apple (#505).
+PROMPT_ROWS = 96
+
+
+def _blas_calls(torch):
+    return torch._C._sdpa_decode_counters()["blas_calls"]
+
+
+def test_only_a_long_prompt_of_one_sequence_is_a_float_gemm():
+    """The longest prompt below the limit, two sequences of more rows than that, drafted steps of five tokens
+    and the single tokens after each: every bit is the parts', and no attention was a float GEMM."""
+    torch = _torch()
+    if torch is None:
+        return
+    for what, prompt, more in (
+        ("95 rows", PROMPT_ROWS - 1, {}),
+        ("two sequences of 100 rows", 100, {"batch": 2}),
+        ("drafted steps", 40, {"step": 5}),
+    ):
+        before = _blas_calls(torch)
+        want, apart = _run(torch, False, "q4_0", prompt, **more)
+        have, whole = _run(torch, True, "q4_0", prompt, **more)
+        assert apart["decoder_layers"] == 0 and whole["decoder_layers"] == 7 * LAYERS, (what, whole, apart)
+        assert _blas_calls(torch) == before, what
+        _same(torch, have, want, what)
+
+
+def _long(torch, seed, kv_heads):
+    """A layer's operands for 150 new rows behind 20 kept ones: two whole blocks of 64 rows and a part of one."""
+    torch.manual_seed(seed)
+    dim, d, hidden, rows, kept, room = 64, 16, 128, 150, 20, 192
+    shapes = [(dim, dim), (kv_heads * d, dim), (kv_heads * d, dim), (dim, dim), (hidden, dim), (hidden, dim), (dim, hidden)]
+    angle = torch.rand(1, 1, rows, d)
+    mask = torch.triu(torch.full((rows, room), float("-inf")), kept + 1)[None, None]
+    return dict(
+        x=torch.randn(1, rows, dim), w=[torch.rand(dim) + 0.5 for _ in range(2)],
+        q=[torch._C._quantize(torch.randn(*s) / dim**0.5, "q4_0") for s in shapes],
+        cos=angle.cos(), sin=angle.sin(), length=torch.tensor(kept), key=torch.randn(1, kv_heads, room, d),
+        value=torch.randn(1, kv_heads, room, d), mask=mask)
+
+
+def _long_layers(torch):
+    """For four and two key/value heads: the operands, the replayed layer's answer, and how many of its
+    attentions were float GEMMs."""
+    for kv_heads in (4, 2):
+        o = _long(torch, 5, kv_heads)
+        torch._C._capture_begin(_flat(o), in_place=True)
+        outs = _layer(torch, **o)
+        trace = torch._C._capture_end(list(outs))
+        assert trace.fusion()["decoder_layers"] == 1, trace.fusion()
+        mine = _long(torch, 6, kv_heads)
+        before = _blas_calls(torch)
+        have = trace.replay(_flat(mine))[0].clone()
+        calls = _blas_calls(torch) - before
+        again = trace.replay(_flat(_long(torch, 6, kv_heads)))[0]
+        assert torch.equal(have, again), "the same prompt twice gave other bits"
+        yield kv_heads, mine, have, calls
+
+
+def test_a_long_prompt_equals_its_parts_bit_for_bit():
+    """From 96 rows on the attention is a float GEMM on Apple, for the layer and for the separate operator."""
+    torch = _torch()
+    if torch is None:
+        return
+    with torch.no_grad():
+        for kv_heads, mine, have, calls in _long_layers(torch):
+            assert calls == int(sys.platform in ("darwin", "ios")), (kv_heads, calls)
+            eager = _long(torch, 6, kv_heads)
+            want = _layer(torch, **eager)[0]
+            _same(torch, [have] + [mine[k] for k in ("key", "value", "length")],
+                  [want] + [eager[k] for k in ("key", "value", "length")], f"{kv_heads} key/value heads, 150 rows")
+
+
+def _digest():
+    import hashlib
+
+    torch = _torch()
+    with torch.no_grad():
+        for _, _, have, _ in _long_layers(torch):
+            print("digest", hashlib.sha256(have.contiguous().numpy().tobytes()).hexdigest())
+
+
+def test_a_long_prompt_has_the_same_bits_on_one_thread_and_on_four():
+    import subprocess
+
+    if _torch() is None:
+        return
+    seen = {}
+    for threads in ("1", "4"):
+        env = dict(os.environ, CANDLE_NUM_THREADS=threads, RAYON_NUM_THREADS=threads)
+        done = subprocess.run([sys.executable, __file__, "--digest"], env=env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr[-2000:]
+        seen[threads] = [line for line in done.stdout.splitlines() if line.startswith("digest")]
+    assert len(seen["1"]) == 2 and seen["1"] == seen["4"], seen
 
 
 def _operands(torch, seed):
@@ -256,9 +363,12 @@ def _main():
         test_the_layer_of_every_supported_architecture_runs_whole,
         test_a_layer_the_kernel_does_not_know_runs_as_its_parts,
         test_a_declined_layer_writes_its_cache_once_and_a_leaking_one_is_not_taken,
+        test_only_a_long_prompt_of_one_sequence_is_a_float_gemm,
+        test_a_long_prompt_equals_its_parts_bit_for_bit,
+        test_a_long_prompt_has_the_same_bits_on_one_thread_and_on_four,
     ]
     return _skip.run_tests([(t.__name__, t) for t in tests], suite="test_decoder_layer")
 
 
 if __name__ == "__main__":
-    sys.exit(_main())
+    sys.exit(_digest() if "--digest" in sys.argv else _main())

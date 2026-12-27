@@ -369,12 +369,14 @@ fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Re
 }
 
 /// The dense route on Apple (issue #610): each thread takes a tile of the weight
-/// at a time, dequantises it into a buffer that stays in the cache, and adds the
+/// at a time, has `fill(row, column, width, tile)` write it into a buffer that stays in the cache, and adds the
 /// tile's product to the output. The whole weight as floats is several times
 /// the cache, and writing and reading it cost more than multiplying a prompt of
 /// 128 rows. The tiles depend on the shapes only, not on the threads.
 #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
-fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Result<Vec<f32>> {
+pub(crate) fn multiply_tiles(
+    x: &[f32], n: usize, k: usize, fill: impl Fn(usize, usize, usize, &mut [f32]) -> candle_core::Result<()> + Sync,
+) -> candle_core::Result<Vec<f32>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     extern "C" {
         // Accelerate's, which candle links: the BLAS symbol, by reference and by columns.
@@ -406,7 +408,7 @@ fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Re
                 for from in (0..k).step_by(WIDTH) {
                     let width = WIDTH.min(k - from);
                     let tile = &mut tile[..high * width];
-                    if let Err(e) = q.dequantize_tile(start, from, width, tile) {
+                    if let Err(e) = fill(start, from, width, tile) {
                         *failed.lock().unwrap() = Some(e);
                         return;
                     }
@@ -442,12 +444,17 @@ fn interleaved_dense_rows() -> Option<usize> {
     /// Issue #610, whole prompts on an M1: the two take the same time at about 80
     /// tokens with Gemma 4 E4B (q4_0) and 130 to 190 with Qwen3-0.6B (q4_0, q8_0).
     const INTERLEAVED_ROWS: usize = 96;
-    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
-        Ok("dense") => Some(prefill_rows(32)),
-        Ok("int") => None,
-        _ => cfg!(target_vendor = "apple").then(|| prefill_rows(INTERLEAVED_ROWS)),
-    })
+    dense_rows(INTERLEAVED_ROWS)
+}
+
+/// `interleaved_dense_rows` with another number of rows for Apple.
+pub(crate) fn dense_rows(apple: usize) -> Option<usize> {
+    static KERNEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match KERNEL.get_or_init(|| std::env::var("TORCHNATIVE_QPREFILL_KERNEL").ok()).as_deref() {
+        Some("dense") => Some(prefill_rows(32)),
+        Some("int") => None,
+        _ => cfg!(target_vendor = "apple").then(|| prefill_rows(apple)),
+    }
 }
 
 fn prefill_dense(rows: usize, q: &QTensor) -> bool {
@@ -515,7 +522,9 @@ pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core
             if let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) =
                 (&*guard, layout.contiguous_offsets())
             {
-                let out = multiply_tiles(q, &data[from..to], out_features, in_features)?;
+                let out = multiply_tiles(&data[from..to], out_features, in_features, |row, column, width, tile| {
+                    q.dequantize_tile(row, column, width, tile)
+                })?;
                 return candle_core::Tensor::from_vec(out, dims, &Device::Cpu);
             }
         }
@@ -586,6 +595,12 @@ pub(crate) fn multiply_group(weights: &[&Arc<QTensor>], x: &candle_core::Tensor)
         }
     }
     weights.iter().map(|q| multiply(q, x)).collect()
+}
+
+/// Whether `multiply_group` gives one row's product with this weight to
+/// `QTensor::matmul_group`.
+pub(crate) fn row_goes_in_group(q: &QTensor) -> bool {
+    q.takes_group() && !prefill_dense(1, q)
 }
 
 fn quantized_linear(
@@ -703,8 +718,33 @@ fn quantized_linear_srq_py(
     Ok(out)
 }
 
+/// The values of a tensor where they are, or a copy if they are not in a row.
+enum Floats<'a> {
+    There(candle_core::StorageReadGuard<'a>, std::ops::Range<usize>),
+    Copy(Vec<f32>),
+}
+
+impl std::ops::Deref for Floats<'_> {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        match self {
+            Floats::There(storage, range) => match &**storage {
+                candle_core::Storage::Cpu(candle_core::CpuStorage::F32(v)) => &v[range.clone()],
+                _ => unreachable!("`floats` has looked"),
+            },
+            Floats::Copy(v) => v,
+        }
+    }
+}
+
 /// The values of a `float32` tensor on the CPU with `len` of them.
-fn floats(op: &str, name: &str, t: &PyTensorBase, len: Option<usize>) -> PyResult<Vec<f32>> {
+fn floats<'a>(op: &str, name: &str, t: &'a PyTensorBase, len: Option<usize>) -> PyResult<Floats<'a>> {
+    values(op, name, float32(op, name, t)?, len)
+}
+
+/// The `float32` tensor on the CPU that `t` is, or why it is none.
+fn float32<'a>(op: &str, name: &str, t: &'a PyTensorBase) -> PyResult<&'a candle_core::Tensor> {
     let v = t.tensor()?;
     if t.tag() != TorchDType::Float32 || !v.device().is_cpu() {
         return Err(not_implemented(format!(
@@ -713,6 +753,11 @@ fn floats(op: &str, name: &str, t: &PyTensorBase, len: Option<usize>) -> PyResul
             crate::device::PyDevice::from_candle(v.device()).__str__()
         )));
     }
+    Ok(v)
+}
+
+/// `floats` of a tensor `float32` has looked at.
+fn values<'a>(op: &str, name: &str, v: &'a candle_core::Tensor, len: Option<usize>) -> PyResult<Floats<'a>> {
     if len.is_some_and(|len| len != v.elem_count()) {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
             "{op}: {name} of shape {:?} must have {} elements",
@@ -720,14 +765,29 @@ fn floats(op: &str, name: &str, t: &PyTensorBase, len: Option<usize>) -> PyResul
             len.unwrap_or(0)
         )));
     }
-    v.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(|e| candle_err(op, e))
+    let (storage, layout) = v.storage_and_layout();
+    if let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(_)), Some((from, to))) = (&*storage, layout.contiguous_offsets()) {
+        return Ok(Floats::There(storage, from..to));
+    }
+    drop(storage);
+    v.flatten_all().and_then(|v| v.to_vec1::<f32>()).map(Floats::Copy).map_err(|e| candle_err(op, e))
 }
 
 /// A recorded [`QUANTIZED_LINEAR_SRQ_OP`] node run again from its arguments.
 pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Py<PyAny>> {
+    let input: PyTensorBase = args.get_item(0)?.extract()?;
+    let rest = (1..6).map(|i| args.get_item(i)).collect::<PyResult<Vec<_>>>()?;
+    let out = srq_product(float32("torch._C._quantized_linear_srq", "the activation", &input)?, &rest)?;
+    let wrapped = PyTensorBase::new(out)?;
+    crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
+}
+
+/// The product of `_quantized_linear_srq`, `input` a `float32` tensor on the CPU and
+/// `rest` its other five arguments.
+pub(crate) fn srq_product(input: &candle_core::Tensor, rest: &[Bound<'_, PyAny>]) -> PyResult<candle_core::Tensor> {
     const OP: &str = "torch._C._quantized_linear_srq";
-    let arg = |i: usize| -> PyResult<PyTensorBase> { Ok(args.get_item(i)?.extract()?) };
-    let (input, weight) = (arg(0)?, args.get_item(1)?);
+    let arg = |i: usize| -> PyResult<PyTensorBase> { Ok(rest[i - 1].extract()?) };
+    let weight = &rest[0];
     let packed = weight.cast::<crate::packed::PackedIntegers>().ok().map(|packed| packed.get());
     let weight: Option<PyTensorBase> = if packed.is_none() { Some(weight.extract()?) } else { None };
     let q = weight.as_ref().map(|weight| weight.qtensor(OP)).transpose()?;
@@ -736,62 +796,77 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
         (None, Some(q)) => q.shape().dims2().map_err(|e| candle_err(OP, e))?,
         (None, None) => unreachable!("one of them is the weight"),
     };
-    let dims = input.tensor()?.dims().to_vec();
+    let dims = input.dims().to_vec();
     if dims.last() != Some(&in_features) {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
             "{OP}: mat1 and mat2 shapes cannot be multiplied ({dims:?} and {in_features}x{out_features})"
         )));
     }
-    let x = floats(OP, "the activation", &input, None)?;
+    let x = values(OP, "the activation", input, None)?;
     let input_scale = floats(OP, "input_scale", &arg(2)?, Some(1))?[0];
-    let weight_scale = floats(OP, "weight_scale", &arg(3)?, Some(out_features))?;
+    let weight_scale = arg(3)?;
+    let weight_scale = floats(OP, "weight_scale", &weight_scale, Some(out_features))?;
+    let weight_scale: &[f32] = &weight_scale;
     let output_scale = floats(OP, "output_scale", &arg(4)?, Some(1))?[0];
-    let bias = args.get_item(5)?;
-    let bias = if bias.is_none() { None } else { Some(floats(OP, "the bias", &bias.extract()?, Some(out_features))?) };
+    let bias = &rest[4];
+    let bias: Option<PyTensorBase> = if bias.is_none() { None } else { Some(bias.extract()?) };
+    let bias = bias.as_ref().map(|bias| floats(OP, "the bias", bias, Some(out_features))).transpose()?;
+    let bias: Option<&[f32]> = bias.as_deref();
 
-    let (product, scale) = if input_scale == 0.0 {
-        let product = match (packed, q) {
-            (None, Some(q)) => candle_core::Tensor::from_vec(x, dims.as_slice(), &Device::Cpu).and_then(|x| multiply(q, &x)),
+    let scale = if input_scale == 0.0 { 1.0 } else { input_scale };
+    // The sums of an output row, from column `at` on, become its values.
+    let finish = |at: usize, out: &mut [f32]| {
+        out.iter_mut().zip(&weight_scale[at..]).for_each(|(out, weight)| *out *= scale * weight);
+        if let Some(bias) = bias {
+            out.iter_mut().zip(&bias[at..]).for_each(|(out, bias)| *out += bias);
+        }
+        if output_scale != 0.0 {
+            for out in out {
+                *out = (*out / output_scale).round_ties_even().clamp(-128.0, 127.0) * output_scale;
+            }
+        }
+    };
+    let mut finished = false;
+    let product = if input_scale == 0.0 {
+        match (packed, q) {
+            (None, Some(q)) => candle_core::Tensor::from_vec(x.to_vec(), dims.as_slice(), &Device::Cpu).and_then(|x| multiply(q, &x)),
             (packed, _) => {
                 let mut dims = dims.clone();
                 *dims.last_mut().unwrap() = out_features;
-                let out = packed.map(|packed| packed.multiply_floats(&x)).unwrap_or_default();
+                finished = true;
+                let out = packed.map(|packed| packed.multiply_floats(&x, finish)).unwrap_or_default();
                 candle_core::Tensor::from_vec(out, dims, &Device::Cpu)
             }
-        };
-        (product, 1.0)
+        }
     } else {
         // `as i8` clamps to -128..=127.
-        let x: Vec<i8> = x.iter().map(|&x| (x / input_scale).round_ties_even() as i8).collect();
-        let product = match (packed, q) {
+        let round = |to: &mut [i8], x: &[f32]| to.iter_mut().zip(x).for_each(|(to, x)| *to = (x / input_scale).round_ties_even() as i8);
+        let floats: &[f32] = &x;
+        let mut x = vec![0i8; floats.len()];
+        if in_features > 0 && floats.len() >= 8 * in_features {
+            crate::host_rows::split_out_of(&mut x, in_features, |row, to| round(to, &floats[row * in_features..]));
+        } else {
+            round(&mut x, floats);
+        }
+        match (packed, q) {
             (None, Some(q)) => multiply_integers(q, &x, &dims),
             (packed, _) => {
                 let mut dims = dims.clone();
                 *dims.last_mut().unwrap() = out_features;
-                let out = packed.map(|packed| packed.multiply(&x)).unwrap_or_default();
+                finished = true;
+                let out = packed.map(|packed| packed.multiply(&x, finish)).unwrap_or_default();
                 candle_core::Tensor::from_vec(out, dims, &Device::Cpu)
             }
-        };
-        (product, input_scale)
+        }
     };
     let product = product.map_err(|e| candle_err(OP, e))?;
-    let shape = product.dims().to_vec();
-    let scales: Vec<f32> = weight_scale.iter().map(|weight| scale * weight).collect();
-    let mut out = product.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(|e| candle_err(OP, e))?;
-    for row in out.chunks_exact_mut(out_features.max(1)) {
-        row.iter_mut().zip(&scales).for_each(|(out, scale)| *out *= scale);
-        if let Some(bias) = &bias {
-            row.iter_mut().zip(bias).for_each(|(out, bias)| *out += bias);
-        }
-        if output_scale != 0.0 {
-            for out in row {
-                *out = (*out / output_scale).round_ties_even().clamp(-128.0, 127.0) * output_scale;
-            }
-        }
+    if finished {
+        return Ok(product);
     }
-    let out = candle_core::Tensor::from_vec(out, shape, &Device::Cpu).map_err(|e| candle_err(OP, e))?;
-    let wrapped = PyTensorBase::new(out)?;
-    crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
+    let shape = product.dims().to_vec();
+    let mut out = product.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(|e| candle_err(OP, e))?;
+    out.chunks_exact_mut(out_features.max(1)).for_each(|row| finish(0, row));
+    candle_core::Tensor::from_vec(out, shape, &Device::Cpu).map_err(|e| candle_err(OP, e))
 }
 
 /// `_C._quantized_packed(t)` -- the bytes of a weight in the order this CPU's

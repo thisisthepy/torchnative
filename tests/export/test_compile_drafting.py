@@ -22,7 +22,9 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import weakref
+from unittest import mock
 
 os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
 _REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
@@ -208,6 +210,7 @@ def test_a_drafters_table_stays_in_its_file():
     """`table_in_file`: the same logits and drafts, and the table is no weight of the drafter any more."""
     from safetensors.torch import save_file
 
+    from torchnative.compile import drafter as compiled_drafter
     from torchnative.compile.drafter import table_in_file
 
     pair = _gemma(ordered=True)
@@ -222,7 +225,16 @@ def test_a_drafters_table_stays_in_its_file():
         save_file(weights, os.path.join(folder, "model.safetensors"), metadata={"format": "pt"})
         load = lambda dtype: type(drafter).from_pretrained(folder, dtype=dtype).eval()
         wide, lean, trained = load(torch.float32), load(torch.bfloat16), load(torch.bfloat16)
-        assert table_in_file(lean, torch.float32)
+        path, offset, _, (rows, width) = compiled_drafter._table_of(folder)
+        read = []
+        with mock.patch.object(compiled_drafter, "_read_once", lambda *a: read.append(a)):
+            assert table_in_file(lean, torch.float32)
+            for thread in threading.enumerate():
+                if thread.name == "torchnative-table":
+                    thread.join()
+        assert read == [(path, offset, 2 * rows * width)], "the table is read once, and nothing else of the file"
+        compiled_drafter._read_once(path, offset, 1 << 40)  # ends with the file
+        compiled_drafter._read_once(path + ".gone", offset, 1)
         assert not any(p.shape == wide.lm_head.weight.shape for p in lean.parameters())
         assert {p.dtype for p in lean.parameters()} == {torch.float32}
         cache = static_cache(model.config, 64)

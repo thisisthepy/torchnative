@@ -397,7 +397,7 @@ fn simd_best_available() -> &'static str {
 
 /// How many threads (callers included) a split call may use, and where the
 /// number came from. Resolved once; the policy is in the module docs.
-fn configured_threads() -> (usize, &'static str) {
+pub(crate) fn configured_threads() -> (usize, &'static str) {
     static CACHED: std::sync::OnceLock<(usize, &'static str)> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
         let forced = THREADS_OVERRIDE.load(Ordering::Relaxed);

@@ -11597,7 +11597,6 @@ const SILU_MIN: usize = 8 * 1024;
 /// elements as in one call.
 pub(crate) fn silu_mul_split(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Option<Tensor>> {
     use candle_core::{CpuStorage, Storage};
-    const UNIT: usize = 512;
     let len = gt.elem_count();
     let min = crate::host_rows::split_from(SILU_MIN);
     if len < min || !gt.is_contiguous() {
@@ -11608,30 +11607,27 @@ pub(crate) fn silu_mul_split(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Op
         return Ok(None);
     };
     let up = &data[from..to];
-    let gate = gt.flatten_all()?;
-    let failed = std::sync::Mutex::new(None);
+    let (guard, layout) = gt.storage_and_layout();
+    let (Storage::Cpu(CpuStorage::F32(data)), Some((from, to))) = (&*guard, layout.contiguous_offsets()) else {
+        return Ok(None);
+    };
     let mut out = vec![0f32; len];
-    crate::host_rows::split_out(&mut out, UNIT, min, |first, part| {
+    silu_mul_into(&data[from..to], up, &mut out);
+    Tensor::from_vec(out, gt.shape(), gt.device()).map(Some)
+}
+
+/// `silu(gate) * up` of equally long slices, `silu` by the function candle's own
+/// operator calls, in parts over the pool from `SILU_MIN` floats on.
+pub(crate) fn silu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    use candle_core::op::{Silu, UnaryOpT};
+    const UNIT: usize = 512;
+    crate::host_rows::split_out(out, UNIT, crate::host_rows::split_from(SILU_MIN), |first, part| {
         let at = first * UNIT;
-        let run = |part: &mut [f32]| -> candle_core::Result<()> {
-            let activated = gate.narrow(0, at, part.len())?.silu()?;
-            let (guard, layout) = activated.storage_and_layout();
-            let Storage::Cpu(CpuStorage::F32(a)) = &*guard else {
-                candle_core::bail!("silu of a host tensor is not on the host")
-            };
-            for ((d, &a), &u) in part.iter_mut().zip(&a[layout.start_offset()..]).zip(&up[at..]) {
-                *d = a * u;
-            }
-            Ok(())
-        };
-        if let Err(e) = run(part) {
-            *failed.lock().unwrap() = Some(e);
+        Silu::f32_vec(&gate[at..at + part.len()], part);
+        for (d, &u) in part.iter_mut().zip(&up[at..]) {
+            *d *= u;
         }
     });
-    if let Some(e) = failed.into_inner().unwrap() {
-        return Err(e);
-    }
-    Tensor::from_vec(out, gt.shape(), gt.device()).map(Some)
 }
 
 /// The same for `tanh` and what is made of it: on Apple a vector library's, 1 ns
@@ -11675,6 +11671,88 @@ fn in_parts(
     }
 }
 
+/// `tanh` in one pass or in parts, `None` where candle's own is to be taken. Apple's
+/// vector library is quicker than `tanh_lanes`.
+fn tanh_whole(x: &Tensor) -> candle_core::Result<Option<Tensor>> {
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    return in_lanes(x, crate::tanh_lanes::tanh);
+    #[cfg(not(all(target_arch = "aarch64", not(target_vendor = "apple"))))]
+    in_parts(x, |part| part.tanh())
+}
+
+/// `each` of `tanh_lanes` over an `f32` host tensor (issue #643), in parts over the
+/// pool from `SILU_MIN` floats on; `None` for any other tensor.
+fn in_lanes(x: &Tensor, each: fn(&[f32], &mut [f32])) -> candle_core::Result<Option<Tensor>> {
+    use candle_core::{CpuStorage, Storage};
+    const UNIT: usize = 512;
+    if !x.device().is_cpu() || x.dtype() != candle_core::DType::F32 {
+        return Ok(None);
+    }
+    let x = x.contiguous()?;
+    let (guard, layout) = x.storage_and_layout();
+    let (Storage::Cpu(CpuStorage::F32(data)), Some((from, to))) = (&*guard, layout.contiguous_offsets()) else {
+        return Ok(None);
+    };
+    let data = &data[from..to];
+    let mut out = vec![0f32; data.len()];
+    let min = crate::host_rows::split_from(SILU_MIN);
+    crate::host_rows::split_out(&mut out, UNIT, min, |first, part| each(&data[first * UNIT..][..part.len()], part));
+    Tensor::from_vec(out, x.shape(), x.device()).map(Some)
+}
+
+/// `gelu(x, approximate="tanh")` of a float tensor.
+pub(crate) fn gelu_tanh(x: &Tensor) -> candle_core::Result<Tensor> {
+    // `0.5 · v · (1 + tanh(β·(v + κ·v³)))`, ATen's association exactly.
+    // `affine(mul, add)` narrows both constants to the tensor's dtype
+    // before it multiplies, so β arrives as the `float32` nearest for a
+    // `float32` tensor -- which is what upstream's `opmath_t` constant is.
+    const BETA: f64 = std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::SQRT_2 * 0.5;
+    const KAPPA: f64 = 0.044715;
+    let gelu = |x: &Tensor| {
+        let cube = x.mul(x)?.mul(x)?;
+        let inner = x.add(&cube.affine(KAPPA, 0.0)?)?.affine(BETA, 0.0)?;
+        x.affine(0.5, 0.0)?.mul(&inner.tanh()?.affine(1.0, 1.0)?)
+    };
+    match in_lanes(x, crate::tanh_lanes::gelu)? {
+        Some(out) => Ok(out),
+        None => gelu(x),
+    }
+}
+
+/// `a * b` for two `f32` host tensors of one shape, or where one of them is a single
+/// value: one rounding an element, as the kernel of `aten.mul.Tensor` does. `None` for
+/// any other pair, and where the first is strided, whose strides the result would take.
+pub(crate) fn product(a: &Tensor, b: &Tensor) -> candle_core::Result<Option<Tensor>> {
+    use candle_core::{CpuStorage, Storage};
+    const UNIT: usize = 512;
+    if !a.is_contiguous() {
+        return Ok(None);
+    }
+    let b = &b.contiguous()?;
+    let (a, b) = if a.elem_count() == 1 { (b, a) } else { (a, b) };
+    if a.dims() != b.dims() && (b.elem_count() != 1 || b.rank() > a.rank()) {
+        return Ok(None);
+    }
+    let ((ag, al), (bg, bl)) = (a.storage_and_layout(), b.storage_and_layout());
+    let (Storage::Cpu(CpuStorage::F32(ad)), Storage::Cpu(CpuStorage::F32(bd))) = (&*ag, &*bg) else {
+        return Ok(None);
+    };
+    let (Some((a0, a1)), Some((b0, b1))) = (al.contiguous_offsets(), bl.contiguous_offsets()) else {
+        return Ok(None);
+    };
+    let (x, y) = (&ad[a0..a1], &bd[b0..b1]);
+    let mut out = vec![0f32; x.len()];
+    crate::host_rows::split_out(&mut out, UNIT, crate::host_rows::split_from(SILU_MIN), |first, part| {
+        let x = &x[first * UNIT..];
+        if let [y] = y {
+            part.iter_mut().zip(x).for_each(|(out, x)| *out = x * y);
+        } else {
+            part.iter_mut().zip(x).zip(&y[first * UNIT..]).for_each(|((out, x), y)| *out = x * y);
+        }
+    });
+    Tensor::from_vec(out, a.dims(), &Device::Cpu).map(Some)
+}
+
 /// `silu(gate) * up` for two `f32` host tensors of one shape: in parts where
 /// `silu_mul_split` takes them, else the two steps whole. The same bits either
 /// way.
@@ -11697,16 +11775,10 @@ pub(crate) fn silu_mul(gt: &Tensor, ut: &Tensor) -> candle_core::Result<Tensor> 
 /// for bit. With `power` the inverse root was spelled `pow(m, -0.5)`, as Gemma
 /// does, and is taken as `pow_tensor_scalar` takes it: in `f64`, narrowed once.
 pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64, power: bool) -> candle_core::Result<Option<Tensor>> {
-    use candle_core::cpu::kernels::VecOps;
     let n = *xt.dims().last().unwrap_or(&0);
     if n == 0 || wt.dims() != [n] {
         return Ok(None);
     }
-    let tag = TorchDType::Float32;
-    let narrow = float_narrower(tag);
-    let narrow_other = scalar_operand_narrower(tag, xt.device());
-    let eps = narrow(narrow_other(eps) * narrow(1.0)) as f32;
-    let scale = (1f64 / n as f64) as f32;
     let (guard, layout) = xt.storage_and_layout();
     let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) =
         (&*guard, layout.contiguous_offsets())
@@ -11717,9 +11789,29 @@ pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64, power: bool) -> 
     let w = wt.to_vec1::<f32>()?;
     // Rows go to the pool from `ROWS_MIN` floats on (issue #572); each row's
     // steps are its own.
+    let mut out = vec![0f32; x.len()];
+    let mut roots = Vec::new();
+    rms_norm_into(x, &w, eps, power, &mut roots, &mut out);
+    Tensor::from_vec(out, xt.shape(), xt.device()).map(Some)
+}
+
+/// `rms_norm_rows` over rows as long as the weight, `out` as long as `x`.
+/// `roots` is memory for one or two floats a row and one row more.
+pub(crate) fn rms_norm_into(x: &[f32], w: &[f32], eps: f64, power: bool, roots: &mut Vec<f32>, out: &mut [f32]) {
+    use candle_core::cpu::kernels::VecOps;
+    use candle_core::op::{Sqrt, UnaryOpT};
+    let n = w.len();
+    let tag = TorchDType::Float32;
+    let narrow = float_narrower(tag);
+    let narrow_other = scalar_operand_narrower(tag, &Device::Cpu);
+    let eps = narrow(narrow_other(eps) * narrow(1.0)) as f32;
+    let scale = (1f64 / n as f64) as f32;
     let split = if x.len() >= ROWS_MIN { 0 } else { usize::MAX };
-    let mut shifted = vec![0f32; x.len() / n];
-    crate::host_rows::split_out(&mut shifted, 1, split, |first, part| {
+    let rows = x.len() / n;
+    roots.clear();
+    roots.resize(2 * rows, 0.0);
+    let (shifted, inverses) = roots.split_at_mut(rows);
+    crate::host_rows::split_out(shifted, 1, split, |first, part| {
         let mut squared = vec![0f32; n];
         for (row, shifted) in x[first * n..].chunks_exact(n).zip(part) {
             for (s, &v) in squared.iter_mut().zip(row) {
@@ -11734,24 +11826,22 @@ pub(crate) fn rms_norm_rows(xt: &Tensor, wt: &Tensor, eps: f64, power: bool) -> 
     // The square roots by candle's own `sqrt` over the column of row values,
     // as the chain takes them: on Apple that is Accelerate's `vvsqrtf`, which
     // is not `f32::sqrt` in the last bit.
-    let rows = shifted.len();
-    let inverses = if power {
-        shifted.iter().map(|&v| (v as f64).powf(-0.5) as f32).collect()
+    if power {
+        for (inverse, &v) in inverses.iter_mut().zip(shifted.iter()) {
+            *inverse = (v as f64).powf(-0.5) as f32;
+        }
     } else {
-        let mut roots = Tensor::from_vec(shifted, rows, xt.device())?.sqrt()?.to_vec1::<f32>()?;
-        roots.iter_mut().for_each(|root| *root = root.recip());
-        roots
-    };
-    let mut out = vec![0f32; x.len()];
-    crate::host_rows::split_out(&mut out, n, split, |first, part| {
+        Sqrt::f32_vec(shifted, inverses);
+        inverses.iter_mut().for_each(|root| *root = root.recip());
+    }
+    crate::host_rows::split_out(out, n, split, |first, part| {
         let rows = x[first * n..].chunks_exact(n).zip(&inverses[first..]);
         for (dst, (row, &inv)) in part.chunks_exact_mut(n).zip(rows) {
-            for ((d, &v), &g) in dst.iter_mut().zip(row).zip(&w) {
+            for ((d, &v), &g) in dst.iter_mut().zip(row).zip(w) {
                 *d = (v * inv) * g;
             }
         }
     });
-    Tensor::from_vec(out, xt.shape(), xt.device()).map(Some)
 }
 
 /// RMSNorm over the last axis as one kernel (issue #536): the six recorded
@@ -11943,7 +12033,6 @@ pub(crate) fn view_chain(
     source: &PyTensorBase,
     steps: &[crate::capture::ViewStep],
 ) -> PyResult<Option<Py<PyAny>>> {
-    use crate::capture::ViewStep;
     if crate::tensor::grad_enabled_flag() || source.tag() != TorchDType::Float32 {
         return Ok(None);
     }
@@ -11952,18 +12041,23 @@ pub(crate) fn view_chain(
         return Ok(None);
     }
     for step in steps {
-        const OP: &str = "aten.view.default (chain)";
-        let next = match step {
-            ViewStep::Transpose(a, b) => at.transpose(*a, *b).ok(),
-            // A copy where the layout gives no view, as in `view_only_fast`.
-            ViewStep::View(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::CopyInReplay).ok(),
-            ViewStep::Reshape(shape) => dense_view(OP, &at, &[], shape.clone(), Unviewable::Copy).ok(),
-            ViewStep::Contiguous => contiguous_blocked(&at).ok(),
-        };
-        let Some(next) = next else { return Ok(None) };
+        let Some(next) = view_step(&at, step) else { return Ok(None) };
         at = next;
     }
     Ok(Some(crate::tensor::promote(py, finish(py, at, TorchDType::Float32)?)?))
+}
+
+/// One step of [`view_chain`], `None` where the operator would raise.
+pub(crate) fn view_step(at: &Tensor, step: &crate::capture::ViewStep) -> Option<Tensor> {
+    use crate::capture::ViewStep;
+    const OP: &str = "aten.view.default (chain)";
+    match step {
+        ViewStep::Transpose(a, b) => at.transpose(*a, *b).ok(),
+        // A copy where the layout gives no view, as in `view_only_fast`.
+        ViewStep::View(shape) => dense_view(OP, at, &[], shape.clone(), Unviewable::CopyInReplay).ok(),
+        ViewStep::Reshape(shape) => dense_view(OP, at, &[], shape.clone(), Unviewable::Copy).ok(),
+        ViewStep::Contiguous => contiguous_blocked(at).ok(),
+    }
 }
 
 /// Attention's additive mask from the boolean one, as wide as it keeps
@@ -12103,7 +12197,6 @@ pub(crate) fn rope_rows(xt: &Tensor, ct: &Tensor, st: &Tensor) -> Result<candle_
         return Err("an operand's last dim is not unit-stride".to_owned());
     }
     let (xo, co, so) = (xl.start_offset(), cl.start_offset(), sl.start_offset());
-    let half = d / 2;
     let n: usize = dims.iter().product();
     let mut out = vec![0f32; n];
     // The furthest float each operand is read at, checked once so that no row
@@ -12118,16 +12211,25 @@ pub(crate) fn rope_rows(xt: &Tensor, ct: &Tensor, st: &Tensor) -> Result<candle_
             let row = &xd[xo + b * xs[0] + h * xs[1] + s * xs[2]..][..d];
             let c = &cd[co + b * cs[0] + h * cs[1] + s * cs[2]..][..d];
             let sn = &sd[so + b * ss[0] + h * ss[1] + s * ss[2]..][..d];
-            for i in 0..half {
-                dst[i] = row[i] * c[i] + (-row[i + half]) * sn[i];
-            }
-            for i in half..d {
-                dst[i] = row[i] * c[i] + row[i - half] * sn[i];
-            }
+            rope_row(row, c, sn, dst);
         }
     });
     drop((xg, cg, sg));
     Ok(Tensor::from_vec(out, dims.as_slice(), &Device::Cpu))
+}
+
+/// One row of `rope_f32_fused`; the four slices have one, even length.
+#[inline(always)]
+pub(crate) fn rope_row(row: &[f32], c: &[f32], sn: &[f32], dst: &mut [f32]) {
+    let d = dst.len();
+    let half = d / 2;
+    let (row, c, sn) = (&row[..d], &c[..d], &sn[..d]);
+    for i in 0..half {
+        dst[i] = row[i] * c[i] + (-row[i + half]) * sn[i];
+    }
+    for i in half..d {
+        dst[i] = row[i] * c[i] + row[i - half] * sn[i];
+    }
 }
 
 /// Whether `aten._to_copy` with these arguments hands back exactly its input:
@@ -15777,7 +15879,7 @@ fn unary_float(
             Unary::Cos => t.cos(),
             Unary::Sin => t.sin(),
             Unary::Reciprocal => t.recip(),
-            Unary::Tanh => match in_parts(&t, |part| part.tanh())? {
+            Unary::Tanh => match tanh_whole(&t)? {
                 Some(out) => Ok(out),
                 None => t.tanh(),
             },
@@ -16956,21 +17058,7 @@ fn gelu_default(
     let x = input.tensor()?.fast_to(acc).map_err(|e| candle_err(OP, e))?;
 
     let out = if use_tanh {
-        // `0.5 · v · (1 + tanh(β·(v + κ·v³)))`, ATen's association exactly.
-        // `affine(mul, add)` narrows both constants to the tensor's dtype
-        // before it multiplies, so β arrives as the `float32` nearest for a
-        // `float32` tensor -- which is what upstream's `opmath_t` constant is.
-        const BETA: f64 = std::f64::consts::FRAC_2_SQRT_PI * std::f64::consts::SQRT_2 * 0.5;
-        const KAPPA: f64 = 0.044715;
-        let gelu = |x: &Tensor| {
-            let cube = x.mul(x)?.mul(x)?;
-            let inner = x.add(&cube.affine(KAPPA, 0.0)?)?.affine(BETA, 0.0)?;
-            x.affine(0.5, 0.0)?.mul(&inner.tanh()?.affine(1.0, 1.0)?)
-        };
-        match in_parts(&x, gelu).map_err(|e| candle_err(OP, e))? {
-            Some(out) => out,
-            None => gelu(&x).map_err(|e| candle_err(OP, e))?,
-        }
+        gelu_tanh(&x).map_err(|e| candle_err(OP, e))?
     } else {
         // `(erf(v/√2) + 1) · 0.5 · v` -- candle's `gelu_erf`, `libm::erf(f)`.
         x.gelu_erf().map_err(|e| candle_err(OP, e))?
@@ -22270,6 +22358,14 @@ fn index_tensor_on_host(
     }
 
     let total: usize = broadcast.iter().product();
+    if let [(0, values, _)] = picks.as_slice() {
+        if let Some(rows) = rows_at(input.tensor()?, values) {
+            let mut shape = broadcast;
+            shape.extend_from_slice(&dims[1..]);
+            let out = Tensor::from_vec(rows, shape, &Device::Cpu).map_err(|e| candle_err(OP, e))?;
+            return finish(py, out, input.tag());
+        }
+    }
     let mut flat: Vec<i64> = Vec::with_capacity(total);
     let mut coords = vec![0usize; broadcast_rank];
     for linear in 0..total {
@@ -22343,6 +22439,34 @@ fn index_tensor_on_host(
     // 2.13.0; `tests/ops/test_unsafe_index.py`, row `index_keyword`).
     let out = with_upstream_contiguous_stride(OP, out)?;
     finish(py, out, input.tag())
+}
+
+/// The rows of a contiguous `float32` CPU tensor that `at` names, copied on every thread:
+/// Gemma 4's drafter reads 4096 rows from all over a table of 256 MB for each token it
+/// proposes, and most of that is waiting for memory. `None` for another tensor, for less
+/// than `ROWS_SPLIT_FROM` values, and for a place outside, which the caller refuses.
+fn rows_at(source: &Tensor, at: &[i64]) -> Option<Vec<f32>> {
+    const ROWS_SPLIT_FROM: usize = 1 << 14;
+    let (count, width) = (*source.dims().first()?, source.dims()[1..].iter().product::<usize>());
+    let len = at.len() * width;
+    let places = -(count as i64)..count as i64;
+    if len < ROWS_SPLIT_FROM || !matches!(source.device(), Device::Cpu) || !at.iter().all(|at| places.contains(at)) {
+        return None;
+    }
+    let (guard, layout) = source.storage_and_layout();
+    let (from, to) = layout.contiguous_offsets()?;
+    let candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)) = &*guard else { return None };
+    let data = data.get(from..to)?;
+    let mut out = Vec::with_capacity(len);
+    crate::host_rows::split_out_of(&mut out.spare_capacity_mut()[..len], width, |row, out| {
+        let start = at[row].rem_euclid(count as i64) as usize * width;
+        out.iter_mut().zip(&data[start..start + width]).for_each(|(out, &x)| {
+            out.write(x);
+        });
+    });
+    // SAFETY: `split_out_of` has handed out each of the `at.len()` rows once, and each was written whole.
+    unsafe { out.set_len(len) };
+    Some(out)
 }
 
 /// A result that is contiguous by upstream's rule (`layout::is_contiguous`:
@@ -38666,6 +38790,42 @@ impl candle_core::InplaceOp1 for AddToLength {
     }
 }
 
+/// What `kv_append_f32` puts into a cache: a tensor of its rows, or the one row
+/// of every head of a single sequence, the heads one after another.
+pub(crate) enum Rows<'a> {
+    Of(&'a PyTensorBase),
+    One(&'a [f32]),
+}
+
+enum Source<'a> {
+    Tensor(Tensor),
+    Row(&'a [f32]),
+}
+
+/// `Rows::One` at position `at` of a contiguous cache `(1, heads, room, d)`.
+struct PutRow<'a> {
+    row: &'a [f32],
+    at: usize,
+}
+
+impl candle_core::InplaceOp1 for PutRow<'_> {
+    fn name(&self) -> &'static str {
+        "torch._C shim: static cache row"
+    }
+
+    fn cpu_fwd(&self, storage: &mut candle_core::CpuStorage, layout: &candle_core::Layout) -> candle_core::Result<()> {
+        let (_, _, room, d) = layout.shape().dims4()?;
+        let candle_core::CpuStorage::F32(data) = storage else {
+            candle_core::bail!("the cache is not float32 host storage")
+        };
+        let heads = data[layout.start_offset()..].chunks_exact_mut(room * d);
+        for (head, row) in heads.zip(self.row.chunks_exact(d)) {
+            head[self.at * d..][..d].copy_from_slice(row);
+        }
+        Ok(())
+    }
+}
+
 /// A static cache's append (issue #536): `count` rows of each source go to
 /// positions `length..length + count` of dim 2 of its cache, then `length`
 /// grows by `step`. The rows are copied by `index_copy_`'s own kernel.
@@ -38678,7 +38838,7 @@ pub(crate) fn kv_append_f32(
     length: &PyTensorBase,
     step: i64,
     count: usize,
-    pairs: [(&PyTensorBase, &PyTensorBase); 2],
+    pairs: [(&PyTensorBase, Rows<'_>); 2],
 ) -> PyResult<Result<(), String>> {
     const OP: &str = "aten.index_copy_.default (fused cache append)";
     let no = |why: &str| Ok(Err(why.to_owned()));
@@ -38693,13 +38853,30 @@ pub(crate) fn kv_append_f32(
     };
     let mut writes = Vec::with_capacity(2);
     for (cache, source) in pairs {
-        let (Some(cache), Some(source)) = (dense(cache, TorchDType::Float32), dense(source, TorchDType::Float32)) else {
+        let Some(cache) = dense(cache, TorchDType::Float32) else {
             return no("a cache or its source is not float32 on the host");
         };
-        let (c, s) = (cache.dims(), source.dims());
-        if c.len() != 4 || s.len() != 4 || s != [c[0], c[1], count, c[3]] {
+        let c = cache.dims();
+        if c.len() != 4 {
             return no("a source is not that many rows of its cache");
         }
+        let source = match source {
+            Rows::Of(source) => {
+                let Some(source) = dense(source, TorchDType::Float32) else {
+                    return no("a cache or its source is not float32 on the host");
+                };
+                if source.dims() != [c[0], c[1], count, c[3]] {
+                    return no("a source is not that many rows of its cache");
+                }
+                Source::Tensor(source)
+            }
+            Rows::One(row) => {
+                if count != 1 || c[0] != 1 || row.len() != c[1] * c[3] {
+                    return no("a source is not that many rows of its cache");
+                }
+                Source::Row(row)
+            }
+        };
         if !cache.is_contiguous() {
             return no("a cache is not contiguous");
         }
@@ -38710,7 +38887,7 @@ pub(crate) fn kv_append_f32(
     if written[0] == written[1]
         || written[0] == written[2]
         || written[1] == written[2]
-        || writes.iter().any(|(_, source)| written.contains(&identity(source)))
+        || writes.iter().any(|(_, source)| matches!(source, Source::Tensor(t) if written.contains(&identity(t))))
     {
         return no("two of the operands share storage");
     }
@@ -38733,6 +38910,13 @@ pub(crate) fn kv_append_f32(
     }
     let indices: Vec<i64> = (at..at + count as i64).collect();
     for (cache, source) in &writes {
+        let source = match source {
+            Source::Tensor(source) => source,
+            Source::Row(row) => {
+                cache.inplace_op1(&PutRow { row, at: at as usize }).map_err(|e| candle_err(OP, e))?;
+                continue;
+            }
+        };
         let (guard, layout) = source.storage_and_layout();
         let candle_core::Storage::Cpu(storage) = &*guard else {
             return Err(not_implemented(format!("{OP}: a host tensor without host storage")));

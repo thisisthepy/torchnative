@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -97,17 +98,21 @@ def test_a_second_start_compiles_nothing_and_gives_the_same_tokens():
     _second_start(_llama(0))
 
 
-def test_layers_that_borrow_their_keys_make_no_graph_that_is_not_met_again():
-    """Gemma 4: a prompt that starts a cache has a mask from us, one that goes on in it transformers' own. Both
-    take one graph. With a graph for the first alone nothing was kept, and each start compiled again."""
+def _two_kinds_of_masks():
     from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
     torch.manual_seed(0)
-    model = Gemma4ForCausalLM(Gemma4TextConfig(
+    return Gemma4ForCausalLM(Gemma4TextConfig(
         vocab_size=96, vocab_size_per_layer_input=96, hidden_size=32, intermediate_size=64, num_hidden_layers=6,
         num_attention_heads=2, num_key_value_heads=1, head_dim=16, global_head_dim=16, hidden_size_per_layer_input=8,
         num_kv_shared_layers=2, sliding_window=16, layer_types=["sliding_attention", "full_attention"] * 3,
         pad_token_id=0, bos_token_id=2, eos_token_id=None)).eval()
+
+
+def test_layers_that_borrow_their_keys_make_no_graph_that_is_not_met_again():
+    """Gemma 4: a prompt that starts a cache has a mask from us, one that goes on in it transformers' own. Both
+    take one graph. With a graph for the first alone nothing was kept, and each start compiled again."""
+    model = _two_kinds_of_masks()
     _second_start(model)
     fast, background = _start(model, None)
     assert background.engine.stats["translate"] == 2, background.engine.stats  # a prompt and one token
@@ -120,6 +125,87 @@ def test_packed_weights_are_found_by_name():
     model = _llama(0)
     quantize_(model, "q4_0")
     _second_start(model)
+
+
+def test_no_module_is_looked_up_by_its_path_for_every_token():
+    """A quantised weight has a condition on its number. Read as an expression, it went from the model down to
+    the module again for each token and each weight: half of the time that a kept graph took to say yes."""
+    from torchnative.quant import quantize_
+
+    model = _llama(0)
+    quantize_(model, "q4_0")
+    with _place(model) as (_, graphs):
+        _start(model, graphs)[1].stop()
+        read, texts = kept._Reader.read, []
+        kept._Reader.read = lambda self, text: texts.append(text) or read(self, text)
+        try:
+            fast, background = _start(model, graphs)
+        finally:
+            kept._Reader.read = read
+        assert background.kept and texts
+        assert not [text for text in texts if text.count("._modules[") > 2], "a condition walks down to a module"
+        numbers = [name for graph in background.engine.kept.graphs for _, name, _ in graph.equal if name == "_handle"]
+        assert numbers, "no condition on the number of a weight: this test sees nothing"
+
+        # And it still holds the graph back.
+        layer = fast.model.layers[1].mlp.up_proj
+        seen, fits = [], kept.KeptGraph.look
+        kept.KeptGraph.look = lambda self, loc: seen.append(fits(self, loc)) or seen[-1]
+        try:
+            _ask(fast, 5)
+            assert any(type(found) is tuple for found in seen), seen
+            seen.clear()
+            number, layer._handle = layer._handle, model.model.layers[0].mlp.up_proj._handle
+            try:
+                _ask(fast, 5)
+            finally:
+                layer._handle = number
+            assert seen and all(type(found) is str for found in seen), "a graph answered for another weight"
+        finally:
+            kept.KeptGraph.look = fits
+        background.stop()
+
+
+def test_graphs_are_met_in_a_process_that_orders_a_set_another_way():
+    """transformers gives the masks as a dict made from a set of names, so their order is another one in about
+    every second process. The graphs were then read, and none of them ever ran."""
+    order = "print(*{'sliding_attention', 'full_attention'})"
+    code = ("import sys, pathlib, torch, test_kept_graphs as T; model = T._two_kinds_of_masks(); files, graphs = sys.argv[1:]; "
+            "model.config._name_or_path = files; fast, b = T._start(model, graphs); missed = b.engine.stats.get('missed', 0); "
+            "T._check(model, fast); print('RAN', b.kept, b.engine.stats.get('missed', 0) - missed, len(b.engine.entries))")
+
+    def run(seed, *args):
+        done = subprocess.run([sys.executable, *args], capture_output=True, text=True, cwd=str(_REPO_ROOT / "tests" / "export"),
+                              env={**os.environ, "PYTHONHASHSEED": str(seed), "PYTHONPATH": os.pathsep.join(sys.path[:3])})
+        assert done.returncode == 0, done.stderr[-2000:]
+        return done.stdout.strip().splitlines()[-1]
+
+    seeds = {}
+    for seed in range(20):
+        seeds.setdefault(run(seed, "-c", order), seed)
+        if len(seeds) == 2:
+            break
+    assert len(seeds) == 2, seeds
+    with tempfile.TemporaryDirectory() as folder:
+        files = pathlib.Path(folder) / "model"
+        files.mkdir()
+        (files / "model.safetensors").write_bytes(b"the weights")
+        said = [run(seed, "-c", code, str(files), str(pathlib.Path(folder) / "graphs")) for seed in seeds.values()]
+    assert said[0].startswith("RAN False 0") and said[1] == "RAN True 0 0", said
+
+
+def test_graphs_that_take_no_prompt_end_in_a_compile():
+    model = _llama(0)
+    with _place(model) as (_, graphs), _log() as said:
+        _start(model, graphs)[1].stop()
+        fits, kept.KeptGraph.fits = kept.KeptGraph.fits, lambda self, loc: None
+        try:
+            fast, background = _start(model, graphs)
+        finally:
+            kept.KeptGraph.fits = fits
+        assert not background.kept and background.engine.stats["translate"] > 0 and "takes a prompt" in said[0], said
+        _check(model, fast)
+        background.stop()
 
 
 def test_a_drafters_checks_and_windows_are_kept_too():
