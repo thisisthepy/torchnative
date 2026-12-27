@@ -136,10 +136,10 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
   this version, and 0.1.0b12 could not do it; load it with `dtype=torch.float32`. The
   packed weights are not affected.
 - The first answer after a load without kept graphs is uncompiled.
-- **MoE models do not run on MPS.** `generate()` stops with `NotImplementedError` at
-  `topk`, for any mixture-of-experts model, with `hot_experts` or without (#685). On the
-  CPU they run, also with the rarely used experts left on disk (`cold_device="disk"`).
-  Experts split between a CUDA device and the CPU were not tried.
+- **MoE models on MPS.** A small Mixtral and a small Qwen3-MoE, both with random weights,
+  do not generate there: `generate()` stops with `NotImplementedError` at `topk` (#685).
+  0.1.0b12 stops at the same place. On the CPU a small Qwen3-MoE runs, also with
+  experts left on disk. Experts split between a CUDA device and the CPU were not tried.
 - The compile path is measured on arm64 (Apple and Snapdragon). On x86 the tests
   pass; its speed was not measured for these notes.
 - The limits section 7 of [`RELEASE_0_1_0b12.md`](RELEASE_0_1_0b12.md) carries
