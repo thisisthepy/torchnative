@@ -201,7 +201,9 @@ def gemma_test_a_compiled_model_multiplies_the_blocks():
         ask = lambda m: m.generate(ids, max_new_tokens=6, do_sample=False, past_key_values=transformers.StaticCache(
             config=m.config, max_cache_len=40))
         with torch.no_grad():
+            torch._C._capture_replay_counters(True)
             assert torch.equal(ask(model), ask(plain))
+            assert torch._C._capture_replay_counters(True)["float_runs"] > 0
         assert model.torchnative_compile["engine"].stats["translate"]
 
 

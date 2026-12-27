@@ -450,7 +450,8 @@ fn interleaved_dense_rows() -> Option<usize> {
     })
 }
 
-fn prefill_dense(rows: usize, q: &QTensor) -> bool {
+/// Whether `multiply` takes the dense route for `rows` rows of an input.
+pub(crate) fn prefill_dense(rows: usize, q: &QTensor) -> bool {
     let threshold = if q.is_interleaved() { interleaved_dense_rows().unwrap_or(0) } else { prefill_rows(32) };
     threshold != 0
         && rows >= threshold
@@ -731,6 +732,11 @@ impl std::ops::Deref for Floats<'_> {
 
 /// The values of a `float32` tensor on the CPU with `len` of them.
 fn floats<'a>(op: &str, name: &str, t: &'a PyTensorBase, len: Option<usize>) -> PyResult<Floats<'a>> {
+    values(op, name, float32(op, name, t)?, len)
+}
+
+/// The `float32` tensor on the CPU that `t` is, or why it is none.
+fn float32<'a>(op: &str, name: &str, t: &'a PyTensorBase) -> PyResult<&'a candle_core::Tensor> {
     let v = t.tensor()?;
     if t.tag() != TorchDType::Float32 || !v.device().is_cpu() {
         return Err(not_implemented(format!(
@@ -739,6 +745,11 @@ fn floats<'a>(op: &str, name: &str, t: &'a PyTensorBase, len: Option<usize>) -> 
             crate::device::PyDevice::from_candle(v.device()).__str__()
         )));
     }
+    Ok(v)
+}
+
+/// `floats` of a tensor `float32` has looked at.
+fn values<'a>(op: &str, name: &str, v: &'a candle_core::Tensor, len: Option<usize>) -> PyResult<Floats<'a>> {
     if len.is_some_and(|len| len != v.elem_count()) {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
             "{op}: {name} of shape {:?} must have {} elements",
@@ -756,9 +767,19 @@ fn floats<'a>(op: &str, name: &str, t: &'a PyTensorBase, len: Option<usize>) -> 
 
 /// A recorded [`QUANTIZED_LINEAR_SRQ_OP`] node run again from its arguments.
 pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Py<PyAny>> {
+    let input: PyTensorBase = args.get_item(0)?.extract()?;
+    let rest = (1..6).map(|i| args.get_item(i)).collect::<PyResult<Vec<_>>>()?;
+    let out = srq_product(float32("torch._C._quantized_linear_srq", "the activation", &input)?, &rest)?;
+    let wrapped = PyTensorBase::new(out)?;
+    crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
+}
+
+/// The product of `_quantized_linear_srq`, `input` a `float32` tensor on the CPU and
+/// `rest` its other five arguments.
+pub(crate) fn srq_product(input: &candle_core::Tensor, rest: &[Bound<'_, PyAny>]) -> PyResult<candle_core::Tensor> {
     const OP: &str = "torch._C._quantized_linear_srq";
-    let arg = |i: usize| -> PyResult<PyTensorBase> { Ok(args.get_item(i)?.extract()?) };
-    let (input, weight) = (arg(0)?, args.get_item(1)?);
+    let arg = |i: usize| -> PyResult<PyTensorBase> { Ok(rest[i - 1].extract()?) };
+    let weight = &rest[0];
     let packed = weight.cast::<crate::packed::PackedIntegers>().ok().map(|packed| packed.get());
     let weight: Option<PyTensorBase> = if packed.is_none() { Some(weight.extract()?) } else { None };
     let q = weight.as_ref().map(|weight| weight.qtensor(OP)).transpose()?;
@@ -767,19 +788,19 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
         (None, Some(q)) => q.shape().dims2().map_err(|e| candle_err(OP, e))?,
         (None, None) => unreachable!("one of them is the weight"),
     };
-    let dims = input.tensor()?.dims().to_vec();
+    let dims = input.dims().to_vec();
     if dims.last() != Some(&in_features) {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
             "{OP}: mat1 and mat2 shapes cannot be multiplied ({dims:?} and {in_features}x{out_features})"
         )));
     }
-    let x = floats(OP, "the activation", &input, None)?;
+    let x = values(OP, "the activation", input, None)?;
     let input_scale = floats(OP, "input_scale", &arg(2)?, Some(1))?[0];
     let weight_scale = arg(3)?;
     let weight_scale = floats(OP, "weight_scale", &weight_scale, Some(out_features))?;
     let weight_scale: &[f32] = &weight_scale;
     let output_scale = floats(OP, "output_scale", &arg(4)?, Some(1))?[0];
-    let bias = args.get_item(5)?;
+    let bias = &rest[4];
     let bias: Option<PyTensorBase> = if bias.is_none() { None } else { Some(bias.extract()?) };
     let bias = bias.as_ref().map(|bias| floats(OP, "the bias", bias, Some(out_features))).transpose()?;
     let bias: Option<&[f32]> = bias.as_deref();
@@ -831,16 +852,13 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
         }
     };
     let product = product.map_err(|e| candle_err(OP, e))?;
-    let out = if finished {
-        product
-    } else {
-        let shape = product.dims().to_vec();
-        let mut out = product.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(|e| candle_err(OP, e))?;
-        out.chunks_exact_mut(out_features.max(1)).for_each(|row| finish(0, row));
-        candle_core::Tensor::from_vec(out, shape, &Device::Cpu).map_err(|e| candle_err(OP, e))?
-    };
-    let wrapped = PyTensorBase::new(out)?;
-    crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())
+    if finished {
+        return Ok(product);
+    }
+    let shape = product.dims().to_vec();
+    let mut out = product.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(|e| candle_err(OP, e))?;
+    out.chunks_exact_mut(out_features.max(1)).for_each(|row| finish(0, row));
+    candle_core::Tensor::from_vec(out, shape, &Device::Cpu).map_err(|e| candle_err(OP, e))
 }
 
 /// `_C._quantized_packed(t)` -- the bytes of a weight in the order this CPU's

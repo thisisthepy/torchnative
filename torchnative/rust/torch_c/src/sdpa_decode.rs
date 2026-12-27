@@ -87,6 +87,8 @@
 //! Below that, query heads that share a key/value head are computed together,
 //! four or two at a time, so that their keys and values are read once. Threads
 //! take tiles, or rows, as they get to them, so a fast core takes more.
+//! The one exception is `try_attend_prompt`, which the fused decoder layer calls
+//! for a long prompt on Apple: `blas_block`.
 //! One row per pass measured 2.4 to 3 times slower than the general path on
 //! prefills of 128 to 2048 rows; `tests/bench/bench_sdpa_decode.py` measures it. The reference kernel (`crate::flash`), when switched on,
 //! keeps its path.
@@ -131,6 +133,8 @@ static THREAD_MADDS: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_MADDS);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static THREADED_CALLS: AtomicU64 = AtomicU64::new(0);
 static PREFILL_TILES: AtomicU64 = AtomicU64::new(0);
+/// Calls whose products were BLAS's (`blas_block`).
+static BLAS_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Query rows from which a call is computed in row tiles (#467): below this a
 /// call is decode-shaped and takes one row per pass over the cache.
@@ -141,6 +145,12 @@ pub const PREFILL_ROWS: usize = 32;
 /// products run as independent chains; every row keeps the stated arithmetic,
 /// so the tile size decides speed only, never a bit.
 const TILE_ROWS: usize = 4;
+
+/// Query rows of one head that `blas_block` computes together. A constant, so
+/// that the blocks, and with them the bits, do not depend on the threads.
+/// Qwen3-0.6B, a prompt of 512 tokens on an M1: blocks of 64, 128 and 256 rows
+/// take 87, 90 and 100 ms on 4 threads, 230, 245 and 274 ms on one.
+const BLAS_ROWS: usize = 64;
 
 /// Output columns a tile keeps in registers across the keys (four NEON or
 /// two AVX2 registers per row).
@@ -268,7 +278,8 @@ struct Problem<'a> {
     /// `scale_and_causal_mask` applies), as the `-inf` entry a mask would add.
     causal: bool,
     /// `q_len >= PREFILL_ROWS`: units are row tiles, not rows.
-    /// Rows of a tile, `TILE_ROWS` or 2; 0 for the rows one by one.
+    /// Rows of a tile, `TILE_ROWS` or 2; 0 for the rows one by one; `BLAS_ROWS`
+    /// for `blas_block`.
     tile: usize,
     scale: f32,
     /// `rows * head_dim` floats, row `r` at `r * head_dim`.
@@ -373,13 +384,40 @@ pub fn try_attend(
     scale: f64,
     is_causal: bool,
 ) -> Option<candle_core::Result<(Tensor, Tensor)>> {
+    attend(q, k, v, mask, scale, is_causal, false)
+}
+
+/// `try_attend` for a caller that does not need a row's bits to be those of its
+/// one-row call: on Apple the products are Accelerate's, in blocks of `BLAS_ROWS`
+/// rows of one head (`blas_block`), elsewhere this is `try_attend`. Declines
+/// exactly what `try_attend` declines.
+pub fn try_attend_prompt(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    is_causal: bool,
+) -> Option<candle_core::Result<(Tensor, Tensor)>> {
+    attend(q, k, v, mask, scale, is_causal, cfg!(all(target_vendor = "apple", not(torch_c_no_accelerate))))
+}
+
+fn attend(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    is_causal: bool,
+    blas: bool,
+) -> Option<candle_core::Result<(Tensor, Tensor)>> {
     let query = query_of(q)?;
     let [b, h, l, d] = query.0;
     let (q_guard, q_layout) = q.storage_and_layout();
     let q_data = f32_slice(&q_guard, q_layout.start_offset())?;
     let mut out = vec![0f32; b * h * l * d];
     let mut lse = vec![0f32; b * h * l];
-    attend_into(q_data, query, k, v, mask, scale, is_causal, &mut out, &mut lse)?;
+    attend_into(q_data, query, k, v, mask, scale, is_causal, blas, &mut out, &mut lse)?;
     Some(
         Tensor::from_vec(out, (b, h, l, d), &Device::Cpu)
             .and_then(|out| Tensor::from_vec(lse, (b, h, l), &Device::Cpu).map(|lse| (out, lse))),
@@ -402,7 +440,7 @@ pub fn attend_row(
     let query = row_query(lse.len(), q.len() / lse.len().max(1));
     out.fill(0.0);
     lse.fill(0.0);
-    attend_into(q, query, k, v, mask, scale, is_causal, out, lse)
+    attend_into(q, query, k, v, mask, scale, is_causal, false, out, lse)
 }
 
 /// The kernel behind both: `out` holds a row of the head size for each row of
@@ -416,6 +454,7 @@ fn attend_into(
     mask: Option<&Tensor>,
     scale: f64,
     is_causal: bool,
+    blas: bool,
     out: &mut [f32],
     lse: &mut [f32],
 ) -> Option<()> {
@@ -489,8 +528,14 @@ fn attend_into(
     // (SmolLM2, 3 groups of 2048 keys on an M1: 89 microseconds on 3 threads, 124
     // in pairs of rows on 4). Where the groups are fewer it takes pairs of rows,
     // and else the rows one by one.
-    let tiles_of = |tile: usize| b * hk * (h / hk * l).div_ceil(tile);
-    let tile = if l >= PREFILL_ROWS {
+    let tiles_of = |tile: usize| match tile {
+        BLAS_ROWS => b * h * l.div_ceil(BLAS_ROWS),
+        _ => b * hk * (h / hk * l).div_ceil(tile),
+    };
+    // BLAS takes the distance between two rows, which is at least their length.
+    let tile = if blas && l >= BLAS_ROWS && [qs[2], ks[2], vs_[2]].iter().all(|&row| row >= d) {
+        BLAS_ROWS
+    } else if l >= PREFILL_ROWS {
         TILE_ROWS
     } else if h == hk || !group_tiles() {
         0
@@ -529,7 +574,9 @@ fn attend_into(
     } else {
         dispatch(&problem, 0, units);
     }
-    if tile > 0 {
+    if tile == BLAS_ROWS {
+        BLAS_CALLS.fetch_add(1, Ordering::Relaxed);
+    } else if tile > 0 {
         PREFILL_TILES.fetch_add(units as u64, Ordering::Relaxed);
     }
     Some(())
@@ -689,6 +736,10 @@ fn dot<const FMA: bool>(q: &[f32], k: &[f32]) -> f32 {
 /// Units `start..end`: rows, or row tiles on the prefill path.
 #[inline(always)]
 fn units<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
+    #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+    if p.tile == BLAS_ROWS {
+        return (start..end).for_each(|u| blas_block(p, u));
+    }
     if p.tile > 0 {
         tiles::<FMA>(p, start, end)
     } else {
@@ -898,6 +949,97 @@ fn tile<const FMA: bool, const N: usize>(p: &Problem<'_>, bk: usize, g0: usize, 
     for t in 0..n {
         unsafe { *lse.add(r0 + t) = sum[t].ln() + max[t] };
     }
+}
+
+/// Block `u` of a prompt: up to `BLAS_ROWS` query rows of one head, the scores
+/// and the weighted sums each one product of Accelerate's, which has the chip's
+/// matrix unit. What `tile` computes, but the products and the sum of the
+/// weights are added in another order, so a row is near its one-row call and
+/// not equal to it. Its bits depend on the shapes only, not on the threads.
+#[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+fn blas_block(p: &Problem<'_>, u: usize) {
+    extern "C" {
+        // The BLAS symbol, by reference and by columns, as in `quant::multiply_tiles`.
+        fn sgemm_(
+            transa: *const u8, transb: *const u8, m: *const i32, n: *const i32, k: *const i32, alpha: *const f32,
+            a: *const f32, lda: *const i32, b: *const f32, ldb: *const i32, beta: *const f32, c: *mut f32, ldc: *const i32,
+        );
+    }
+    thread_local! {
+        static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let (l, d) = (p.q_len, p.head_dim);
+    let per_head = l.div_ceil(BLAS_ROWS);
+    let (head, i0) = (u / per_head, u % per_head * BLAS_ROWS);
+    let (bi, hi) = (head / p.heads, head % p.heads);
+    let kh = hi / p.n_rep;
+    let n = BLAS_ROWS.min(l - i0);
+    let s = tile_extent(p, bi, p.kv_len, (i0..i0 + n).map(|i| (hi, i)));
+    // The slices check that what the products read is there.
+    let q = &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i0 * p.q.s2..][..(n - 1) * p.q.s2 + d];
+    let k = &p.k.data[bi * p.k.s0 + kh * p.k.s1..][..(s - 1) * p.k.s2 + d];
+    let v = &p.v.data[bi * p.v.s0 + kh * p.v.s1..][..(s - 1) * p.v.s2 + d];
+    let r0 = head * l + i0;
+    // SAFETY: rows `r0 .. r0 + n` of `out` and `lse` belong to block `u`, which only
+    // this call writes, and both outlive it (see `attend_into`).
+    let (out, lse) = unsafe {
+        (
+            std::slice::from_raw_parts_mut((p.out as *mut f32).add(r0 * d), n * d),
+            std::slice::from_raw_parts_mut((p.lse as *mut f32).add(r0), n),
+        )
+    };
+    let int = |x: usize| x as i32;
+    SCORES.with_borrow_mut(|scores| {
+        scores.resize(scores.len().max(n * s), 0.0);
+        let scores = &mut scores[..n * s];
+        // SAFETY: by columns, the keys are `d x s`, the queries `d x n` and the
+        // scores `s x n`, all inside their slices.
+        unsafe {
+            sgemm_(
+                &b'T', &b'N', &int(s), &int(n), &int(d), &p.scale,
+                k.as_ptr(), &int(p.k.s2), q.as_ptr(), &int(p.q.s2),
+                &0f32, scores.as_mut_ptr(), &int(s),
+            );
+        }
+        for (t, row) in scores.chunks_exact_mut(s).enumerate() {
+            let i = i0 + t;
+            if let Some(m) = &p.mask {
+                let base = bi * m.s[0] + hi * m.s[1] + i * m.s[2];
+                if m.s[3] == 1 {
+                    for (w, &e) in row.iter_mut().zip(&m.data[base..base + s]) {
+                        *w += e;
+                    }
+                } else {
+                    let e = m.data[base];
+                    row.iter_mut().for_each(|w| *w += e);
+                }
+            } else if p.causal {
+                row[(i + 1).min(s)..].fill(f32::NEG_INFINITY);
+            }
+            let max = row_max(row);
+            exp_shifted(row, max);
+            let mut sums = [0f32; 2 * LANES];
+            let parts = row.chunks_exact(sums.len());
+            let rest: f32 = parts.remainder().iter().sum();
+            for part in parts {
+                for (sum, w) in sums.iter_mut().zip(part) {
+                    *sum += w;
+                }
+            }
+            let sum = sums.iter().sum::<f32>() + rest;
+            row.iter_mut().for_each(|w| *w /= sum);
+            lse[t] = sum.ln() + max;
+        }
+        // SAFETY: the values are `d x s`, the weights `s x n` and the output
+        // `d x n`, all inside their slices.
+        unsafe {
+            sgemm_(
+                &b'N', &b'N', &int(d), &int(n), &int(s), &1f32,
+                v.as_ptr(), &int(p.v.s2), scores.as_ptr(), &int(s),
+                &0f32, out.as_mut_ptr(), &int(d),
+            );
+        }
+    });
 }
 
 /// The largest value, or NaN if any is.
@@ -1363,6 +1505,7 @@ fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
     d.set_item("prefill_rows", PREFILL_ROWS)?;
     d.set_item("exp", "polynomial (Cephes expf, Cody-Waite), one op sequence for vector lanes and scalar")?;
     d.set_item("tile_rows", TILE_ROWS)?;
+    d.set_item("blas_calls", BLAS_CALLS.load(Ordering::Relaxed))?;
     d.set_item("prefill_tiles", PREFILL_TILES.load(Ordering::Relaxed))?;
     Ok(d.into_any().unbind())
 }
