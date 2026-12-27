@@ -1930,7 +1930,9 @@ def _arg_extremum_cases(torch_module, c_module, torch_call, word: str) -> list[C
 
 
 def argmax_cases(torch_module, c_module, torch_call) -> list[Case]:
-    return _arg_extremum_cases(torch_module, c_module, torch_call, "argmax")
+    return _arg_extremum_cases(torch_module, c_module, torch_call, "argmax") + _vocabulary_row_cases(
+        torch_module, c_module, torch_call, "aten.argmax.default"
+    )
 
 
 def argmin_cases(torch_module, c_module, torch_call) -> list[Case]:
@@ -2306,6 +2308,18 @@ _ISIN_DTYPES = ["float64", "float32", "int64", "int32", "uint8"]
 def isin_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.isin.Tensor_Tensor"
     cases: list[Case] = []
+    for shape in ((4, 25), (100,)):
+        for invert in (False, True):
+            for ends in ([7], [98, 0, 98], [200]):
+                run = [_pair(torch_module, c_module, list(range(100)), shape, "int64"),
+                       _pair(torch_module, c_module, ends, (len(ends),), "int64")]
+                cases.append(Case(
+                    name=f"isin(the vocabulary {shape} for the end tokens {ends}, invert={invert})",
+                    op=op,
+                    run_torch=lambda run=run, i=invert: torch_call(run[0][0], run[1][0], invert=i),
+                    run_c=lambda run=run, i=invert: c_module._aten_dispatch(op, run[0][1], run[1][1], invert=i),
+                    note="what `min_new_tokens` asks (#609)",
+                ))
     cases.extend(_promotion_cases(torch_module, c_module, op, torch_call))
 
     for dtype_name in _ISIN_DTYPES:
@@ -6669,9 +6683,66 @@ def eq_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
     return cases
 
 
+def _vocabulary_row_cases(torch_module, c_module, torch_call, op) -> list[Case]:
+    """What sampling asks of one row of logits (#609): long enough for the paths that
+    a five-element case never enters, before and after top-k has made most of it equal."""
+    import random
+
+    draw = random.Random(609)
+    inf, nan = float("inf"), float("nan")
+    logits = [draw.gauss(0.0, 4.0) for _ in range(3001)]
+    kept = sorted(logits)[-20]
+    after_top_k = [v if v >= kept else -inf for v in logits]
+    after_top_k[7] = after_top_k[1500]
+    few = [float(draw.randrange(3)) for _ in range(3001)]
+    signed_zeros = [-0.0 if i % 3 else 0.0 for i in range(100)]
+    with_nan = logits[:1000] + [nan] + logits[1000:2000] + [nan]
+    rows = {"logits": logits, "after top-k": after_top_k, "three values": few,
+            "zeros of both signs": signed_zeros, "all -inf": [-inf] * 50, "NaN twice": with_nan}
+    if op == "aten.multinomial.default":
+        rows = {"after top-k": [2.0 ** v if v > -inf else 0.0 for v in after_top_k],
+                "three values": few, "all but one zero": [0.0] * 40 + [0.25] + [0.0] * 40}
+
+    def arguments(name, side):
+        flat = rows[name]
+        def tensor(values, shape, dtype="float32"):
+            return _pair(torch_module, c_module, values, shape, dtype)[side]
+        if op == "aten.sort.default":
+            return [(tensor(flat, (1, len(flat))), -1, False), (tensor(flat, (len(flat),)), -1, True)]
+        if op == "aten.argmax.default":
+            return [(tensor(flat, (1, len(flat))), -1), (tensor(flat + flat, (2, len(flat))), 1), (tensor(flat, (len(flat),)),)]
+        if op == "aten.lt.Tensor":
+            return [(tensor(flat, (1, len(flat))), tensor([v], (1, 1))) for v in (flat[3], -inf, nan)]
+        return [(tensor(flat, (1, len(flat))), v) for v in (0.1, -inf, nan)]
+
+    cases: list[Case] = []
+    for name in rows:
+        if op == "aten.multinomial.default":
+            for seed in _MULTINOMIAL_SEEDS:
+                for shape in ((1, len(rows[name])), (2, len(rows[name]))):
+                    run_torch, run_c = _seeded_multinomial(
+                        torch_module, c_module, torch_call, op, rows[name] * shape[0], shape, "float32", 1, False, seed,
+                    )
+                    cases.append(Case(name=f"multinomial(a vocabulary row, {name}, {shape}, seed={seed})",
+                                      op=op, run_torch=run_torch, run_c=run_c, note="#609"))
+            continue
+        for k in range(len(arguments(name, 0))):
+            pair = {"value_check": _pair_result_check} if op == "aten.sort.default" else {}
+            cases.append(Case(
+                name=f"{op.split('.')[1]}(a vocabulary row, {name}, {k})",
+                op=op,
+                run_torch=lambda n=name, k=k: torch_call(*arguments(n, 0)[k]),
+                run_c=lambda n=name, k=k: c_module._aten_dispatch(op, *arguments(n, 1)[k]),
+                note="#609",
+                **pair,
+            ))
+    return cases
+
+
 def lt_tensor_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.lt.Tensor"
     cases: list[Case] = []
+    cases.extend(_vocabulary_row_cases(torch_module, c_module, torch_call, op))
     cases.extend(_zero_dim_promotion_cases(torch_module, c_module, "aten.lt.Tensor", torch_call))
     cases.extend(_promotion_cases(torch_module, c_module, op, torch_call))
     cases.extend(_comparison_precision_cases(torch_module, c_module, op, torch_call))
@@ -11673,6 +11744,7 @@ def softmax_cases(torch_module, c_module, torch_call) -> list[Case]:
 def le_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.le.Scalar"
     cases: list[Case] = []
+    cases.extend(_vocabulary_row_cases(torch_module, c_module, torch_call, op))
     for dtype_name in _CMP_DTYPES:
         cases.append(
             _binary_scalar_case(
@@ -11889,6 +11961,7 @@ def _topk_multiset_check(t_res, c_res) -> tuple[bool, str]:
 def sort_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.sort.default"
     cases: list[Case] = []
+    cases.extend(_vocabulary_row_cases(torch_module, c_module, torch_call, op))
     for dtype_name in _ORDER_DTYPES:
         for descending in (False, True):
             cases.append(
@@ -12716,8 +12789,7 @@ def scatter__src_cases(torch_module, c_module, torch_call) -> list[Case]:
 # bool, and neither dtype promotes.
 
 
-def masked_scatter_cases(torch_module, c_module, torch_call) -> list[Case]:
-    op = "aten.masked_scatter.default"
+def masked_scatter_cases(torch_module, c_module, torch_call, op="aten.masked_scatter.default") -> list[Case]:
     cases: list[Case] = []
 
     def case(name, self_arg, mask_flat, mask_shape, src_arg, note, expect="match"):
@@ -12867,6 +12939,59 @@ def masked_scatter_cases(torch_module, c_module, torch_call) -> list[Case]:
                                                   source=src_c),
         )
     )
+    return cases
+
+
+def masked_scatter__cases(torch_module, c_module, torch_call) -> list[Case]:
+    """The in-place twin: the same matrix, except that a receiver cannot grow, and writes through a view."""
+    op = "aten.masked_scatter_.default"
+    cases = masked_scatter_cases(torch_module, c_module, torch_call, op)
+    grows = [c for c in cases if "broadcasts UP" in c.name]
+    assert len(grows) == 1
+    cases.remove(grows[0])
+    # The case list shares three tensors among its last cases, which an in-place call would change.
+    cases = [c for c in cases if "all by keyword" not in c.name]
+
+    def add(name, build, note, after=lambda given, got: got, expect="match", **by_name):
+        def run(side):
+            call = torch_call if side == 0 else (lambda *a, **k: c_module._aten_dispatch(op, *a, **k))
+            given, args = build(side)
+            got = call(**dict(zip(("self", "mask", "source"), args))) if by_name else call(*args)
+            return after(given, got)
+
+        cases.append(Case(name=name, op=op, run_torch=lambda: run(0), run_c=lambda: run(1), expect=expect, note=note))
+
+    def make(side, self_arg, mask_flat, mask_shape, source):
+        return (_pair(torch_module, c_module, *self_arg)[side],
+                _scatter_value_bool_pair(torch_module, c_module, mask_flat, mask_shape)[side],
+                _pair(torch_module, c_module, source, (len(source),), self_arg[2])[side])
+
+    def plain(side):
+        args = make(side, ([float(v) for v in range(6)], (2, 3), "float32"), [1, 0, 0, 0, 1, 1], (2, 3), [7.0, 8.0, 9.0])
+        return args[0], args
+
+    def through_t(side):
+        base, mask, source = make(side, ([0.0] * 6, (2, 3), "float32"), [1, 0, 1], (3, 1), [1.0, 2.0, 3.0, 4.0])
+        view = base.t() if side == 0 else c_module._aten_dispatch("aten.t.default", base)
+        return base, (view, mask, source)
+
+    def grown(side):
+        args = make(side, ([0.0] * 3, (3,), "float32"), [1] * 6, (2, 3), [float(v) for v in range(6)])
+        return args[0], args
+
+    def expanded(side):
+        base, mask, source = make(side, ([0.0] * 3, (1, 3), "float32"), [1] * 6, (2, 3), [float(v) for v in range(6)])
+        wide = base.expand(2, 3) if side == 0 else c_module._aten_dispatch("aten.expand.default", base, [2, 3])
+        return base, (wide, mask, source)
+
+    add("masked_scatter_(float32) [reads the receiver]", plain, "the receiver holds the result", lambda given, got: given)
+    add("masked_scatter_(self=/mask=/source= all by keyword)", plain, "by name", by_name=True)
+    add("base after x.t().masked_scatter_(mask (3,1), source) [reads the BASE]", through_t,
+        "the write goes through the view's layout", lambda given, got: given)
+    add("masked_scatter_(float32, a mask larger than the receiver rejected on both sides)", grown,
+        "torch refuses to expand the mask to self", expect="both_error")
+    add("masked_scatter_(float32, an expanded receiver rejected on both sides)", expanded,
+        "torch: 'more than one element of the written-to tensor refers to a single memory location'", expect="both_error")
     return cases
 
 
@@ -13349,6 +13474,7 @@ def _seeded_multinomial(torch_module, c_module, torch_call, op, flat, shape, dty
 def multinomial_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.multinomial.default"
     cases: list[Case] = []
+    cases.extend(_vocabulary_row_cases(torch_module, c_module, torch_call, op))
     # Deliberately unnormalised and deliberately not uniform: upstream
     # normalises by the row sum itself, and a uniform row would hide any
     # ordering mistake.
@@ -18135,14 +18261,13 @@ def log_softmax_cases(torch_module, c_module, torch_call) -> list[Case]:
     #     single 15.0 so the row's largest log-probability is -1.3305 and the
     #     relative error is not divided by a large number
     #
-    #     measured: all 49152 elements differ, worst |d| = 4.39e-05,
-    #               worst relative = 3.29e-05
+    #     measured: all 49152 elements differ, worst |d| = 1.53e-05,
+    #               worst relative = 1.08e-05
     #
-    # 3.29e-05 is three times `float32`'s rtol, which is the point: the
-    # default pipeline would call this a failure and it is not one. The
-    # bounds below are the measured values with roughly 2x headroom, so
-    # ordinary re-measurement noise does not move them and a real regression
-    # does.
+    # That is what upstream's own lanes round away: this side has summed in
+    # `f64` since #675. With the serial `f32` sum before it, it was 4.39e-05
+    # and 3.29e-05, and the bounds below lie between the two, so going back
+    # to it fails here.
     wide_flat = _reduced_float_probe(49152, 20260901, 8.0)
     wide_flat[17] = 15.0
     wide_t, wide_c = pair_from_flat(
@@ -18154,8 +18279,8 @@ def log_softmax_cases(torch_module, c_module, torch_call) -> list[Case]:
             op=op,
             run_torch=lambda t=wide_t: torch_call(t, -1, False),
             run_c=lambda c=wide_c: c_module._aten_dispatch(op, c, -1, False),
-            value_check=_bounded_divergence(9e-05, 7e-05),
-            note="a serial sum of 49152 terms against upstream's 4-lane one. Not a "
+            value_check=_bounded_divergence(3.5e-05, 2.5e-05),
+            note="an f64 sum of 49152 terms against upstream's 4-lane f32 one. Not a "
                  "failure and not agreement: the case holds the ceiling, so the number "
                  "docs/training/LOSS.md §5.4 wrote down is re-measured on every run",
         )
@@ -20791,6 +20916,44 @@ def floor_divide_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
             separating=(0.3, 0.7, 1.3, 0.1),
         )
     )
+    return cases
+
+
+def bincount_cases(torch_module, c_module, torch_call) -> list[Case]:
+    op = "aten.bincount.default"
+    cases: list[Case] = []
+
+    def add(name, values, shape, dtype, weights=None, minlength=0, expect=None, note=""):
+        a_t, a_c = pair_from_flat(torch_module, c_module, values, shape, dtype)
+        w_t, w_c = (None, None) if weights is None else pair_from_flat(
+            torch_module, c_module, weights[0], (len(weights[0]),), weights[1])
+        extra = {} if expect is None else {"expect": expect}
+        cases.append(Case(
+            name=f"bincount({name})", op=op,
+            run_torch=lambda: torch_call(a_t, w_t, minlength),
+            run_c=lambda: c_module._aten_dispatch(op, a_c, w_c, minlength),
+            note=note, **extra))
+
+    for dtype in ("int64", "int32", "uint8"):
+        add(f"dtype={dtype}", [1, 1, 3], (3,), dtype)
+    add("minlength above the largest", [1, 1, 3], (3,), "int64", minlength=6)
+    add("minlength below the largest", [1, 1, 3], (3,), "int64", minlength=2)
+    add("empty", [], (0,), "int64")
+    add("empty, minlength", [], (0,), "int64", minlength=3)
+    add("float32 weights", [1, 1, 3, 1], (4,), "int64", ([0.1, 0.2, 1.0, 0.7], "float32"),
+        note="summed in float32")
+    add("float64 weights", [1, 1, 3], (3,), "int64", ([0.1, 0.2, 1.0], "float64"))
+    add("int64 weights", [1, 1, 3], (3,), "int64", ([1, 2, 3], "int64"), note="answers float64")
+    add("negative [refused]", [-1, 2], (2,), "int64", expect="both_error")
+    add("2-d [refused]", [1, 2], (1, 2), "int64", expect="both_error")
+    add("float input [refused]", [1.0, 2.0], (2,), "float32", expect="both_error")
+    add("negative minlength [refused]", [1, 2], (2,), "int64", minlength=-1, expect="both_error")
+    add("weights of another length [refused]", [1, 2], (2,), "int64", ([1.0], "float32"), expect="both_error")
+    kw_t, kw_c = pair_from_flat(torch_module, c_module, [1, 1, 3], (3,), "int64")
+    cases.append(Case(
+        name="bincount(self=/weights=/minlength= all by keyword)", op=op,
+        run_torch=lambda: torch_call(self=kw_t, weights=None, minlength=5),
+        run_c=lambda: c_module._aten_dispatch(op, self=kw_c, weights=None, minlength=5)))
     return cases
 
 
@@ -28706,6 +28869,37 @@ def bitwise_xor_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
     return cases
 
 
+def rshift_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
+    """`aten.__rshift__.Scalar` -- how transformers' Gemma quantizer unpacks 4 and 2-bit weights from `uint8`."""
+    op = "aten.__rshift__.Scalar"
+    cases: list[Case] = []
+    for dtype_name in _BITWISE_INT_DTYPES:
+        values = [200, 255, 7, 0] if dtype_name == "uint8" else [100, -100, -1, 0]
+        for shift in (0, 1, 4, 7, 8, 63, 64, -1):
+            t_t, t_c = pair_from_flat(torch_module, c_module, values, (2, 2), dtype_name)
+            cases.append(
+                Case(
+                    name=f"__rshift__.Scalar(dtype={dtype_name}, other={shift})",
+                    op=op,
+                    run_torch=lambda t_t=t_t, shift=shift: torch_call(t_t, shift),
+                    run_c=lambda t_c=t_c, shift=shift: c_module._aten_dispatch(op, t_c, shift),
+                    note="keeps the dtype and the sign; too large a shift leaves 0 or -1",
+                )
+            )
+    f_t, f_c = pair_from_flat(torch_module, c_module, [1.0, 2.0], (2,), "float32")
+    cases.append(
+        Case(
+            name="__rshift__.Scalar(float32 refused by both)",
+            op=op,
+            run_torch=lambda: torch_call(f_t, 1),
+            run_c=lambda: c_module._aten_dispatch(op, f_c, 1),
+            expect="both_error",
+            note='"rshift_cpu" not implemented for \'Float\'',
+        )
+    )
+    return cases
+
+
 def erfinv_default_cases(torch_module, c_module, torch_call) -> list[Case]:
     """`aten.erfinv.default` -- `gemma3n_text`'s wall, reached through the
     VENDORED `torch/distributions/normal.py::icdf`, not through a model file.
@@ -31853,6 +32047,7 @@ CASE_BUILDERS: dict[str, Callable[[Any, Any, Callable], list[Case]]] = {
     # three bindings over bodies that already existed.
     "aten.bitwise_xor.Tensor": bitwise_xor_tensor_cases,
     "aten.bitwise_xor.Scalar": bitwise_xor_scalar_cases,
+    "aten.__rshift__.Scalar": rshift_scalar_cases,
     "aten.erfinv.default": erfinv_default_cases,
     "aten.index_add.default": index_add_default_cases,
     "aten.scatter_reduce.two": scatter_reduce_two_cases,
@@ -31990,6 +32185,7 @@ CASE_BUILDERS: dict[str, Callable[[Any, Any, Callable], list[Case]]] = {
     "aten.scatter_.src": scatter__src_cases,
     "aten.scatter_.value": scatter__value_cases,
     "aten.masked_scatter.default": masked_scatter_cases,
+    "aten.masked_scatter_.default": masked_scatter__cases,
     "aten.bucketize.Tensor": bucketize_tensor_cases,
     "aten.bucketize.Scalar": bucketize_scalar_cases,
     "aten.prod.default": prod_default_cases,
@@ -32066,6 +32262,7 @@ CASE_BUILDERS: dict[str, Callable[[Any, Any, Callable], list[Case]]] = {
     "aten.ge.Tensor": ge_tensor_cases,
     "aten.floor_divide.default": floor_divide_cases,
     "aten.floor_divide.Scalar": floor_divide_scalar_cases,
+    "aten.bincount.default": bincount_cases,
     "aten.histc.default": histc_cases,
     "aten.clamp_.default": clamp__default_cases,
     # docs/architectures/ARCH20.md -- the seven blocked architectures, and the in-place

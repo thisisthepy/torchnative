@@ -3434,6 +3434,21 @@ def main() -> None:
     if args.abi == "ft":
         ft_ident = _resolve_ft(args, target)
 
+    # Issue #21: the Qualcomm adaptor is one extension per Python version and is built into
+    # the source tree (scripts/vendor/build_qnn_adaptor.py), where `torchnative = ["**/*"]`
+    # packages whatever is there. Only the free-threaded Android wheel may carry it; left
+    # behind by such a build it would ride along in every other wheel from this checkout.
+    adaptors = sorted((SRC / "torchnative" / "_qnn").glob("PyQnnManagerAdaptor*"))
+    qnn_wheel = args.abi == "ft" and args.target == "android-arm64-v8a"
+    wanted = "PyQnnManagerAdaptor.cpython-315t-aarch64-linux-android.so"
+    if adaptors and not qnn_wheel:
+        _fail("torchnative/_qnn holds a Qualcomm adaptor that this wheel must not carry:\n"
+              + "".join(f"   {p.name}\n" for p in adaptors)
+              + "  Only --abi ft --target android-arm64-v8a ships it. Remove it and build again.")
+    if qnn_wheel and [p.name for p in adaptors] not in ([], [wanted]):
+        _fail(f"torchnative/_qnn must hold {wanted} and nothing else of that name, found "
+              f"{[p.name for p in adaptors]}")
+
     # Before anything else this target might need, including the vendored tree
     # and the host shim: a refusal is about the *machine*, and none of those
     # would change it. Answering with the reason here is what "refuses by name"

@@ -216,6 +216,36 @@ cython_debug/
 /torchnative/python/functorch/
 /torchnative/rust/vendor/probe/
 
+# The candle forks: crates.io 0.11.0 plus the tracked *.patch files beside
+# them, written by scripts/vendor/vendor_candle.sh before every build and never
+# committed (issue #498).
+/torchnative/rust/vendor/candle-core/
+/torchnative/rust/vendor/candle-metal-kernels/
+/torchnative/rust/vendor/candle-kernels/
+
+# The ExecuTorch runtime, its XNNPACK backend, their third-party trees and exir's
+# passes: fetched at their pinned commits and generated at build time by
+# scripts/vendor/fetch_upstream.py (issue #498, AGENTS.md section 15.3). Only
+# each tree's MANIFEST.tsv is tracked; it pins every file by sha256.
+/torchnative/rust/vendor/executorch/*
+!/torchnative/rust/vendor/executorch/MANIFEST.tsv
+/torchnative/rust/vendor/flatbuffers/*
+!/torchnative/rust/vendor/flatbuffers/MANIFEST.tsv
+/torchnative/rust/vendor/xnnpack/*
+!/torchnative/rust/vendor/xnnpack/MANIFEST.tsv
+/torchnative/rust/vendor/cpuinfo/*
+!/torchnative/rust/vendor/cpuinfo/MANIFEST.tsv
+/torchnative/rust/vendor/pthreadpool/*
+!/torchnative/rust/vendor/pthreadpool/MANIFEST.tsv
+/torchnative/rust/vendor/fxdiv/*
+!/torchnative/rust/vendor/fxdiv/MANIFEST.tsv
+/torchnative/rust/vendor/fp16/*
+!/torchnative/rust/vendor/fp16/MANIFEST.tsv
+/torchnative/rust/vendor/executorch_qnn/*
+!/torchnative/rust/vendor/executorch_qnn/MANIFEST.tsv
+/torchnative/python/torchnative/_vendor/executorch/*
+!/torchnative/python/torchnative/_vendor/executorch/MANIFEST.tsv
+
 # The tree used to land in /vendor. Kept ignored so a checkout made before the
 # move -- a worktree, say -- does not fill `git status` with 2286 files.
 /torchnative/rust/vendor/torch/
@@ -242,3 +272,7 @@ cython_debug/
 # temporary files: agents' scratch, gate logs, the coordinating session's
 # scripts (AGENTS.md rule 2). Delete what you put here when done.
 .scratch/
+
+# The Qualcomm back end's ahead-of-time extension (issue #21): built per Python
+# version for Android by scripts/vendor/build_qnn_adaptor.py, never committed.
+/torchnative/python/torchnative/_qnn/*.so

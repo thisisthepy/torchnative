@@ -28,7 +28,7 @@ Commands (JSON on stdout):
     file PATH             header, metadata digests, and per-tensor digests
     dequant               stdin: [{"type": NAME, "rows": R, "hex": BLOB}, ...]
                           stdout: [{"f32_hex": ...} | {"error": ...}, ...]
-    tiny PATH             write a one-layer Qwen3 GGUF with gguf's GGUFWriter
+    tiny PATH [TYPE]      write a one-layer Qwen3 GGUF with gguf's GGUFWriter (TYPE of ffn_down: BF16)
 """
 
 import hashlib
@@ -175,7 +175,7 @@ def _finite_random_blocks(rng, qtype, rows, cols, f16_offsets):
     return blob.reshape(rows, -1)
 
 
-def cmd_tiny(path):
+def cmd_tiny(path, down="BF16"):
     """Write a one-layer Qwen3 GGUF with **llama.cpp's own writer** (`GGUFWriter`).
 
     Small enough to load anywhere, and written by the reference package rather
@@ -233,7 +233,7 @@ def cmd_tiny(path):
     w.add_tensor("blk.0.ffn_norm.weight", norm(hidden))
     q("blk.0.ffn_gate.weight", weight(ffn, hidden), T.Q4_1)
     q("blk.0.ffn_up.weight", weight(ffn, hidden), T.Q5_0)
-    q("blk.0.ffn_down.weight", weight(hidden, ffn), T.BF16)
+    q("blk.0.ffn_down.weight", weight(hidden, ffn), T[down])
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
@@ -307,7 +307,7 @@ def main(argv):
     if cmd == "table":
         result = cmd_table()
     elif cmd == "tiny":
-        result = cmd_tiny(argv[2])
+        result = cmd_tiny(*argv[2:])
     elif cmd == "tiny_llama":
         result = cmd_tiny_llama(argv[2])
     elif cmd == "file":

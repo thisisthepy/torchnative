@@ -839,6 +839,30 @@ pub fn exponential_serial(gen: &mut CpuGenerator, size: usize, lambda: f64) -> V
         .collect()
 }
 
+/// The first largest of `p / q` over a row, `q` drawn as `exponential_serial` does and
+/// narrowed to `f32`: `multinomial` for one sample.
+///
+/// Every element draws, so that the stream goes on as upstream's. The logarithm is
+/// skipped where it cannot matter: zero over anything but a zero draw is zero, and after
+/// top-k nearly all of the row is zero. Zero over a zero draw is NaN, which is largest.
+pub fn pick_one(gen: &mut CpuGenerator, row: &[f32]) -> usize {
+    let (mut best, mut at, mut nan) = (f32::NEG_INFINITY, 0, None);
+    for (i, &p) in row.iter().enumerate() {
+        let val = uniform_real_f64(gen.random64(), 0.0, 1.0);
+        // -ln(1 - val) is at least val, so p / val is a bound; the margin is for `f32`.
+        if f64::from(p) < f64::from(best) * val * (1.0 - 1e-6) {
+            continue;
+        }
+        let ratio = if p == 0.0 && val != 0.0 { 0.0 } else { p / (-((-val).ln_1p())) as f32 };
+        if ratio.is_nan() {
+            nan.get_or_insert(i);
+        } else if ratio > best {
+            (best, at) = (ratio, i);
+        }
+    }
+    nan.unwrap_or(at)
+}
+
 // ---------------------------------------------------------------------------
 // Seeding, as `torch.default_generator` sees it
 // ---------------------------------------------------------------------------

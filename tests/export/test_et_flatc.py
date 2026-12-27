@@ -412,6 +412,75 @@ def test_malformed_input_raises_the_named_error_and_does_not_abort():
     print(f"ok   et_flatc: {len(report)} malformed inputs raise EtFlatcError in a child that exits 0")
 
 
+_BACK = r"""
+import json, sys
+import torch
+assert hasattr(torch._C, "_aten_implemented"), torch.__file__
+to_binary, to_json = torch._C._et_flatc_json_to_binary, torch._C._et_flatc_binary_to_json
+SCHEMA = 'namespace tn_test;\nenum Mode : byte { Off = 0, Burst = 1 }\ntable Inner { n:uint = 4; name:string; }\n' \
+         'table T { a:int; b:[ubyte]; mode:Mode = Off; inner:Inner; flag:bool = false; }\nroot_type T;\n'
+out = {}
+data = to_binary(SCHEMA, '{"a": 7, "b": [1, 2, 3], "mode": "Burst", "inner": {"name": "x"}}', "t.fbs", "t.json")
+text = to_json(SCHEMA, data, "t.fbs")
+out["text_type"] = type(text).__name__
+out["value"] = json.loads(text)
+out["again"] = bytes(to_binary(SCHEMA, text, "t.fbs", "t.json")) == bytes(data)
+cases = {
+    "truncated": (SCHEMA, bytes(data)[: len(data) // 2]),
+    "empty": (SCHEMA, b""),
+    "garbage": (SCHEMA, bytes(range(256)) * 2),
+    "offset_out_of_bounds": (SCHEMA, (10 ** 6).to_bytes(4, "little") + bytes(60)),
+    "no_root_type": ('table T { a:int; }\n', bytes(data)),
+    "garbage_schema": ('table { ;;; root_type', bytes(data)),
+}
+for label, (schema, blob) in cases.items():
+    try:
+        to_json(schema, blob, "t.fbs")
+        out[label] = {"raised": None}
+    except Exception as exc:
+        out[label] = {"raised": type(exc).__name__, "message": str(exc)[:400]}
+out["after"] = json.loads(to_json(SCHEMA, data, "t.fbs"))["a"]
+print("ET_CHILD_JSON " + json.dumps(out))
+"""
+
+
+def test_binary_to_json_is_flatcs_strict_json_with_defaults_and_refuses_what_is_not_a_buffer():
+    """Issue #21: the Qualcomm back end reads its compile options back from the
+    flatbuffer (`flatbuffer_to_option`), which upstream does with
+    `flatc --json --defaults-json --strict-json --raw-binary`. Strict JSON: quoted
+    names, enums by name. Defaults: `flag` and `inner.n`, which the input left
+    out, are in the text. A buffer that is not one of the schema's root type is
+    an EtFlatcError in a child that exits 0, never a read out of bounds.
+
+    Nullification: without `opts.output_default_scalars_in_json` the value lacks
+    `flag` and `n`; without the `flatbuffers::Verify` call the truncated and
+    out-of-bounds rows crash the child or return text."""
+    torch, why = _binding()
+    if torch is None:
+        _skip.skip(why)
+        return
+    assert hasattr(torch._C, "_et_flatc_binary_to_json"), "this build has json_to_binary and no binary_to_json"
+    work = _scratch()
+    try:
+        rc, report, stderr = _child(_BACK, cwd=work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if rc < 0:
+        raise AssertionError(f"the interpreter was killed by signal {-rc}; stderr tail:\n"
+                             + "\n".join(stderr.splitlines()[-15:]))
+    assert rc == 0 and report is not None, f"child exited {rc} without a report:\n" + "\n".join(stderr.splitlines()[-15:])
+    assert report.pop("text_type") == "str"
+    assert report.pop("value") == {"a": 7, "b": [1, 2, 3], "mode": "Burst", "inner": {"n": 4, "name": "x"},
+                                   "flag": False}
+    assert report.pop("again") is True, "the JSON did not serialise back to the same bytes"
+    assert report.pop("after") == 7, "a valid conversion failed after the errors"
+    for label, r in sorted(report.items()):
+        assert r["raised"] == "EtFlatcError", f"{label}: raised {r['raised']}: {r.get('message')}"
+    assert "not a valid buffer" in report["truncated"]["message"], report["truncated"]["message"]
+    assert "no root type" in report["no_root_type"]["message"], report["no_root_type"]["message"]
+    print(f"ok   et_flatc: binary to JSON round-trips with defaults, and {len(report)} non-buffers raise EtFlatcError")
+
+
 def test_the_measured_truncated_message_is_flatcs():
     """The truncation case flatc 24.3.25 was measured on (issue #357): the
     XNNPACK schema's root table, JSON cut after its opening bracket."""

@@ -35,7 +35,7 @@
 //! `less` is the strict-weak "comes before" comparator. Positions are slice
 //! indices; differences are `isize` where the C++ uses a signed distance.
 
-type Cmp<'a, T> = &'a mut dyn FnMut(&T, &T) -> bool;
+// `C` is the comparator's own type, so that it is compiled into the algorithm.
 
 const ISORT_MAX: isize = 32;
 
@@ -44,13 +44,13 @@ const ISORT_MAX: isize = 32;
 const MEDIAN_OF_MEDIANS: bool = true;
 
 /// `_Push_heap_by_index(first, hole, top, val)`
-fn push_heap_by_index<T: Copy>(
+fn push_heap_by_index<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     first: usize,
     mut hole: isize,
     top: isize,
     val: T,
-    cmp: Cmp<T>,
+    cmp: &mut C,
 ) {
     let mut idx = (hole - 1) >> 1;
     while top < hole && cmp(&v[first + idx as usize], &val) {
@@ -62,13 +62,13 @@ fn push_heap_by_index<T: Copy>(
 }
 
 /// `_Pop_heap_hole_by_index(first, hole, bottom, val)`
-fn pop_heap_hole_by_index<T: Copy>(
+fn pop_heap_hole_by_index<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     first: usize,
     mut hole: isize,
     bottom: isize,
     val: T,
-    cmp: Cmp<T>,
+    cmp: &mut C,
 ) {
     let top = hole;
     let mut idx = hole;
@@ -89,20 +89,20 @@ fn pop_heap_hole_by_index<T: Copy>(
 }
 
 /// `_Pop_heap_hole_unchecked(first, last, dest, val)`
-fn pop_heap_hole_unchecked<T: Copy>(
+fn pop_heap_hole_unchecked<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     first: usize,
     last: usize,
     dest: usize,
     val: T,
-    cmp: Cmp<T>,
+    cmp: &mut C,
 ) {
     v[dest] = v[first];
     pop_heap_hole_by_index(v, first, 0, (last - first) as isize, val, cmp);
 }
 
 /// `_Pop_heap_unchecked(first, last)`
-fn pop_heap<T: Copy>(v: &mut [T], first: usize, mut last: usize, cmp: Cmp<T>) {
+fn pop_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, mut last: usize, cmp: &mut C) {
     if last - first >= 2 {
         last -= 1;
         let val = v[last];
@@ -111,7 +111,7 @@ fn pop_heap<T: Copy>(v: &mut [T], first: usize, mut last: usize, cmp: Cmp<T>) {
 }
 
 /// `_Make_heap_unchecked(first, last)`
-fn make_heap<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) {
+fn make_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, cmp: &mut C) {
     let bottom = (last - first) as isize;
     let mut hole = bottom >> 1;
     while hole > 0 {
@@ -122,7 +122,7 @@ fn make_heap<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) {
 }
 
 /// `_Sort_heap_unchecked(first, last)`
-fn sort_heap<T: Copy>(v: &mut [T], first: usize, mut last: usize, cmp: Cmp<T>) {
+fn sort_heap<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, mut last: usize, cmp: &mut C) {
     while last - first >= 2 {
         pop_heap(v, first, last, cmp);
         last -= 1;
@@ -130,7 +130,7 @@ fn sort_heap<T: Copy>(v: &mut [T], first: usize, mut last: usize, cmp: Cmp<T>) {
 }
 
 /// `_Insertion_sort_unchecked(first, last)`
-fn insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) {
+fn insertion_sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, last: usize, cmp: &mut C) {
     if first == last {
         return;
     }
@@ -158,7 +158,7 @@ fn insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, cmp: Cmp<T>) 
 }
 
 /// `_Med3_unchecked(first, mid, last)`
-fn med3<T: Copy>(v: &mut [T], first: usize, mid: usize, last: usize, cmp: Cmp<T>) {
+fn med3<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, mid: usize, last: usize, cmp: &mut C) {
     if cmp(&v[mid], &v[first]) {
         v.swap(mid, first);
     }
@@ -171,7 +171,7 @@ fn med3<T: Copy>(v: &mut [T], first: usize, mid: usize, last: usize, cmp: Cmp<T>
 }
 
 /// `_Guess_median_unchecked(first, mid, last)`; `last` is the last element.
-fn guess_median<T: Copy>(v: &mut [T], first: usize, mid: usize, last: usize, cmp: Cmp<T>) {
+fn guess_median<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, mid: usize, last: usize, cmp: &mut C) {
     let count = last - first;
     if 40 < count {
         let step = (count + 1) >> 3;
@@ -187,12 +187,12 @@ fn guess_median<T: Copy>(v: &mut [T], first: usize, mid: usize, last: usize, cmp
 
 /// `_Partition_by_pivot_unchecked(first, pfirst, last)`: returns the range of
 /// elements equal to the pivot.
-fn partition_by_pivot<T: Copy>(
+fn partition_by_pivot<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     first: usize,
     mut pfirst: usize,
     last: usize,
-    cmp: Cmp<T>,
+    cmp: &mut C,
 ) -> (usize, usize) {
     let mut plast = pfirst + 1;
     while first < pfirst && !cmp(&v[pfirst - 1], &v[pfirst]) && !cmp(&v[pfirst], &v[pfirst - 1]) {
@@ -261,11 +261,11 @@ fn partition_by_pivot<T: Copy>(
 }
 
 /// `_Partition_by_median_guess_unchecked(first, last)`
-fn partition_by_median_guess<T: Copy>(
+fn partition_by_median_guess<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     first: usize,
     last: usize,
-    cmp: Cmp<T>,
+    cmp: &mut C,
 ) -> (usize, usize) {
     let mid = first + ((last - first) >> 1);
     guess_median(v, first, mid, last - 1, cmp);
@@ -273,7 +273,7 @@ fn partition_by_median_guess<T: Copy>(
 }
 
 /// `_Sort_unchecked(first, last, ideal)`
-fn sort_unchecked<T: Copy>(v: &mut [T], mut first: usize, mut last: usize, mut ideal: isize, cmp: Cmp<T>) {
+fn sort_unchecked<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], mut first: usize, mut last: usize, mut ideal: isize, cmp: &mut C) {
     loop {
         if (last - first) as isize <= ISORT_MAX {
             insertion_sort(v, first, last, cmp);
@@ -297,7 +297,7 @@ fn sort_unchecked<T: Copy>(v: &mut [T], mut first: usize, mut last: usize, mut i
 }
 
 /// `_Swap_med5_unchecked(first, dest)`
-fn swap_med5<T: Copy>(v: &mut [T], first: usize, dest: usize, cmp: Cmp<T>) {
+fn swap_med5<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], first: usize, dest: usize, cmp: &mut C) {
     let mut guess = first + 1;
     let third = guess + 1;
     med3(v, first, guess, third, cmp);
@@ -323,12 +323,12 @@ fn swap_med5<T: Copy>(v: &mut [T], first: usize, dest: usize, cmp: Cmp<T>) {
 }
 
 /// `_Nth_element_median_of_medians(first, nth, last)`
-fn nth_element_median_of_medians<T: Copy>(
+fn nth_element_median_of_medians<T: Copy, C: FnMut(&T, &T) -> bool>(
     v: &mut [T],
     mut first: usize,
     nth: usize,
     mut last: usize,
-    cmp: Cmp<T>,
+    cmp: &mut C,
 ) {
     loop {
         let length = (last - first) as isize;
@@ -367,13 +367,13 @@ fn nth_element_median_of_medians<T: Copy>(
 }
 
 /// `std::sort(v.begin(), v.end(), less)`.
-pub fn sort<T: Copy>(v: &mut [T], less: &mut dyn FnMut(&T, &T) -> bool) {
+pub fn sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], less: &mut C) {
     let n = v.len();
     sort_unchecked(v, 0, n, n as isize, less);
 }
 
 /// `std::partial_sort(v.begin(), v.begin() + middle, v.end(), less)`.
-pub fn partial_sort<T: Copy>(v: &mut [T], middle: usize, less: &mut dyn FnMut(&T, &T) -> bool) {
+pub fn partial_sort<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], middle: usize, less: &mut C) {
     let n = v.len();
     if middle == 0 {
         return;
@@ -390,7 +390,7 @@ pub fn partial_sort<T: Copy>(v: &mut [T], middle: usize, less: &mut dyn FnMut(&T
 
 /// `std::nth_element(v.begin(), v.begin() + nth, v.end(), less)`
 /// (`_Nth_element_unchecked`).
-pub fn nth_element<T: Copy>(v: &mut [T], nth: usize, less: &mut dyn FnMut(&T, &T) -> bool) {
+pub fn nth_element<T: Copy, C: FnMut(&T, &T) -> bool>(v: &mut [T], nth: usize, less: &mut C) {
     let (mut first, mut last) = (0usize, v.len());
     if nth == last {
         return;

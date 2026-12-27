@@ -1,5 +1,15 @@
 # `torch.compile` and abi3: the fork, and which way to take it
 
+> **Status, 2026-12-13 (#505).** This document is the analysis that led to refusing the frame hook,
+> and that refusal stands: `torch._C._dynamo.eval_frame.set_eval_frame` still refuses a callback by
+> name. What changed since is the owner's direction of 2026-11-08, that `torch.compile` be made to
+> work without the hook. `torch.compile` is now answered by `torchnative.compile.torch_compile`,
+> the hook-free engine of #211: a module comes back as upstream's `OptimizedModule`, the back end
+> left unsaid is the engine's own, `fullgraph=True` raises upstream's `Unsupported` on a graph
+> break, and `backend="inductor"`, `mode=`, `options=`, `name=`, `recompile_limit=`, `isolate_recompiles=True` and `shapes_spec=` refuse by name. The
+> vendored `torch/__init__.py` is not edited; the name is answered by a property on the module's
+> class (`bootstrap.py::_install_torch_compile`). Sections 2 and 7 below describe the state before.
+
 **The conflict is real for this build, but it is not the conflict that was
 recorded.** What abi3 forbids is not "Dynamo"; it is one thing inside Dynamo,
 CPython's PEP 523 frame-evaluation hook. Everything else `torch.compile` needs,

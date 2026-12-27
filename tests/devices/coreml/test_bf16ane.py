@@ -1302,6 +1302,12 @@ def test_a_second_forward_at_another_shape_also_survives_and_is_not_stale():
     assert naive["repeat_is_stable"] == 0.0, naive
 
 
+#: How far apart 16-bit forwards of SmolLM2-135M are from one another on the
+#: worst-case input `[1, 2, 3, 4, 5]`, as a fraction of their distance from
+#: float32 (issue #515: 9.66 to 10.28 measured, 6.5%).
+_SIXTEEN_BIT_SPREAD = 0.10
+
+
 def test_the_executed_logits_agree_at_float16_and_are_not_asserted_at_float32():
     """The honest grade for what just ran.
 
@@ -1324,7 +1330,24 @@ def test_the_executed_logits_agree_at_float16_and_are_not_asserted_at_float32():
     7910), so a fixed 5% bar graded the lowered model against a reference
     that is itself further from the truth. Both are now graded against the
     float32 forward, and the lowered model may be no further from it than
-    the bfloat16 checkpoint is (measured 2026-10-26: 9.23 against 9.66).
+    the bfloat16 checkpoint is, within the spread 16-bit forwards have among
+    themselves on this input.
+
+    **Why "within the spread" (issue #515).** The bar was `err_vs_f32 <=
+    bf16_err_vs_f32` with no margin, and the right-hand side is this shim's
+    own bfloat16 forward, which is not a fixed number: it read 10.2835 when
+    this test was merged (a09e0c91, lowered 10.2210, a pass by 0.06) and
+    10.0989 once aarch64 took the skinny matmul kernel (#464,
+    `TORCHNATIVE_SKINNY_GEMM=0` still reads 10.2836), while the lowered model
+    did not move (10.2239). A more accurate bfloat16 kernel turned the test
+    red on an Apple M1 with nothing wrong. Measured 2026-12-13 on this input,
+    maximum distance from the float32 logits (scale 27.25): upstream torch
+    2.13 bfloat16 9.6592, shim bfloat16 10.0989 or 10.2836 by kernel, the
+    float16 ANE programs 10.2239. Four 16-bit forwards span 6.5%, so the
+    margin is `_SIXTEEN_BIT_SPREAD` = 10%. A wrong answer is not near it: a
+    lowered model that lost a layer is as far away as the logits are large
+    (scale 27 against 10), and the text prompt's argmax is asserted exactly
+    in the tests above.
     """
     r = _naive_or_skip()
     if r is None:
@@ -1332,7 +1355,10 @@ def test_the_executed_logits_agree_at_float16_and_are_not_asserted_at_float32():
     naive = r["naive"]
     assert naive["scale"] > 1.0, naive
     assert naive["bf16_err_vs_f32"] > 0.0, naive
-    assert naive["err_vs_f32"] <= naive["bf16_err_vs_f32"], naive
+    assert naive["err_vs_f32"] <= naive["bf16_err_vs_f32"] * (1.0 + _SIXTEEN_BIT_SPREAD), naive
+    # The margin must not be what lets a broken model through: an error the
+    # size of the logits themselves is wrong whatever bfloat16 does.
+    assert naive["err_vs_f32"] < 0.5 * naive["scale"], naive
     assert naive["max_abs_logit_diff"] > 0.0, naive
 
 

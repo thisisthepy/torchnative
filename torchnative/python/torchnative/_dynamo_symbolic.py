@@ -440,7 +440,8 @@ for _n in (
     "type_as", "square", "mish", "hardtanh", "leaky_relu", "elu", "softplus", "isnan",
     "isinf", "isposinf", "isneginf", "logical_not_", "float_power", "atan2", "addcmul", "addcdiv", "lerp",
     "nan_to_num", "dropout", "_conj", "resolve_conj", "resolve_neg", "positive",
-    "masked_scatter", "sigmoid_", "tanh_", "relu_", "silu_", "erf_",
+    "masked_scatter", "masked_scatter_", "sigmoid_", "tanh_", "relu_", "silu_", "erf_",
+    "__rshift__", "round", "floor", "ceil",
 ):
     _RULES[_n] = _elementwise
 
@@ -531,6 +532,18 @@ def _r_matmul(func, args, kwargs, out):
 def _r_linear(func, args, kwargs, out):
     a, w = sizes_of(args[0]), sizes_of(args[1])
     return [tuple(a[:-1]) + ((w[0],) if len(w) == 2 else ())]
+
+
+@rule("torchnative.quantized_linear")
+@rule("torchnative.quantized_linear_srq")
+def _r_quantized_linear(func, args, kwargs, out):
+    # The weight is not an argument (`quant/__init__.py`): the width is the kernel's.
+    return [tuple(sizes_of(args[0])[:-1]) + (out.shape[-1],)]
+
+
+@rule("torchnative.quantized_embedding")
+def _r_quantized_embedding(func, args, kwargs, out):
+    return [tuple(sizes_of(args[0])) + (out.shape[-1],)]
 
 
 @rule("embedding")
@@ -1079,7 +1092,11 @@ def _attach(out, specs, func):
             offset = _base("storage_offset")(o)
         else:
             strides = tuple(_plain(x) for x in strides)
-            if tuple(_concrete(x) for x in strides) != hst and _numel(hs) > 1:
+            # The stride of a dimension of size 1 says nothing, and rule and kernel may differ there:
+            # the one key/value head of a model, repeated for its query heads.
+            if _numel(hs) > 1 and any(
+                _concrete(x) != h for x, h, size in zip(strides, hst, hs) if size != 1
+            ):
                 # The kernel laid the view out differently (it copied); describe its layout.
                 strides = _like_strides(sizes, hst, hs)
                 offset = _base("storage_offset")(o)
@@ -1171,7 +1188,11 @@ def _install_dispatch(fake_tensor_mod):
                 if m is not None:
                     hidden.append((a, m))
         try:
-            out = run_kernel(self, func, types, hargs, hkw)
+            # Through the fake-tensor cache (issue #443): with the symbols hidden this is
+            # a call on concrete metadata like any other, and exir's passes repeat it for
+            # every node of every delegate. A miss comes back to `_dispatch_impl` without
+            # symbols and runs the kernel.
+            out = orig_cached(self, func, types, hargs, hkw)
         finally:
             for a, m in hidden:
                 a.__dict__["_tn_sym"] = m

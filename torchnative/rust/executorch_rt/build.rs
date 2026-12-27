@@ -298,6 +298,7 @@ fn target_rules(target: &str) -> TargetRules {
             link_library: |lib| match lib {
                 "log" => Some("dylib=log"),
                 "m" => Some("dylib=m"),
+                "dl" => Some("dylib=dl"),
                 // bionic's libc holds pthreads; there is no libpthread.
                 "pthread" => Some(""),
                 _ => None,
@@ -335,6 +336,10 @@ const BUILD_GROUPS_SCHEMA: &str = "torchnative-build-groups/1";
 
 /// The ExecuTorch tree: its groups share inline code with the runtime core.
 const ET_TREE: &str = "executorch";
+
+/// The Qualcomm back end's tree (the `qnn` feature, issue #21): ExecuTorch
+/// sources too, compiled with the runtime core's configuration.
+const QNN_TREE: &str = "executorch_qnn";
 
 /// Trees whose groups are compiled as upstream's Release build records them.
 const THIRD_PARTY_TREES: &[&str] = &["xnnpack", "cpuinfo", "pthreadpool"];
@@ -519,7 +524,7 @@ fn main() {
     let et_tree = read_tree(&vendor, ET_TREE, &target);
     let mut group_counts: Vec<(String, String, usize)> = Vec::new();
     for group in &et_tree.groups {
-        let objects = compile_et_group(&core, &et_tree, group);
+        let objects = compile_et_group(&core, &et_tree, group, &[]);
         group_counts.push((et_tree.name.clone(), group.name.clone(), objects.len()));
         whole_objects.extend(objects);
     }
@@ -554,6 +559,49 @@ fn main() {
 
     let mut delegate_objects: Vec<PathBuf> = Vec::new();
     let mut link_libraries: Vec<(String, String)> = Vec::new();
+
+    // ------------------------------------- the Qualcomm back end (issue #21)
+
+    println!("cargo::rerun-if-env-changed=TORCHNATIVE_QNN_HEADERS");
+    let qnn = std::env::var_os("CARGO_FEATURE_QNN").is_some();
+    println!("cargo::rustc-env=TN_ET_QNN={}", u8::from(qnn));
+    if qnn {
+        if target != "aarch64-linux-android" {
+            panic!(
+                "executorch_rt: the `qnn` feature is for aarch64-linux-android only (issue #21); \
+                 this build is for {target}"
+            );
+        }
+        println!("cargo::rerun-if-changed={}", vendor.join(QNN_TREE).join("MANIFEST.tsv").display());
+        println!("cargo::rerun-if-changed={}", vendor.join(QNN_TREE).join("BUILD_GROUPS.json").display());
+        const HOW: &str = "`python scripts/vendor/fetch_upstream.py --only qnn` fetches the headers and \
+                           prints their directory; set TORCHNATIVE_QNN_HEADERS to it";
+        let headers = match std::env::var_os("TORCHNATIVE_QNN_HEADERS") {
+            Some(dir) => PathBuf::from(dir).join("include/QNN"),
+            None => panic!(
+                "executorch_rt: the `qnn` feature needs the Qualcomm AI Runtime headers and \
+                 TORCHNATIVE_QNN_HEADERS is not set. {HOW}."
+            ),
+        };
+        if !headers.join("QnnInterface.h").is_file() {
+            panic!("executorch_rt: {} has no QnnInterface.h. {HOW}.", headers.display());
+        }
+        let qnn_tree = read_tree(&vendor, QNN_TREE, &target);
+        let group = qnn_tree.group("qnn_backend");
+        if !group.files.iter().any(|f| f.file_name().is_some_and(|n| n == "QnnExecuTorchBackend.cpp")) {
+            panic!(
+                "executorch_rt: group `qnn_backend` of {} does not list QnnExecuTorchBackend.cpp, the \
+                 file whose static initializer registers the backend",
+                qnn_tree.json.display()
+            );
+        }
+        let objects = compile_et_group(&core, &qnn_tree, group, &[headers]);
+        group_counts.push((qnn_tree.name.clone(), group.name.clone(), objects.len()));
+        whole_objects.extend(objects);
+        for lib in &qnn_tree.link_libraries {
+            link_libraries.push((qnn_tree.name.clone(), lib.clone()));
+        }
+    }
 
     // ------------------------------------------- the flatbuffers parser (R4)
 
@@ -1141,10 +1189,10 @@ fn read_group(raw: &json::Value, dir: &Path, tree: &str, target: &str, at: &str)
             // build has is the one it applies to the whole ExecuTorch tree.
             "link" => {
                 let link = value.string(&ctx);
-                if tree != ET_TREE || !link.starts_with("whole-archive") {
+                if (tree != ET_TREE && tree != QNN_TREE) || !link.starts_with("whole-archive") {
                     panic!(
                         "executorch_rt: {ctx} is {link:?}; the only link rule this build understands \
-                         is `whole-archive` on a group of the `{ET_TREE}` tree"
+                         is `whole-archive` on a group of the `{ET_TREE}` or `{QNN_TREE}` tree"
                     );
                 }
             }
@@ -1211,6 +1259,8 @@ fn check_flag(flag: &str, ctx: &str) {
         "-fPIC",
         "-fno-math-errno",
         "-fvisibility=hidden",
+        // The Qualcomm back end uses dynamic_cast; it follows the core's -fno-rtti.
+        "-frtti",
         "-pthread",
         "-mmark-bti-property",
     ];
@@ -1331,7 +1381,9 @@ fn compile_third_party_group(tree: &Tree, group: &Group) -> Vec<PathBuf> {
 /// A group of the ExecuTorch tree (the XNNPACK backend runtime, the
 /// threadpool): the core's configuration, plus the group's own flags,
 /// definitions and include directories.
-fn compile_et_group(core: &CoreConfig, tree: &Tree, group: &Group) -> Vec<PathBuf> {
+/// `outside` are include directories that are not part of any vendored tree
+/// (the Qualcomm SDK's headers, which live in the build cache).
+fn compile_et_group(core: &CoreConfig, tree: &Tree, group: &Group, outside: &[PathBuf]) -> Vec<PathBuf> {
     let at = format!("{}: group `{}`", tree.json.display(), group.name);
     for file in &group.files {
         if lang_of(file, &at) != Lang::Cxx {
@@ -1389,6 +1441,9 @@ fn compile_et_group(core: &CoreConfig, tree: &Tree, group: &Group) -> Vec<PathBu
         }
     }
     for dir in &group.include_dirs {
+        build.include(dir);
+    }
+    for dir in outside {
         build.include(dir);
     }
     for file in &group.files {

@@ -358,12 +358,56 @@ GPU 가 이기기 시작하는 것은 **n≈1024** 이고, 이겨도 **최대 2 
 
 ## Competitors (D11, #283)
 
-상태: 하니스는 구현했고(`tests/bench/bench_competitors.py`), 아직 측정하지 않았다(planned, #283). 결과 파일 `tests/bench/results_competitors.json` 은 없다. 이 문서에는 숫자가 없다.
+상태: 같은 일로 다시 측정했다(2026-12-13 06:18~06:26 KST, #283). 결과 파일은 `tests/bench/results_competitors.json` 이다. 02:35 의 첫 측정은 경쟁 쪽 decode 가 KV 캐시 없는 전체 재계산이어서 같은 일의 비교가 아니었고(owner 지적, 2026-12-13), 이 표가 그것을 대신한다.
 
-- 대상: torchnative, ONNX Runtime(CPU, CoreML, QNN 각각 따로), LiteRT(CPU, GPU 델리게이트). llama.cpp 는 `tests/bench/bench_llama_cpp.py` 가 이미 맡는다.
-- 의존성은 bench 전용이다. 게이트, 휠, `torchnative/` 는 import 하지 않으며 `tests/release/test_benchonly.py` 가 그것을 확인한다.
+모든 행에 같은 조건:
+
+| 항목 | 값 |
+|---|---|
+| 모델 / dtype | SmolLM2-135M, 같은 스냅숏의 float32 가중치 |
+| 입력 | 같은 토큰 id(Hugging Face 토크나이저). 프리필은 128 개와 512 개 |
+| decode 시계 | 프롬프트("The capital of France is")와 첫 토큰은 시계 밖, 이어지는 127 스텝을 잰다 |
+| 생성 길이 | 128 토큰 |
+| 스레드 | 4 |
+| 샘플링 | greedy(argmax). upstream torch float32 greedy 32 토큰과 대조 |
+| 호스트 | Apple M1(8코어), macOS 26.5.1, 반복 3회의 중앙값, 다른 세션의 빌드를 멈춘 시간대 |
+
+KV 캐시로 decode 하는 backend(같은 일):
+
+| backend | 경로 | TTFT 128 (ms) | TTFT 512 (ms) | decode (tok/s) | 토큰 | 단독 |
+|---|---|---|---|---|---|---|
+| llamacpp-cpu | llama-cpp-python 0.3.38, f32 GGUF, 오프로드 0 층 | 84.8 | 359.2 | 98.36 | 일치 | 예 |
+| onnxruntime-genai-cpu | onnxruntime-genai 0.20.0, 자체 builder `-p fp32 -e cpu` | 120.6 | 499.2 | 97.80 | 일치 | 예 |
+| llamacpp-metal | 같은 GGUF, 전 층 Metal 오프로드 | 25.4 | 105.4 | 74.71 | 일치 | 예 |
+| torchnative-mps | shim, 동적 KV 캐시 | 69.7 | 263.8 | 66.71 | 일치 | 예 |
+| torchnative-cpu | shim, 동적 KV 캐시 | 97.2 | 401.4 | 43.21 | 일치 | 예 |
+| litert-kv-cpu | 일반 변환기로 만든 1 토큰 스텝 그래프(아래 한계) | 210.4 | 852.8 | 13.82 | 일치 | 예 |
+
+같은 창의 앞선 실행(06:11)도 각 값이 2% 안쪽으로 같다(torchnative-mps 한 항목만 그 실행에서 단독이 아니었다).
+
+읽는 법:
+
+- **CPU decode 는 torchnative 가 진다.** torchnative-cpu 는 llama.cpp 와 ONNX Runtime 의 44% 다. Metal decode 는 llama.cpp 의 89% 다.
+- CPU 프리필(128)은 llama.cpp 보다 15% 느리고 ONNX Runtime 보다 19% 빠르다. Metal 프리필은 llama.cpp 가 2.7배 빠르다.
+- 원인(프로파일 모드에서 잰 비율이다. 프로파일은 스텝 시간을 약 두 배로 늘리므로 절대값은 쓰지 않는다): decode 한 스텝이 연산자 호출 약 2,166 회다. 시간의 47% 는 연산자 안이고 그 대부분이 `aten.mm` 211 회다(linear 가 `t` + `mm` + `view` 로 풀린다). 53% 는 연산자 밖, 곧 호출마다 드는 Python 디스패치와 transformers 모듈 코드다. 경쟁 쪽은 컴파일된 그래프 하나를 실행하므로 이 비용이 없다.
+
+LiteRT 행의 한계: LiteRT 자체의 생성 모델 변환기(`litert_torch.generative`)는 tensorflow 를 import 하고, tensorflow 2.22.0 을 같은 venv 에 넣으면 변환기가 `LLVM ERROR: inconsistency in registered CommandLine options` 로 죽는다(exit 134). 그래서 이 행은 Hugging Face 모델을 일반 변환기(`litert_torch.convert`)로 바꾼 그래프다: 토큰 1개, 위치, 마스크, 층마다 고정 크기 캐시를 입력으로 받고 새 key/value 를 돌려준다. 한 스텝 `invoke` 가 약 86 ms 이고 XNNPACK 위임은 31 조각이다. **LiteRT 가 낼 수 있는 최선이 아닐 수 있다.** 프리필은 `litert-cpu` 와 같은 전체 시퀀스 그래프다.
+
+KV 캐시 없는 backend(같은 일이 아니다. 고정 길이 N=133 전체를 토큰마다 다시 계산하며 결과 파일도 `comparable_to_kv_cached_decode: false` 로 적는다. 프리필만 비교 가능하다):
+
+| backend | TTFT 128 (ms) | TTFT 512 (ms) | decode (tok/s) | 토큰 |
+|---|---|---|---|---|
+| onnxruntime-cpu | 114.4 | 507.6 | 7.55 | 일치 |
+| litert-cpu | 216.4 | 854.2 | 4.56 | 일치 |
+
+이름으로 거절된 것(대체 실행 없음): `onnxruntime-coreml`(패딩 실행의 logits 가 upstream 과 상대 4.08e-04 차이, 허용 1e-4 초과), `onnxruntime-qnn`(이 호스트의 onnxruntime 에 QNN provider 없음), `litert-gpu`(GPU 델리게이트 라이브러리 없음).
+
+`alone` 판정: 벤치 프로세스 트리 밖의 CPU 합이 실행 앞뒤로 코어 하나의 50% 이하일 때다. 1분 load average 는 4 스레드 backend 자신의 부하만으로 넘어서 쓰지 않는다(값은 함께 기록한다). 앞 backend 의 변환이 쓴 파일 때문에 macOS `fseventsd` 가 도는 동안은 다음 backend 가 최대 90초 기다린다.
+
+- 대상: torchnative, ONNX Runtime(genai, 그리고 정적 CPU, CoreML, QNN 각각 따로), LiteRT(KV 스텝, 정적 CPU, GPU 델리게이트), llama.cpp(CPU, Metal).
+- 의존성은 bench 전용이고 전부 고정 버전의 pip 패키지다. 남의 소스는 레포에 넣지 않는다(AGENTS.md §15.3). 게이트, 휠, `torchnative/` 는 import 하지 않으며 `tests/release/test_benchonly.py` 가 그것을 확인한다.
+- llama.cpp 의 f32 GGUF 는 `.caches/llama.cpp` 체크아웃의 `convert_hf_to_gguf.py --outtype f32` 로 한 번 만들어 `.scratch/` 에 둔다. 체크아웃이 없으면 그 backend 는 이름으로 거절한다.
 - 없는 백엔드나 델리게이트는 `{"refused": ...}` 로 기록한다. CPU 로 대체하지 않는다.
-- ONNX 와 LiteRT 는 정적 shape 로 변환하고(LiteRT 는 `litert_torch.convert`, generative API 는 tensorflow 가 필요해 쓰지 않는다) KV 캐시 없이 매 스텝 고정 길이 전체를 다시 계산한다. 그 디코드 수치는 KV 캐시 디코드와 비교할 수 없다고 결과에 표시한다. 프리필은 비교 가능하다.
 
 설치(`.caches/bench-venv`, spike-venv 에는 설치하지 않는다):
 

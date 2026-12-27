@@ -1,0 +1,192 @@
+"""`torchnative.compile` of a module on `mps` (issue #536, the prefill path).
+
+A model on `mps` could not be captured at all: Dynamo's fake-tensor conversion
+asked for `untyped_storage()` and `torch._C._dispatch_key_set()` of an `mps`
+tensor, and both refused. The graph Dynamo traces then builds the causal mask
+explicitly (an integer `cumsum`, an explicit `attn_mask`), which on `mps` was
+one kernel per element and the unfused attention. Claims:
+
+* *integer cumsum off the CPU is exact*: `cumsum` of int64/int32/bool on `mps`
+  equals the CPU's, every shape (the log-step scan adds integers, which is
+  associative). Killed by an off-by-one in the scan's steps.
+* *a module on mps is captured and replayed*: an attention block attached with
+  `backend="replay"` captures once, replays after, and answers what the same
+  module answers uncompiled. Killed by either refusal coming back (the forward
+  then raises CompileRefused) or by a replay that drifts from eager.
+* *the replay's fused kernels run on mps*: RMSNorm, the rotary embedding and
+  `silu(g) * u` written as a Llama writes them are each one Metal kernel in a
+  replay (the counters say so) and agree with eager within float32 rounding
+  (the fused kernel rounds once, the graph after every op). Killed by a
+  matcher that refuses mps or a kernel that indexes a strided operand wrong.
+* *a device tensor's storage is a handle*: `untyped_storage()` of an `mps`
+  tensor has the storage's identity (shared by a view) and refuses its bytes.
+"""
+
+import os
+import pathlib
+import sys
+
+_TESTS_DIR = pathlib.Path(__file__).resolve().parents[2]
+for extra in (_TESTS_DIR / "_support", _TESTS_DIR.parent / "torchnative" / "python"):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
+os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+
+import _skip  # noqa: E402
+
+
+def _torch():
+    if not (_TESTS_DIR.parent / "torchnative" / "python" / "torch" / "__init__.py").is_file():
+        return None
+    import torch
+
+    if not hasattr(torch._C, "_metal_counters") or not torch.backends.mps.is_available():
+        return None
+    return torch
+
+
+def _need():
+    torch = _torch()
+    if torch is None:
+        raise _skip.Skip("no vendored shim with Metal here")
+    return torch
+
+
+def test_integer_cumsum_on_mps_equals_the_cpu():
+    torch = _need()
+    g = torch.Generator().manual_seed(536)
+    cases = 0
+    for dt in (torch.int64, torch.int32):
+        for shape, dim in (((1, 512), -1), ((3, 7, 5), 1), ((1000,), 0), ((2, 3), 1), ((4, 2), 1), ((5,), 0), ((2, 1), 1)):
+            x = torch.randint(-50, 50, shape, dtype=dt, generator=g)
+            assert torch.equal(x.cumsum(dim), x.to("mps").cumsum(dim).cpu()), (dt, shape, dim)
+            cases += 1
+    b = torch.rand(1, 512, generator=g) > 0.5
+    assert torch.equal(b.cumsum(-1), b.to("mps").cumsum(-1).cpu())
+    print(f"    mpscompile: integer cumsum on mps == cpu over {cases + 1} cases")
+
+
+def test_a_module_on_mps_is_captured_replayed_and_answers_eagers_values():
+    torch = _need()
+    import torchnative.compile as C
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q = torch.nn.Linear(64, 64)
+            self.k = torch.nn.Linear(64, 32)
+            self.v = torch.nn.Linear(64, 32)
+
+        def forward(self, x):
+            b, l, _ = x.shape
+            q = self.q(x).view(b, l, 4, 16).transpose(1, 2)
+            k = self.k(x).view(b, l, 2, 16).transpose(1, 2)
+            v = self.v(x).view(b, l, 2, 16).transpose(1, 2)
+            keep = torch.ones(l, l, dtype=torch.bool, device=x.device).tril()[None, None]
+            o = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=keep, enable_gqa=True)
+            return o.transpose(1, 2).reshape(b, l, 64)
+
+    torch.manual_seed(0)
+    ref = Block().eval().to("mps")
+    m = Block().eval().to("mps")
+    m.load_state_dict(ref.state_dict())
+    C.attach_to_module(m, backend="replay")
+    C.replay_stats(reset=True)
+    x = torch.randn(1, 24, 64, device="mps")
+    with torch.no_grad():
+        want = ref(x).cpu()
+        outs = [m(x).cpu() for _ in range(3)]
+    stats = C.replay_stats()
+    assert stats["captured"] == 1 and stats["replayed"] == 2 and stats["refused"] == 0, stats
+    for got in outs:
+        assert (got - want).abs().max().item() < 1e-5, (got - want).abs().max().item()
+    print(f"    mpscompile: an mps attention block captured once, replayed twice, within 1e-5 of eager ({stats})")
+
+
+def test_rms_norm_rope_and_silu_mul_are_fused_on_mps_and_agree():
+    torch = _need()
+    import torchnative.compile as C
+
+    def rotate_half(x):
+        return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.randn(64) * 0.1 + 1)
+            self.q = torch.nn.Linear(64, 64)
+            self.g = torch.nn.Linear(64, 96)
+            self.u = torch.nn.Linear(64, 96)
+
+        def forward(self, x, cos, sin):
+            v = x.pow(2).mean(-1, keepdim=True)
+            h = self.w * (x * torch.rsqrt(v + 1e-5))
+            q = self.q(h).view(1, -1, 4, 16).transpose(1, 2)
+            q = q * cos + rotate_half(q) * sin
+            return q.transpose(1, 2).reshape(1, -1, 64), torch.nn.functional.silu(self.g(h)) * self.u(h)
+
+    torch.manual_seed(1)
+    ref = Block().eval().to("mps")
+    m = Block().eval().to("mps")
+    m.load_state_dict(ref.state_dict())
+    C.attach_to_module(m, backend="replay")
+    x = torch.randn(1, 21, 64, device="mps")
+    ang = torch.randn(1, 1, 21, 8)
+    cos, sin = torch.cat((ang.cos(), ang.cos()), -1).to("mps"), torch.cat((ang.sin(), ang.sin()), -1).to("mps")
+    with torch.no_grad():
+        want = [t.cpu() for t in ref(x, cos, sin)]
+        m(x, cos, sin)
+        torch._C._capture_replay_counters(True)
+        got = [t.cpu() for t in m(x, cos, sin)]
+    n = torch._C._capture_replay_counters(True)
+    assert n["fused_rms_norm"] == 1 and n["fused_rope"] == 1 and n["fused_silu_mul"] == 1, n
+    assert n["fused_fallbacks"] == 0, n["fallback_reasons"]
+    worst = max((a - b).abs().max().item() for a, b in zip(got, want))
+    assert worst < 2e-5, worst
+    print(f"    mpscompile: rms_norm, rope, silu_mul fused on mps, max |diff| {worst:.2e}")
+
+
+def test_attention_read_as_transpose_contiguous_is_written_that_way_and_agrees():
+    """#536: a replayed prefill attention whose result is read only as
+    `transpose(1, 2).contiguous()` writes `[b, l, h, d]` itself, so the copy
+    has nothing to do; the values are eager's and the result is contiguous."""
+    torch = _need()
+    import torchnative.compile as C
+
+    class Attn(torch.nn.Module):
+        def forward(self, q, k, v):
+            o = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+            return o.transpose(1, 2).contiguous()
+
+    m = Attn()
+    C.attach_to_module(m, backend="replay")
+    torch.manual_seed(3)
+    q, k, v = (torch.randn(1, 4, 33, 64, device="mps") for _ in range(3))
+    with torch.no_grad():
+        want = Attn()(q, k, v).cpu()
+        outs = [m(q, k, v) for _ in range(3)]
+    for got in outs:
+        assert got.is_contiguous() and tuple(got.shape) == (1, 33, 4, 64), (got.shape, got.stride())
+        assert (got.cpu() - want).abs().max().item() < 1e-5
+    print("    mpscompile: attention read as transpose().contiguous() replays equal and contiguous")
+
+
+def test_an_mps_tensors_storage_is_a_handle_with_its_identity():
+    torch = _need()
+    x = torch.randn(4, 6, device="mps")
+    s, sv = x.untyped_storage(), x[1:].untyped_storage()
+    assert s.nbytes() == 4 * 6 * 4, s.nbytes()
+    from torch.multiprocessing.reductions import StorageWeakRef
+    assert StorageWeakRef(s) == StorageWeakRef(sv)
+    assert StorageWeakRef(s) != StorageWeakRef(torch.randn(4, 6, device="mps").untyped_storage())
+    print("    mpscompile: mps untyped_storage is a sized handle a view shares")
+
+
+def _main():
+    items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
+    failures = _skip.run_tests(items, suite="test_mpscompile")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

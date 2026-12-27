@@ -27,6 +27,7 @@ torch at module import time).
 import contextlib
 import os
 import sys
+import threading
 import types
 
 
@@ -111,22 +112,49 @@ def install(C, put=None) -> None:
     _set(C, "_mtia_getDeviceCount", lambda: 0, "_mtia_getDeviceCount")
 
     # 6. Thread count query
+    # Read once: the count of cores that are online can change on a phone, which
+    # would fail every compiled frame's guards, and asking costs 57 us there.
+    count = os.cpu_count() or 1
+
     def get_num_threads():
-        return os.cpu_count() or 1
+        return count
 
-    get_num_threads.__name__ = get_num_threads.__qualname__ = "get_num_threads"
-    _set(C, "get_num_threads", get_num_threads, "get_num_threads")
+    def set_num_threads(threads):
+        """Before the first computation: the pools read their size once, when they start (SPEC S1.18)."""
+        nonlocal count
+        if type(threads) is not int:
+            raise TypeError(f"set_num_threads expects an int, but got {type(threads).__name__}")
+        if threads < 1:
+            raise RuntimeError("set_num_threads expects a positive integer")
+        names = ("RAYON_NUM_THREADS", "CANDLE_NUM_THREADS")
+        before = {name: os.environ.get(name) for name in names}
+        os.environ.update(dict.fromkeys(names, str(threads)))
+        started = C._started_threads()
+        if set(started) != {threads}:
+            for name, value in before.items():
+                if value is None:
+                    del os.environ[name]
+                else:
+                    os.environ[name] = value
+            raise RuntimeError(
+                f"torch.set_num_threads({threads}): torchnative's threads run already ({max(started)} of them) and "
+                "keep their number. Call it before the first computation.")
+        count = threads
 
+    if hasattr(C, "_started_threads"):
+        found = {"get_num_threads": get_num_threads, "set_num_threads": set_num_threads}
+    else:  # an older extension
+        found = {"get_num_threads": get_num_threads}
     varfns = getattr(C, "_VariableFunctions", None)
-    if varfns is not None:
-        _set(varfns, "get_num_threads", get_num_threads, "_VariableFunctions.get_num_threads")
-
-    if hasattr(C, "__all__") and isinstance(C.__all__, list):
-        if "get_num_threads" not in C.__all__:
-            C.__all__.append("get_num_threads")
-
-    if "torch" in sys.modules:
-        setattr(sys.modules["torch"], "get_num_threads", get_num_threads)
+    for name, function in found.items():
+        function.__name__ = function.__qualname__ = name
+        _set(C, name, function, name)
+        if varfns is not None:
+            _set(varfns, name, function, f"_VariableFunctions.{name}")
+        if isinstance(getattr(C, "__all__", None), list) and name not in C.__all__:
+            C.__all__.append(name)
+        if "torch" in sys.modules:
+            setattr(sys.modules["torch"], name, function)
 
     # 7. DisableTorchFunction
     dtf = getattr(C, "DisableTorchFunctionSubclass", None)
@@ -581,6 +609,32 @@ def _guard_backward(C, state) -> None:
     engine.run_backward = run_backward
 
 
+def plain_node_stacks() -> None:
+    """The stack Dynamo writes on every node it makes, without the `^^^^` under each line (issue #611).
+
+    `OutputGraph._create_proxy` formats the stack once per operator. To decide whether to draw
+    the marks, Python 3.13 parses the source of each frame every time: more than a third of a
+    compile. The file, line, function and source line of each frame stay. Only this module's
+    name `traceback` is replaced, so all other tracebacks look as before.
+    """
+    import traceback
+
+    from torch._dynamo import output_graph
+
+    if output_graph.traceback is not traceback:
+        return
+
+    class StackSummary(traceback.StackSummary):
+        @classmethod
+        def from_list(cls, frames):
+            return super().from_list([(f.filename, f.lineno, f.name, f.line) for f in frames])
+
+    plain = types.ModuleType("traceback", traceback.__doc__)
+    plain.__dict__.update({k: v for k, v in vars(traceback).items() if not k.startswith("__")}, StackSummary=StackSummary)
+    output_graph.traceback = plain
+
+
+_relaxation_lock = threading.Lock()  # two models may be compiled at once (#586)
 _relaxation_depth = 0
 _orig_assert_metadata_eq = None
 
@@ -594,22 +648,24 @@ def compile_leaf_relaxation():
     global _relaxation_depth, _orig_assert_metadata_eq
     import torch._subclasses.meta_utils as mu
 
-    if _relaxation_depth == 0:
-        _orig_assert_metadata_eq = mu.assert_metadata_eq
-        orig = _orig_assert_metadata_eq
+    with _relaxation_lock:
+        if _relaxation_depth == 0:
+            _orig_assert_metadata_eq = mu.assert_metadata_eq
+            orig = _orig_assert_metadata_eq
 
-        def _relaxed_assert_metadata_eq(assert_eq, m1, m2, *args, **kwargs):
-            kwargs["skip_leaf"] = True
-            return orig(assert_eq, m1, m2, *args, **kwargs)
+            def _relaxed_assert_metadata_eq(assert_eq, m1, m2, *args, **kwargs):
+                kwargs["skip_leaf"] = True
+                return orig(assert_eq, m1, m2, *args, **kwargs)
 
-        mu.assert_metadata_eq = _relaxed_assert_metadata_eq
+            mu.assert_metadata_eq = _relaxed_assert_metadata_eq
 
-    _relaxation_depth += 1
+        _relaxation_depth += 1
     try:
         yield
     finally:
-        _relaxation_depth -= 1
-        if _relaxation_depth == 0:
-            if _orig_assert_metadata_eq is not None:
-                mu.assert_metadata_eq = _orig_assert_metadata_eq
-                _orig_assert_metadata_eq = None
+        with _relaxation_lock:
+            _relaxation_depth -= 1
+            if _relaxation_depth == 0:
+                if _orig_assert_metadata_eq is not None:
+                    mu.assert_metadata_eq = _orig_assert_metadata_eq
+                    _orig_assert_metadata_eq = None

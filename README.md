@@ -34,8 +34,8 @@ model.generate(...)                                # on the device
 > [!WARNING]
 > **Pre-alpha.** The operator layer agrees with upstream PyTorch numerically, real checkpoints load,
 > `transformers` imports and generates, and Android runs the built artefact. Four things are not
-> there. `torch.compile` is refused by design, because `abi3` blocks the frame hook it needs.
-> CUDA has never run. The Intel NPU path has only been tested against a fake device (#21). Of the
+> there. `torch.compile` runs on torchnative's own engine, with no Inductor,
+> because `abi3` blocks the frame hook upstream's needs. CUDA has never run. The Intel NPU path has only been tested against a fake device (#21). Of the
 > nine build targets, **two have never been executed anywhere** (Windows arm64, iOS device) and one
 > refuses to build (Android x86_64). Read [Status](#-status) before depending on it.
 
@@ -107,7 +107,7 @@ Nobody runs the real thing because `torch._C` cannot be built for mobile: PyTorc
 ```sh
 uv add --prerelease allow torchnative transformers
 # or, with pypackpack
-ppp core add "torchnative==0.1.0b12"
+ppp core add "torchnative==0.1.0b13"
 ```
 
 `transformers` is not a dependency of torchnative, and every example below imports it. Add it beside
@@ -167,7 +167,10 @@ model.generate(...)    # the first call per input shape captures and compiles fo
 ```
 
 `torch.compile` here does not use Dynamo's frame hook (PEP 523, outside the stable ABI torchnative
-is built for); the front end that captures the graph is being built (#21). `torch.export` also works for getting a graph.
+is built for). `torch.compile(model)` itself is answered by the same engine and returns upstream's
+`OptimizedModule`; the back end left unsaid is the engine's own (the captured graph run as it is),
+`fullgraph=True` raises on a graph break as upstream does, and `backend="inductor"`, `mode=` and
+`options=` refuse by name (#505). `torch.export` also works for getting a graph.
 Moving the NPU back ends onto this path is in progress (#21); today the Apple Neural Engine back end
 still lowers at `.to()` time.
 
@@ -221,7 +224,7 @@ row, is [`docs/platform/STATUS.md`](docs/platform/STATUS.md).
 | Test-time adaptation | `Tent` on SmolLM2-135M: entropy **4.1604 → 2.9828**, revert bit-identical ([`ADAPT.md`](docs/models/ADAPT.md)) |
 | `torch.distributed` | **eleven collectives** agree with upstream gloo at world 3 and 4 ([`COLLECT2.md`](docs/distributed/COLLECT2.md)) |
 | Accelerators | Metal and Vulkan compute on the real GPU; CoreML runs on the Neural Engine; NNAPI executes on the CPU reference driver only ([`NPU2.md`](docs/graph/NPU2.md)) |
-| Not working | `torch.compile` (refused permanently, [`COMPILE.md`](docs/graph/COMPILE.md)), CUDA never run, Intel NPU never run on hardware |
+| Not working | `torch.compile` with Inductor (refused by name; the frame hook is outside abi3, [`COMPILE.md`](docs/graph/COMPILE.md)), CUDA never run, Intel NPU never run on hardware |
 
 <!-- DOCWATCH: count golden_ops_covered ge 302 -->
 <!-- DOCWATCH: count golden_cases_total ge 11420 -->
@@ -274,7 +277,7 @@ row, is [`docs/platform/STATUS.md`](docs/platform/STATUS.md).
 |---|:--:|:--:|:--:|:--:|:--:|:--:|---|
 | `cpu` | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ | ✅ | the only device that holds a tensor |
 | `meta` | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ | 🔲 | shape and dtype, no storage |
-| `mps` | ✅ | n/a | 🔲 | n/a | n/a | n/a | candle's Metal backend, on. An op whose kernel would compute on the **CPU under an `mps` label** is refused at the door, naming the op, **90** of them (this cell said 54), listed at runtime by `_C._shim_mps_host_readback_ops()`. A transformer forwards here ([`MPSATTN.md`](docs/devices/MPSATTN.md)) |
+| `mps` | ✅ | n/a | 🔲 | n/a | n/a | n/a | candle's Metal backend, on. An op whose kernel would compute on the **CPU under an `mps` label** is refused at the door, naming the op, **93** of them (this cell said 54), listed at runtime by `_C._shim_mps_host_readback_ops()`. A transformer forwards here ([`MPSATTN.md`](docs/devices/MPSATTN.md)) |
 | `vulkan` | ✅ | ❌ | n/a | 🔲 | 🔲 | n/a | thirty-one ops through real `VkBuffer`s; a pretrained BERT forwards and agrees with upstream ([`VULKAN7.md`](docs/devices/VULKAN7.md)) |
 | NNAPI · CoreML | ✅ *CoreML* | ✅ *NNAPI* | 🔲 | n/a | n/a | n/a | both execute; CoreML reaches the Neural Engine, NNAPI has met only a CPU driver |
 | `cuda` | n/a | n/a | n/a | ⚠️ | ⚠️ | n/a | wired, never compiled or run ([`CUDA.md`](docs/devices/CUDA.md)) |
@@ -301,7 +304,7 @@ The dtype and quantisation matrices, and the reasoning behind every cell, are in
 
 **Planned, not measured (#18):** kernel bundles that satisfy the Hugging Face `kernels` contract and
 resolve at build time ([`DESIGN.md`](docs/design/DESIGN.md) §8). **Not on the roadmap:**
-`torch.compile`, which is refused by name permanently. `torch.export` is the direction. The long-form
+Inductor behind `torch.compile`; the name itself runs on torchnative's engine (#505), and `torch.export` also gives a graph. The long-form
 roadmap and the API it is heading for are in
 [`docs/platform/STATUS.md`](docs/platform/STATUS.md#roadmap).
 
@@ -312,7 +315,7 @@ roadmap and the API it is heading for are in
 ```sh
 uv add --prerelease allow torchnative transformers
 # or, with pypackpack
-ppp core add "torchnative==0.1.0b12"
+ppp core add "torchnative==0.1.0b13"
 ```
 
 `transformers` is listed because the examples use it; torchnative does not depend on it. The macOS

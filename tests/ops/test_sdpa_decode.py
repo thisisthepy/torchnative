@@ -221,6 +221,7 @@ _SHAPES = (
     (1, 1, 1, 1, 1, 5),
     (1, 2, 2, 3, 7, 13),
     (2, 3, 1, 2, 9, 8),
+    (1, 4, 2, 100, 110, 16),  # a long prompt: BLAS's products on Apple
 )
 
 
@@ -230,7 +231,7 @@ _SHAPES = (
 def test_counters_name_the_build():
     c = _counters()
     for key in ("built", "routed", "enabled", "calls", "threaded_calls", "threads",
-                "thread_madds", "lanes", "simd", "prefill_rows", "tile_rows", "prefill_tiles", "exp"):
+                "thread_madds", "lanes", "simd", "prefill_rows", "tile_rows", "prefill_tiles", "prefill_blocks", "exp"):
         assert key in c, (key, c)
     assert c["built"] is True
     assert c["routed"] is True, "routed on every build (#466)"
@@ -285,6 +286,66 @@ def test_the_decode_shape_takes_the_kernel_exactly_when_claimed():
           f"{'once each' if c['routed'] else 'never (not routed)'}, {len(not_claimed)} others never")
 
 
+def test_the_reduced_floats_take_the_kernel_and_equal_the_narrowed_float32_answer():
+    """Issue #510. The general path computes bfloat16 and float16 in float32 and narrows the
+    result; through the kernel the same holds, so the answer is the float32 kernel's answer on
+    the widened operands, narrowed, bit for bit. Before, these dtypes never took the kernel."""
+    c = _counters()
+    to = lambda t, dtype: _C._aten_dispatch("aten._to_copy.default", t, dtype=dtype)
+    for name, dtype in (("bfloat16", _C.bfloat16), ("float16", _C.float16)):
+        for shape, mask_kind in (((4, 9, 3, 1, 74, 64), None), ((1, 9, 3, 1, 30, 64), None),
+                                 ((1, 9, 3, 4, 300, 64), "11ls")):
+            cc = _case(shape, mask_kind=mask_kind)
+            q, k, v = (to(cc[key], dtype) for key in ("q", "k", "v"))
+            masks = [None] if mask_kind is None else [cc["mt"], to(cc["mt"], dtype)]
+            for mask in masks:
+                n, pair = _taken(lambda: _sdpa(q, k, v, mask))
+                want = 1 if c["routed"] else 0
+                assert n == want, f"{name} {shape}: {n} kernel calls, wanted {want}"
+                got = pair[0]
+                assert str(got.dtype) == f"torch.{name}", (name, str(got.dtype))
+                wide_mask = None if mask is None else to(mask, _C.float32)
+                ref = to(_sdpa(to(q, _C.float32), to(k, _C.float32), to(v, _C.float32), wide_mask)[0], dtype)
+                assert _bits(_flat(to(got, _C.float32))) == _bits(_flat(to(ref, _C.float32))), (
+                    f"{name} {shape} mask={mask_kind}: not the narrowed float32 answer")
+    print("    sdpa_decode: bfloat16 and float16 take the kernel"
+          f"{'' if c['routed'] else ' (not routed here: general path)'} and equal the narrowed float32 answer")
+
+
+def test_report_what_a_reduced_float_decode_call_costs_on_this_machine():
+    """Issue #510, a report and not a bar: on an x86-64 runner a bfloat16 decode call still cost
+    155 microseconds after it was routed to the kernel (Gemstone run 49113779445), on an M1 it
+    costs 27. This prints, for the machine the gate runs on, the call in each dtype and the
+    conversions around the kernel on their own, so the log of any CI job says which part it is."""
+    import time
+
+    to = lambda t, dtype: _C._aten_dispatch("aten._to_copy.default", t, dtype=dtype)
+
+    def micros(fn, reps=200):
+        for _ in range(20):
+            fn()
+        best = float("inf")
+        for _ in range(5):
+            t = time.perf_counter()
+            for _ in range(reps):
+                fn()
+            best = min(best, (time.perf_counter() - t) / reps)
+        return best * 1e6
+
+    cc = _case((1, 9, 9, 1, 75, 64), mask_kind="11ls")
+    rows = []
+    for name, dtype in (("float32", _C.float32), ("bfloat16", _C.bfloat16), ("float16", _C.float16)):
+        q, k, v, mask = (to(cc[key], dtype) for key in ("q", "k", "v", "mt"))
+        n, _ = _taken(lambda: _sdpa(q, k, v, mask))
+        call = micros(lambda: _sdpa(q, k, v, mask))
+        widen = micros(lambda: to(k, _C.float32)) if name != "float32" else 0.0
+        narrow = micros(lambda: to(cc["q"], dtype)) if name != "float32" else 0.0
+        rows.append(f"{name}: call {call:.1f} us (kernel calls {n}), widen key {widen:.1f} us, narrow a row {narrow:.1f} us")
+        assert call > 0
+    import platform
+    print(f"    sdpa_decode: decode call at 9 heads, 75 cached, on {platform.machine()}: " + "; ".join(rows))
+
+
 # --- agreement ----------------------------------------------------------------
 
 
@@ -306,7 +367,8 @@ def test_is_causal_equals_the_explicit_causal_mask_bit_for_bit():
         _skip.skip("the decode kernel is not routed on this build (BLAS matmul)")
         return
     n = 0
-    for shape in ((1, 4, 2, 6, 6, 16), (1, 2, 2, 8, 8, 32), (2, 3, 1, 3, 9, 8), (1, 1, 1, 1, 1, 5), (1, 2, 1, 5, 12, 13)):
+    for shape in ((1, 4, 2, 6, 6, 16), (1, 2, 2, 8, 8, 32), (2, 3, 1, 3, 9, 8), (1, 1, 1, 1, 1, 5), (1, 2, 1, 5, 12, 13),
+                  (1, 2, 1, 130, 140, 16)):
         b, h, hk, l, s, d = shape
         cc = _case(shape, seed=500 + n)
         mask, mshape = _tril_mask(l, s)
@@ -421,9 +483,36 @@ def test_grouped_query_heads_equal_the_repeated_cache_bit_for_bit():
     print(f"    sdpa_decode: {h} query heads over {hk} key/value heads == the repeated cache, bit for bit")
 
 
+def test_a_row_is_the_same_alone_and_in_a_tile_for_every_key_count_and_head_size():
+    """Three query heads on one key/value head are computed together, four keys at a time, and the values in blocks of keys
+    (#609). Each has to be the row it is alone, whatever is left over: keys past the last four, a head size that is no
+    multiple of eight, more keys than one block of values holds."""
+    c = _counters()
+    if not c["routed"]:
+        _skip.skip("the decode kernel is not routed on this build (BLAS matmul)")
+        return
+    shapes = [(1, 9, 3, 1, s, d) for s in (1, 3, 4, 5, 63, 64, 65, 131) for d in (8, 20, 64)] + [(1, 3, 1, 1, 600, 128)]
+    for n, shape in enumerate(shapes):
+        b, h, hk, l, s, d = shape
+        grouped = _case(shape, seed=609 + n, mask_kind="b1ls")
+        out, lse = _run_case(grouped)
+        out, lse = _flat(out), _flat(lse)
+        q, k, v = _flat(grouped["q"]), grouped["kf"], grouped["vf"]
+        for hi in range(h):
+            kh = hi // (h // hk)
+            heads = [_dense(k[kh * s * d:(kh + 1) * s * d], (1, 1, s, d)), _dense(v[kh * s * d:(kh + 1) * s * d], (1, 1, s, d))]
+            o, e = _sdpa(_dense(q[hi * d:(hi + 1) * d], (1, 1, 1, d)), *heads, grouped["mt"])
+            assert _bits(_flat(o)) == _bits(out[hi * d:(hi + 1) * d]), f"{shape}: head {hi}"
+            assert _bits(_flat(e)) == _bits(lse[hi:hi + 1]), f"{shape}: head {hi}, logsumexp"
+
+
 # --- subprocess measurements: thread count and the off switch -----------------
 
-_WORKER_SHAPES = ((4, 9, 3, 1, 74, 64), (1, 9, 3, 4, 300, 64), (2, 4, 2, 8, 33, 80), (1, 2, 2, 3, 7, 13))
+# The one-row shapes are a decode step of Qwen3-0.6B (2 query heads to a key/value
+# head), Gemma 4 E4B (4), SmolLM2-135M (3) and a model that shares no heads.
+_WORKER_SHAPES = ((4, 9, 3, 1, 74, 64), (1, 9, 3, 4, 300, 64), (2, 4, 2, 8, 33, 80), (1, 2, 2, 3, 7, 13),
+                  (1, 16, 8, 1, 61, 128), (1, 8, 2, 1, 61, 256), (1, 9, 3, 1, 61, 64), (1, 8, 8, 1, 61, 64),
+                  (1, 4, 2, 100, 100, 16), (2, 4, 4, 130, 139, 64))
 
 
 def _worker():
@@ -474,6 +563,13 @@ def test_thread_count_cannot_move_a_bit_and_the_switch_falls_back():
     default = _run_worker({})
     one_thread = _run_worker({"CANDLE_NUM_THREADS": "1"})
     split_all = _run_worker({"TORCHNATIVE_SDPA_DECODE_THREAD_MADDS": "0"})
+    # How many threads there are decides whether heads that share keys are computed
+    # four, two or one at a time.
+    splits = {n: _run_worker({"TORCHNATIVE_SDPA_DECODE_THREAD_MADDS": "0", "CANDLE_NUM_THREADS": str(n)})
+              for n in (2, 3, 5, 9)}
+    by_row = _run_worker({"TORCHNATIVE_SDPA_DECODE_GROUP_TILES": "0"})
+    by_tile = _run_worker({"TORCHNATIVE_SDPA_BLOCK_ROWS": "4"})
+    assert by_tile["counters"]["prefill_blocks"] == 0 < default["counters"]["prefill_blocks"], default["counters"]
     switched_off = _run_worker({"TORCHNATIVE_SDPA_DECODE": "0"})
 
     n_shapes = len(_WORKER_SHAPES)
@@ -491,6 +587,11 @@ def test_thread_count_cannot_move_a_bit_and_the_switch_falls_back():
     for key in default["digests"]:
         assert default["digests"][key] == one_thread["digests"][key], f"{key}: one thread moved a bit"
         assert default["digests"][key] == split_all["digests"][key], f"{key}: a forced split moved a bit"
+        assert default["digests"][key] == by_row["digests"][key], f"{key}: heads computed together moved a bit"
+        assert default["digests"][key] == by_tile["digests"][key], f"{key}: a block of tiles moved a bit"
+        for n, split in splits.items():
+            assert split["counters"]["threads"] == n and split["threaded_calls"] == n_shapes, split["counters"]
+            assert default["digests"][key] == split["digests"][key], f"{key}: {n} threads moved a bit"
         assert default["layouts"][key] == switched_off["layouts"][key], (
             f"{key}: the kernel's pair is laid out differently from the general path's: "
             f"kernel {default['layouts'][key]}, general path {switched_off['layouts'][key]}")
@@ -633,17 +734,58 @@ def test_a_prefill_takes_row_tiles_and_each_row_equals_its_one_row_call():
     """#467: from `PREFILL_ROWS` query rows a call computes several rows of one
     head per pass over the cache (for speed), each row in the stated order, so
     every row still equals its one-row call bit for bit. 37 rows leave a tail
-    tile; 31 rows stay on the one-row path."""
+    tile; 31 rows of a head with its own key/value head stay on the one-row
+    path. The query heads that share a key/value head share tiles, decode
+    included (one row per head), so a grouped-query call takes
+    `ceil(n_rep * l / tile_rows)` tiles per (batch, key/value head)."""
     c = _counters()
     assert c["prefill_rows"] == 32, c
     assert c["tile_rows"] >= 2, c
     tiles = _prefill_rows_equal_one_row_calls((2, 3, 1, 37, 41, 24), "11ls", False, 70)
     per_head = -(-37 // c["tile_rows"])
-    assert tiles == 2 * 3 * per_head, (tiles, per_head)
+    assert tiles == 2 * -(-3 * 37 // c["tile_rows"]), (tiles, per_head)
     tiles = _prefill_rows_equal_one_row_calls((1, 2, 2, 37, 37, 19), None, True, 71)
     assert tiles == 2 * per_head, tiles
-    assert _prefill_rows_equal_one_row_calls((1, 2, 1, 31, 31, 16), "11ls", False, 72) == 0
-    print(f"    sdpa_decode: 37-row prefills took {c['tile_rows']}-row tiles, every row == its one-row call bit for bit; 31 rows took none")
+    assert _prefill_rows_equal_one_row_calls((1, 2, 2, 31, 31, 16), "11ls", False, 72) == 0
+    # Decode, nine query heads over three key/value heads: one tile per group.
+    tiles = _prefill_rows_equal_one_row_calls((1, 9, 3, 1, 144, 64), "11ls", False, 73)
+    assert tiles == 3 * -(-3 // c["tile_rows"]), tiles
+    print(f"    sdpa_decode: 37-row prefills and grouped-query decode took {c['tile_rows']}-row tiles, every row == its one-row call bit for bit; 31 rows of an ungrouped head took none")
+
+
+def test_a_long_prompt_goes_over_its_keys_in_blocks_and_each_row_equals_its_one_row_call():
+    """#663: the tiles of up to 64 rows go over one part of the keys and values before any goes on to the next, here
+    3 parts of 64 keys, or of 68 for a head size that is no multiple of eight. Two sequences, so that Apple takes
+    this way too."""
+    blocks = lambda: _counters()["prefill_blocks"]
+    for n, (shape, mask_kind, causal) in enumerate((((2, 4, 4, 130, 139, 64), None, True), ((2, 8, 4, 70, 139, 60), "11ls", False))):
+        before = blocks()
+        tiles = _prefill_rows_equal_one_row_calls(shape, mask_kind, causal, 80 + n)
+        b, h, hk, l, _, _ = shape
+        assert tiles == b * hk * -(-(h // hk) * l // 4), (shape, tiles)
+        assert 0 < blocks() - before < tiles, (shape, blocks() - before)
+
+
+def test_only_a_long_prompt_of_one_sequence_on_apple_is_not_its_rows_bit_for_bit():
+    """95 rows, and two sequences of 96, equal their one-row calls; 96 rows of one sequence are BLAS's products on
+    Apple, within the float32 bound of `_bound` against float64 as every other shape, and the rows' bits elsewhere.
+    A row that masks every key answers NaN there too, and the rows beside it do not."""
+    apple = sys.platform in ("darwin", "ios")
+    calls = lambda: _counters()["blas_calls"]
+    before = calls()
+    _prefill_rows_equal_one_row_calls((1, 2, 1, 95, 99, 16), None, True, 74)
+    _prefill_rows_equal_one_row_calls((2, 2, 1, 96, 99, 16), None, True, 75)
+    assert calls() == before, "BLAS took a call whose rows are to keep their bits"
+    if apple:
+        _check_case(_case((1, 2, 1, 96, 99, 16), seed=76, mask_kind="11ls"))
+        assert calls() == before + 1
+    else:
+        _prefill_rows_equal_one_row_calls((1, 2, 1, 96, 99, 16), None, True, 76)
+        assert calls() == before
+    out = _flat(_run_case(_case((1, 2, 1, 96, 99, 16), seed=77, mask_kind="row_masked"))[0])
+    for head in range(2):
+        rows = out[head * 96 * 16:(head + 1) * 96 * 16]
+        assert all(math.isnan(x) for x in rows[:16]) and not any(math.isnan(x) for x in rows[16:])
 
 
 def test_one_vector_exp_serves_rows_and_tiles_and_a_masked_key_weighs_zero():
@@ -667,6 +809,89 @@ def test_one_vector_exp_serves_rows_and_tiles_and_a_masked_key_weighs_zero():
         worst = max(abs(x) for x in _flat(out))
         assert worst < 10.0, (l, worst)
     print(f"    sdpa_decode: exp = {c['exp']}; a masked key with value 1e30 leaks nothing at 1, 3 and 40 rows")
+
+
+def _tail_case(l, h, hk, s, d, ends, seed, fill):
+    """One call whose mask row i is 0 up to ends[i] keys and `fill` after."""
+    q = _dense(_lcg(h * l * d, seed), (1, h, l, d))
+    k = _dense(_lcg(hk * s * d, seed + 1), (1, hk, s, d))
+    v = _dense(_lcg(hk * s * d, seed + 2), (1, hk, s, d))
+    mask = []
+    for i in range(l):
+        mask += [0.0] * ends[i % len(ends)] + [fill] * (s - ends[i % len(ends)])
+    out, lse = _sdpa(q, k, v, _dense(mask, (1, 1, l, s)))
+    return _bits(_flat(out)) + _bits(_flat(lse))
+
+
+def test_keys_past_a_minus_inf_mask_tail_are_skipped_bit_for_bit():
+    """Issue #505: a static cache's unfilled tail is masked with -inf and not
+    read. A tail of -1e30 is finite, so nothing is skipped, and its weights are
+    exactly 0 too: the two calls must agree bit for bit. Rows that end at
+    different keys keep the longest of their tile (issue #572: a causal prompt
+    reads about half its keys); a -inf in the middle skips nothing."""
+    for l, h, hk, ends in [(1, 9, 3, [70]), (1, 4, 4, [1]), (3, 6, 2, [10, 20, 15]), (40, 4, 2, [33, 7]),
+                             (128, 9, 3, list(range(1, 129))), (37, 4, 4, list(range(100, 137)))]:
+        s, d = 144, 16
+        a = _tail_case(l, h, hk, s, d, ends, 70 + l, float("-inf"))
+        b = _tail_case(l, h, hk, s, d, ends, 70 + l, -1e30)
+        assert a == b, (l, h, hk, ends)
+    q = _dense(_lcg(2 * 8, 80), (1, 2, 1, 8))
+    k = _dense(_lcg(2 * 30 * 8, 81), (1, 2, 30, 8))
+    v = _dense(_lcg(2 * 30 * 8, 82), (1, 2, 30, 8))
+    for fill in (float("-inf"), -1e30):
+        mask = [0.0] * 30
+        mask[4] = mask[5] = fill
+        got = _bits(_flat(_sdpa(q, k, v, _dense(mask, (1, 1, 1, 30)))[0]))
+        if fill == -1e30:
+            assert got == ref, "a -inf in the middle changed the answer"
+        ref = got
+
+
+def test_keys_a_sliding_window_left_behind_are_skipped_bit_for_bit():
+    """In front of the first key some row keeps. -1e30 skips nothing and weighs 0 too; a NaN
+    in a skipped value shows that it is not read. For a long prompt on Apple the two are near."""
+    s, d = 144, 16
+    apple = sys.platform in ("darwin", "ios")
+    for l, h, hk, first in [(1, 9, 3, 70), (1, 4, 4, 143), (5, 6, 2, 20), (40, 4, 2, 90), (95, 9, 3, 3), (128, 9, 3, 3)]:
+        q, k = _dense(_lcg(h * l * d, 90 + l), (1, h, l, d)), _dense(_lcg(hk * s * d, 91 + l), (1, hk, s, d))
+        values = _lcg(hk * s * d, 92 + l)
+        got, floats = [], []
+        for fill in (float("-inf"), -1e30):
+            mask = [fill if j < min(first + i, s - 1) else 0.0 for i in range(l) for j in range(s)]
+            out, lse = _sdpa(q, k, _dense(values, (1, hk, s, d)), _dense(mask, (1, 1, l, s)))
+            got.append((_bits(_flat(out)), _bits(_flat(lse))))
+            floats.append((_flat(out), _flat(lse)))
+            if fill == -1e30:
+                break
+            holed = [float("nan") if at // d % s < first else x for at, x in enumerate(values)]
+            assert _bits(_flat(_sdpa(q, k, _dense(holed, (1, hk, s, d)), _dense(mask, (1, 1, l, s)))[0])) == got[0][0]
+        if l < 96 or not apple:
+            assert got[0] == got[1], (l, h, hk, first)
+        else:  # BLAS's products over fewer keys: near, as with `_bound` everywhere. All operands are within 1.
+            for skipped, read in zip(*floats):
+                _assert_close(skipped, read, _bound(math.sqrt(d), d, s, 1.0, sides=2), (l, h, hk, first))
+
+
+def test_an_all_minus_inf_mask_reads_every_key_and_answers_nan():
+    q = _dense(_lcg(4 * 8, 83), (1, 4, 1, 8))
+    k = _dense(_lcg(2 * 12 * 8, 84), (1, 2, 12, 8))
+    v = _dense(_lcg(2 * 12 * 8, 85), (1, 2, 12, 8))
+    out, lse = _sdpa(q, k, v, _dense([float("-inf")] * 12, (1, 1, 1, 12)))
+    assert all(math.isnan(x) for x in _flat(out)), _flat(out)
+    assert all(math.isnan(x) for x in _flat(lse)), _flat(lse)
+
+
+def test_a_nan_in_a_skipped_value_row_is_not_read():
+    """What `is_causal` does past the diagonal: a skipped row is never read."""
+    q = _dense(_lcg(2 * 8, 86), (1, 2, 1, 8))
+    k = _dense(_lcg(2 * 10 * 8, 87), (1, 2, 10, 8))
+    vf = _lcg(2 * 10 * 8, 88)
+    for hk in range(2):
+        for e in range(8):
+            vf[(hk * 10 + 9) * 8 + e] = float("nan")
+    mask = [0.0] * 9 + [float("-inf")]
+    out, _ = _sdpa(q, k, _dense(vf, (1, 2, 10, 8)), _dense(mask, (1, 1, 1, 10)))
+    assert all(math.isfinite(x) for x in _flat(out)), _flat(out)
 
 
 def _main():

@@ -119,6 +119,8 @@ VERIFY_PROMPT = "The capital of France is"
 PREFILL_LENGTHS = [128, 512]
 DECODE_STEPS = 128
 PROFILE_DECODE_STEPS = 32
+# `--kv-cache static`: the decode section's prompt (5 tokens) plus DECODE_STEPS generated ones, with room.
+STATIC_CACHE_LEN = DECODE_STEPS + 16
 
 _METAL_COUNTER_NAMES = (
     "compute_encoders",
@@ -367,6 +369,17 @@ def _sync_device(tensor: Any, device: str) -> None:
             _ = tensor.reshape(-1)[0].cpu()
 
 
+def _fold_replay_stats(into: Dict[str, Any], stats: Dict[str, Any]) -> None:
+    """Add one `torchnative.compile.replay_stats()` reading to a running total."""
+    for key, value in stats.items():
+        if isinstance(value, list):
+            kept = into.setdefault(key, [])
+            kept.extend(v for v in value if v not in kept)
+            del kept[3:]
+        else:
+            into[key] = into.get(key, 0) + value
+
+
 def worker_main(task_json: str) -> None:
     os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
     task = json.loads(task_json)
@@ -473,12 +486,30 @@ def worker_main(task_json: str) -> None:
     kv_cache = task.get("kv_cache", "dynamic")
     out["kv_cache"] = kv_cache
 
+    # The compile path (issue #505): the module's graphs are captured once and
+    # replayed from Rust (`torchnative.compile(model, backend="replay")`). The
+    # counters go into the result so that a number here is known to be a
+    # replayed one: `eager` and `refused` have to be zero for it to count.
+    compile_backend = task.get("compile")
+    out["compile"] = compile_backend
+    if compile_backend:
+        import torchnative.compile as tn_compile
+
+        tn_compile.replay_stats(reset=True)
+        tn_compile.attach_to_module(model, backend=compile_backend)
+
     def new_cache():
         # None lets transformers build its default DynamicCache (torch.cat per step).
         if kv_cache == "prealloc":
             from torchnative.kernels.kv_cache import PreallocatedCache
 
             return PreallocatedCache(config=model.config)
+        if kv_cache == "static":
+            # Written in place at `cache_position`, the shape a captured decode
+            # step needs. STATIC_CACHE_LEN long: the decode section and little more.
+            from transformers import StaticCache
+
+            return StaticCache(config=model.config, max_cache_len=STATIC_CACHE_LEN)
         return None
 
     # 3. Prefill Benchmarks (S in [128, 512])
@@ -521,6 +552,11 @@ def worker_main(task_json: str) -> None:
             "mean_prefill_tok_s": sum(tok_s_samples) / len(tok_s_samples),
         }
     out["prefill"] = prefill_results
+    if compile_backend:
+        # Per section: the prefill call and the decode step are different graphs,
+        # and one being replayed says nothing about the other.
+        stats = tn_compile.replay_stats(reset=True)
+        out["replay_stats_prefill"] = {k: (v[:3] if isinstance(v, list) else v) for k, v in stats.items()}
 
     # 4. Decode Benchmarks (128 steps from 5-token prompt)
     prompt_inputs = tokenizer(VERIFY_PROMPT, return_tensors="pt")
@@ -536,6 +572,11 @@ def worker_main(task_json: str) -> None:
             w_past = w_out.past_key_values
             w_cur = w_out.logits[:, -1, :].argmax(dim=-1, keepdim=True)
             _sync_device(w_cur, device_name)
+
+    # The compile path's counters, apart for the timed steps: they are what the
+    # decode number is made of, and the calls around them are other graphs.
+    replay_steps: Dict[str, Any] = {}
+    replay_other: Dict[str, Any] = {}
 
     decode_samples_ms: List[float] = []
     decode_tok_s_samples: List[float] = []
@@ -555,6 +596,8 @@ def worker_main(task_json: str) -> None:
             past = p_out.past_key_values
             tokens = [int(cur_tok[0, 0].cpu().item())]
 
+            if compile_backend:
+                _fold_replay_stats(replay_other, tn_compile.replay_stats(reset=True))
             t0_dec = time.perf_counter()
             for step in range(1, DECODE_STEPS):
                 s_out = model(cur_tok, past_key_values=past, use_cache=True)
@@ -563,6 +606,8 @@ def worker_main(task_json: str) -> None:
                 tok_id = int(cur_tok[0, 0].cpu().item())
                 tokens.append(tok_id)
             t1_dec = time.perf_counter()
+            if compile_backend:
+                _fold_replay_stats(replay_steps, tn_compile.replay_stats(reset=True))
 
         dec_ms = (t1_dec - t0_dec) * 1000.0
         decode_samples_ms.append(dec_ms)
@@ -588,6 +633,11 @@ def worker_main(task_json: str) -> None:
         g_ms = (t1_g - t0_g) * 1000.0
         gen_samples_ms.append(g_ms)
         gen_tok_s_samples.append(DECODE_STEPS / (g_ms / 1000.0))
+
+    if compile_backend:
+        _fold_replay_stats(replay_other, tn_compile.replay_stats(reset=True))
+        out["replay_stats_decode_steps"] = replay_steps
+        out["replay_stats_decode_other"] = replay_other
 
     out["decode"] = {
         "steps": DECODE_STEPS - 1,
@@ -1067,9 +1117,17 @@ def parse_args():
     parser.add_argument(
         "--kv-cache",
         default="dynamic",
-        choices=["dynamic", "prealloc"],
-        help="torchnative KV cache: transformers' DynamicCache (torch.cat per step) or "
-        "torchnative.kernels.kv_cache.PreallocatedCache",
+        choices=["dynamic", "prealloc", "static"],
+        help="torchnative KV cache: transformers' DynamicCache (torch.cat per step), "
+        "torchnative.kernels.kv_cache.PreallocatedCache, or transformers' StaticCache "
+        "(written in place; what --tn-compile replay needs)",
+    )
+    parser.add_argument(
+        "--tn-compile",
+        default=None,
+        choices=["replay"],
+        help="run torchnative through torchnative.compile(model, backend=...) (issue #505); "
+        "the result carries replay_stats",
     )
     parser.add_argument(
         "--tn-modes",
@@ -1209,6 +1267,7 @@ def main():
                             "profile": args.profile,
                             "gguf_dir": args.gguf_dir,
                             "kv_cache": args.kv_cache,
+                            "compile": args.tn_compile,
                         }
                         try:
                             tn_res = run_torchnative_task(

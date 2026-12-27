@@ -48,7 +48,8 @@ HERE = next(p for p in Path(__file__).resolve().parents if (p / "AGENTS.md").is_
 LEDGER = HERE / "suite_ledger.py"
 RUN_SH = HERE / "run.sh"
 
-GOOD_PYTHON = "/Volumes/macMini/thisisthepy/torchnative/.caches/spike-venv/bin/python"
+# The gate's own interpreter, so these cases also run on CI.
+GOOD_PYTHON = sys.executable
 
 
 # --------------------------------------------------------------------------
@@ -243,20 +244,21 @@ def _run_run_sh(tmp: Path, stage: Path, test_rc: int = 3):
     (target / "release" / "lib_C.dylib").write_bytes(b"not a dylib")
     vendor = tmp / "vendor"
     (vendor / "torch").mkdir(parents=True)
-    env = dict(os.environ)
+    # Without the outer gate's switches: TORCHNATIVE_GATE_NO_CRATE_TESTS=1 skips
+    # the fake `cargo test` that stops this run, and it then ran the whole gate,
+    # this suite included, without end (macOS shard 3, 2026-12-23).
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCHNATIVE_GATE_")}
     env["PATH"] = f"{_fake_cargo_dir(tmp, test_rc)}:{env['PATH']}"
     env["PYTHON"] = GOOD_PYTHON
     env["CARGO_TARGET_DIR"] = str(target)
     env["TORCHNATIVE_VENDOR_DIR"] = str(vendor)
     env["TORCH_C_STAGE"] = str(stage)
     proc = subprocess.run(["/bin/sh", str(RUN_SH)], env=env,
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, timeout=300)
     return proc.returncode, proc.stdout + proc.stderr
 
 
 def test_a_second_gate_in_the_same_stage_refuses_rather_than_racing():
-    if not Path(GOOD_PYTHON).exists():
-        return
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         stage = tmp / "stage"
@@ -271,8 +273,6 @@ def test_a_second_gate_in_the_same_stage_refuses_rather_than_racing():
 
 def test_a_lock_left_by_a_dead_run_does_not_wedge_the_stage():
     """Refusing is honest; refusing forever because a run crashed is not."""
-    if not Path(GOOD_PYTHON).exists():
-        return
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         stage = tmp / "stage"

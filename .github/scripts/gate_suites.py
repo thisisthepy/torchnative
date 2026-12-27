@@ -132,6 +132,8 @@ SUITES = {
     "bindings/test_dynamo_guards_diff.py": BOTH,
     "bindings/test_dynamo_guards_unit.py": BOTH,
     "bindings/test_dynamo_surface.py": BOTH,
+    # Issue #505: the settled part of a guard tree.
+    "bindings/test_guard_settle.py": BOTH,
     # Issue #372: the CompositeImplicitAutograd decomposition frame.
     "bindings/test_cia_frame.py": BOTH,
     "bindings/test_functional_ops.py": BOTH,
@@ -147,10 +149,12 @@ SUITES = {
     "bindings/test_isnan.py": BOTH,
     "bindings/test_jit_types.py": BOTH,
     "bindings/test_known_divergences.py": BOTH,
+    "bindings/test_native_rewrap.py": BOTH,
     # Issues #306, #380: packets with no `default` overload resolve by kind.
     "bindings/test_packet_overload.py": BOTH,
     "bindings/test_setitem.py": BOTH,
     "bindings/test_storagebuf.py": BOTH,
+    "bindings/test_storagemap.py": BOTH,
     "bindings/test_viewbase.py": BOTH,
     "bindings/test_wrapper_subclass.py": BOTH,
     "devices/coreml/test_ane_subgraph_components.py": LOCAL_ONLY,
@@ -183,10 +187,13 @@ SUITES = {
     "devices/mps/test_mpscb.py": BOTH,
     "devices/mps/test_mpssetitem.py": BOTH,
     "devices/mps/test_mpsextreme.py": BOTH,
+    "devices/mps/test_mpsevent.py": BOTH,
     "devices/mps/test_mpsfwd.py": BOTH,
     "devices/mps/test_mpsindex.py": BOTH,
     "devices/mps/test_mpsindexput.py": BOTH,
     "devices/mps/test_mpsdiv.py": BOTH,
+    "devices/mps/test_mpshalf.py": BOTH,
+    "devices/mps/test_mpscompile.py": BOTH,
     "devices/mps/test_mpsint32.py": BOTH,
     "devices/mps/test_mpsinplace.py": BOTH,
     "devices/mps/test_mpsrefuse.py": BOTH,
@@ -207,6 +214,7 @@ SUITES = {
     "devices/npu/test_npuwire.py": BOTH,
     "devices/npu/test_ovcache.py": BOTH,
     "devices/npu/test_ovpar.py": BOTH,
+    "devices/qnn/test_et_qnn.py": BOTH,
     "devices/qnn/test_qnn.py": BOTH,
     "devices/qnn/test_qnn_ops.py": BOTH,
     "devices/qnn/test_qnn_plan.py": BOTH,
@@ -235,12 +243,20 @@ SUITES = {
     "distributed/test_vfl.py": BOTH,
     "distributed/test_wireparity.py": BOTH,
     "export/test_compile_backend.py": BOTH,
+    "export/test_compile_replay.py": BOTH,
+    "export/test_decoder_layer.py": BOTH,
+    "export/test_float_run.py": BOTH,
+    "export/test_background_compile.py": BOTH,
+    "export/test_kept_graphs.py": BOTH,
+    "export/test_sliding_window.py": BOTH,
     "export/test_compile_dynamic.py": BOTH,
     "export/test_compile_nopep523.py": BOTH,
     "export/test_compile_refuse.py": BOTH,
     "export/test_compile_qwen3_decode.py": BOTH,
     "export/test_compile_skip.py": BOTH,
     "export/test_compile_static_cache.py": BOTH,
+    "export/test_compile_drafting.py": BOTH,
+    "export/test_compile_torch.py": BOTH,
     # Issue #315. macOS: the host shim is built with the `executorch` feature
     # there (install_shim.sh / run.sh), and a missing runtime is a FAIL. Linux:
     # the feature cannot exist on that target (torch_c/Cargo.toml), so the
@@ -290,8 +306,12 @@ SUITES = {
     "models/test_cbidentity.py": BOTH,
     "models/test_cbpath.py": BOTH,
     "models/test_gguf.py": BOTH,
+    "models/test_quantized_embedding.py": BOTH,
+    "models/test_gemma_quant.py": BOTH,
     "models/test_kvcache.py": BOTH,
     "models/test_cbwalls.py": BOTH,
+    "models/test_device_map.py": BOTH,
+    "models/test_expert_tiers.py": BOTH,
     "models/test_higgs.py": BOTH,
     "models/test_qwen3.py": BOTH,
     "models/test_stream.py": BOTH,
@@ -303,6 +323,10 @@ SUITES = {
     "numerics/test_q4ref.py": BOTH,
     "numerics/test_q4kwriter.py": BOTH,
     "numerics/test_qgemm.py": BOTH,
+    "numerics/test_tanh_lanes.py": BOTH,
+    "numerics/test_fixed_range.py": BOTH,
+    "numerics/test_packed_integers.py": BOTH,
+    "numerics/test_qprefill.py": BOTH,
     "numerics/test_promote0d.py": BOTH,
     "numerics/test_remeasure2.py": BOTH,
     "numerics/test_rngstate.py": BOTH,
@@ -313,6 +337,7 @@ SUITES = {
     "ops/test_equal_allclose.py": BOTH,
     "ops/test_fft.py": BOTH,
     "ops/test_glu.py": BOTH,
+    "ops/test_index_by_list.py": BOTH,
     "ops/test_indexsel.py": BOTH,
     "ops/test_last7.py": BOTH,
     "ops/test_metaemb.py": BOTH,
@@ -335,11 +360,16 @@ SUITES = {
     "ops/test_tail2.py": BOTH,
     "ops/test_tail3.py": BOTH,
     "ops/test_nanreduce_tri.py": BOTH,
+    "ops/test_num_threads.py": BOTH,
     "ops/test_tail4.py": BOTH,
     "ops/test_asstrided_inplace.py": BOTH,
+    "ops/test_meta_index_put.py": BOTH,
+    "ops/test_meta_inplace_arith.py": BOTH,
     "ops/test_elemstride.py": BOTH,
     "ops/test_empty_storage_slice.py": BOTH,
     "ops/test_extremum_index.py": BOTH,
+    "ops/test_log_softmax_sum.py": BOTH,
+    "ops/test_rows_by_index.py": BOTH,
     "ops/test_unsafe_index.py": BOTH,
     "ops/test_viewdtype_alias.py": BOTH,
     "ops/test_viewstride.py": BOTH,
@@ -351,6 +381,7 @@ SUITES = {
     "release/test_distquick.py": BOTH,
     "release/test_docrefs.py": BOTH,
     "release/test_executorch_vendor.py": BOTH,
+    "release/test_qnn_vendor.py": BOTH,
     "release/test_exir_vendor.py": BOTH,
     "release/test_ftwheel.py": BOTH,
     "release/test_layout.py": BOTH,
@@ -435,6 +466,38 @@ def check(on_disk):
         else:
             if which not in SHARDS:
                 problems.append(f"{name} has shard {which!r}, not one of {SHARDS}")
+    return problems
+
+
+#: Suites that run on upstream's torch although they mean torchnative's, each with the issue that ends it.
+UPSTREAM_TORCH = {}
+
+_IMPORTS_TORCH = re.compile(r"^\s*(?:import|from) (?:torch|transformers)\b", re.M)
+_ONTO_THE_PATH = re.compile(r"sys\.path\b")
+_THE_TREE = re.compile(r"""["']python["']|/python\b""")
+_REACHES_THE_SHIM = re.compile(r"\bimport _C\b|from test_shim import|PYTHONPATH|_aten_implemented")
+
+
+def wrong_torch(pytests=PYTESTS):
+    """Suites that import torch and never reach torchnative's, by name.
+
+    `run.sh` gives a suite the stage and `tests/_support`, and neither holds a
+    `torch`: without the vendored tree on its path a suite imports upstream's
+    and passes whatever torchnative does. Two suites did (#682). It reads the
+    text only: a suite may still reach torchnative and compare the wrong side.
+    """
+    problems, upstream = [], set()
+    for path in sorted(pathlib.Path(pytests).rglob("test_*.py")):
+        text = path.read_text(encoding="utf-8")
+        reaches = _REACHES_THE_SHIM.search(text) or (_ONTO_THE_PATH.search(text) and _THE_TREE.search(text))
+        if "__pycache__" in path.parts or not _IMPORTS_TORCH.search(text) or reaches:
+            continue
+        name = path.relative_to(pytests).as_posix()
+        upstream.add(name)
+        if name not in UPSTREAM_TORCH:
+            problems.append(f"{name} imports torch and would get upstream's: put torchnative/python on its path")
+    problems += [f"{name} is in UPSTREAM_TORCH and reaches torchnative's torch: remove the line"
+                 for name in sorted(set(UPSTREAM_TORCH) - upstream)]
     return problems
 
 
@@ -903,7 +966,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == "check":
-        problems = check(_disk(args.pytests))
+        problems = check(_disk(args.pytests)) + wrong_torch(args.pytests)
         for p in problems:
             print("gate_suites: FAIL -- " + p)
         if not problems:

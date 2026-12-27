@@ -1,5 +1,5 @@
 // torchnative's iOS example (examples/README.md, issue #437): the common task, SmolLM2-135M greedy,
-// 32 new tokens, in an iOS app on the arm64 simulator, checked against upstream's token ids.
+// 32 new tokens, in an iOS app on the arm64 simulator or an iPhone, checked against upstream's token ids.
 
 group = "org.thisisthepy.torchnative"
 version = "0.1.0"
@@ -10,18 +10,21 @@ plugins {
     alias(libs.plugins.python.multiplatform.bindings)
 }
 
+// Xcode exports PLATFORM_NAME to its build phases. Anything but an iPhone build is the simulator's.
+val forDevice = providers.environmentVariable("PLATFORM_NAME").orNull == "iphoneos"
+
 python {
     compileSdk = PY3_15_0
     // The Python half: `tn_example` (the common task, the same file as examples/android's).
     localLibraryPath = "src/commonMain/python"
-    // The simulator's variant, which registers its dependency install and the jit cross build for
-    // arm64-apple-ios-simulator.
-    iosSimulatorArm64()
+    // One variant, which registers its dependency install and the jit cross build for
+    // arm64-apple-ios-simulator, or arm64-apple-ios for a device (never run, README).
+    if (forDevice) iosArm64() else iosSimulatorArm64()
     sourceSets {
         val commonMain by getting {
             dependencies {
-                // The app's runtime is CPython 3.15.0t, so this must be the cp315t simulator wheel, which
-                // is built locally (README, "How it is built") and read from `local` below. PyPI's
+                // The app's runtime is CPython 3.15.0t, so this must be the cp315t wheel of the same
+                // platform, which is built locally (README, "How it is built") and read from `local` below. PyPI's
                 // cp313-abi3 iOS wheel cannot load on a free-threaded interpreter.
                 implementation("torchnative")
                 implementation("transformers")
@@ -44,7 +47,7 @@ python {
                 central {
                     setUrl("https://pypi.org/simple", "https://pypi.org/simple")
                 }
-                // torchnative's cp315t simulator wheel, from scripts/wheel/build.py --abi ft.
+                // torchnative's cp315t wheel, from scripts/wheel/build.py --abi ft.
                 local {
                     url = layout.buildDirectory.dir("wheels").get().asFile.toURI().toString()
                 }
@@ -64,8 +67,7 @@ python {
 }
 
 kotlin {
-    // The simulator only: the device wheel is not built yet (scripts/wheel/ftabi.py).
-    iosSimulatorArm64().binaries.framework {
+    (if (forDevice) iosArm64() else iosSimulatorArm64()).binaries.framework {
         // `Project` is what src/iosMain/app.xcodeproj imports (it comes from toolchain's usage-example).
         baseName = "Project"
         isStatic = true

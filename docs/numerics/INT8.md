@@ -59,7 +59,7 @@ other checkout, CI and the wheel builds failed at resolution. It is now:
 | | |
 |---|---|
 | `torchnative/rust/torch_c/Cargo.toml` | `[patch.crates-io] candle-core = { path = "../../vendor/candle-core" }` |
-| `torchnative/rust/vendor/candle-core/` | **committed.** The published crate plus the patch, 113 files, 1.9 MB |
+| `torchnative/rust/vendor/candle-core/` | **generated, not committed** (issue #498). The published crate plus the patch, 113 files, 1.9 MB, written by `scripts/vendor/vendor_candle.sh` before every build |
 | `torchnative/rust/vendor/int8-candle-0.11.0-cpu.patch` | the only place the fork is edited |
 | `scripts/vendor/vendor_candle.sh` | regenerates the tree; `--check` rebuilds it in a temp dir and diffs |
 
@@ -169,7 +169,7 @@ moves to AGREES, which is why neither crate is vendored on its own.
 | | |
 |---|---|
 | `torchnative/rust/torch_c/Cargo.toml` | `[patch.crates-io] candle-metal-kernels = { path = "../../vendor/candle-metal-kernels" }` |
-| `torchnative/rust/vendor/candle-metal-kernels/` | **committed.** The published crate plus the patch, 984 KB |
+| `torchnative/rust/vendor/candle-metal-kernels/` | **generated, not committed** (issue #498). The published crate plus the patch, 984 KB |
 | `torchnative/rust/vendor/int8-candle-metal-kernels-0.11.0.patch` | the only place this fork is edited |
 | `scripts/vendor/vendor_candle.sh` | now loops over **both** crates; `--check` covers both |
 

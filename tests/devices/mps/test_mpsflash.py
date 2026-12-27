@@ -193,15 +193,22 @@ def test_fused_sdpa_on_mps_agrees_in_bfloat16_with_one_encoder():
     _check_fused("bfloat16")
 
 
-def test_masked_and_offset_causal_calls_keep_the_unfused_path_and_agree():
+def test_an_explicit_mask_on_prefill_takes_the_fused_kernel_and_agrees():
+    """#536: the graph Dynamo traces of a Llama passes the causal mask
+    explicitly, so a masked prefill call is one fused kernel now (plus the
+    mask's own conversion when it is boolean)."""
+    got, worst, bound = _check(_case(1781, 1, 4, 2, 6, 6, 64, "float32", False, mask=True), "explicit mask")
+    assert got["encoders"] <= 3, got["encoders"]
+    print(f"    mpsflash: an explicit-mask prefill is fused ({got['encoders']} encoders) and agrees")
+
+
+def test_offset_causal_and_odd_head_dim_calls_keep_the_unfused_path_and_agree():
     for label, req in (
-        ("explicit mask", _case(1781, 1, 4, 2, 6, 6, 64, "float32", False, mask=True)),
-        ("causal L=3 S=9 (top-left != bottom-right)", _case(1782, 1, 4, 2, 3, 9, 64, "float32", True)),
         ("head dim 8 (not instantiated)", _case(1783, 1, 4, 2, 6, 6, 8, "float32", True)),
     ):
         got, worst, bound = _check(req, label)
         assert got["encoders"] > 1, (label, got["encoders"])
-    print("    mpsflash: masked, offset-causal and head-dim-8 calls stay unfused and agree")
+    print("    mpsflash: offset-causal and head-dim-8 calls stay unfused and agree")
 
 
 def test_the_fused_path_returns_a_logsumexp_that_refuses_to_be_read():

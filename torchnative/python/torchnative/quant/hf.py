@@ -52,9 +52,13 @@ is all it covers; activations stay dense; there is no calibration and no
 importance matrix. This module adds a door, not a method.
 """
 
+import re
+
 import torch
 
-from . import FORMATS, QuantizedLinear
+from . import (
+    _HANDLES, _LAYERS, FORMATS, QuantizedEmbedding, QuantizedLinear, _quantized_embedding_op, _quantized_linear_srq_op,
+)
 
 # transformers is imported at module scope on purpose. `torchnative.quant`
 # reaches this module only through its PEP 562 `__getattr__`, so a machine
@@ -82,16 +86,13 @@ _MISSING_SHIM = (
 
 
 _TIED = (
-    "{name}.weight is tied to another parameter, so the checkpoint does not contain "
-    "it -- no tensor arrives for this layer, and there is nothing to quantise before "
-    "the load. Quantising it afterwards would also break the tie and *cost* memory: "
-    "the dense copy stays alive inside the embedding and the quantised head is an "
-    "additional one (2.10x all-in against 2.38x leaving it dense, docs/graph/QUANT2.md §5.4)."
+    "{name}.weight is tied to a parameter that is not an nn.Embedding's table, so the "
+    "checkpoint has no tensor for this layer and there is nothing to quantise before the load."
 )
 
 _TIED_WAY_OUT = (
     "Leave it in modules_to_not_convert -- that is what the default does -- or call "
-    "torchnative.quant.quantize_ on the loaded model and take both costs knowingly."
+    "torchnative.quant.quantize_ on the loaded model."
 )
 
 # Integer dtypes a caller may reasonably put in `dtype=` meaning "quantise the
@@ -159,9 +160,8 @@ class TorchnativeConfig(QuantizationConfigMixin):
             last parameter, and every tied weight. On SmolLM2-135M that is
             `lm_head`, and the choice is not arbitrary in either direction:
             `lm_head` is 63% of the parameters and the layer whose error lands
-            straight on the logits, and because the model ties it to the
-            embedding, replacing it *breaks the tie and costs memory* -- 2.10x
-            all-in against 2.38x with it left dense (docs/graph/QUANT2.md §5.4).
+            straight on the logits. Converted, a head tied to the embedding stays
+            tied: both read the same blocks (`QuantizedEmbedding`).
             Pass `[]` to convert everything including it, or a list of names to
             choose exactly. The resolved list is recorded on the quantizer and
             reported by `model.torchnative_quantization`, so which behaviour
@@ -346,17 +346,22 @@ class TorchnativeHfQuantizer(HfQuantizer):
         self.modules_to_not_convert = sorted(skip)
 
         tied_keys = getattr(model, "all_tied_weights_keys", None) or {}
-        tied = set()
+        tied = {}
         for a, b in tied_keys.items():
-            tied.add(a.removesuffix(".weight"))
-            tied.add(b.removesuffix(".weight"))
+            a, b = a.removesuffix(".weight"), b.removesuffix(".weight")
+            tied[a], tied[b] = b, a
+        modules = dict(model.named_modules())
 
         refused = []
         for parent_name, parent in list(model.named_modules()):
             for child_name, child in list(parent.named_children()):
+                full = f"{parent_name}.{child_name}" if parent_name else child_name
+                if gguf_formats and f"{full}.weight" in gguf_formats and QuantizedEmbedding.takes(child):
+                    QuantizedEmbedding.pending(child)
+                    self.converted.append(full)
+                    continue
                 if not isinstance(child, torch.nn.Linear):
                     continue
-                full = f"{parent_name}.{child_name}" if parent_name else child_name
                 if not should_convert_module(full, skip):
                     self.skipped.append((full, "modules_to_not_convert"))
                     continue
@@ -366,13 +371,24 @@ class TorchnativeHfQuantizer(HfQuantizer):
                         self.skipped.append((full, "dense in GGUF"))
                         continue
                 else:
-                    if full in tied:
-                        refused.append((full, _TIED.format(name=full), _TIED_WAY_OUT))
-                        continue
                     layer_fmt = fmt
                     why = _probe_shape(layer_fmt, child.in_features)
                     if why is not None:
                         refused.append((full, why, _SHAPE_WAY_OUT))
+                        continue
+                    if full in tied:
+                        table = modules.get(tied[full])
+                        if not QuantizedEmbedding.takes(table):
+                            refused.append((full, _TIED.format(name=full), _TIED_WAY_OUT))
+                            continue
+                        # One tensor arrives, for the table; the head gets its blocks.
+                        head = QuantizedLinear(child.in_features, child.out_features, None, child.bias, fmt)
+                        setattr(parent, child_name, head)
+                        QuantizedEmbedding.pending(table, fmt, [head])
+                        model.all_tied_weights_keys = {
+                            k: v for k, v in tied_keys.items() if f"{full}.weight" not in (k, v)
+                        }
+                        self.converted += [full, tied[full]]
                         continue
                 if child.weight.device.type != "meta":
                     self.swapped_before_weights = False
@@ -424,7 +440,7 @@ class TorchnativeHfQuantizer(HfQuantizer):
 
     def param_needs_quantization(self, model, param_name, **kwargs):
         module, tensor_name = get_module_from_name(model, param_name)
-        return tensor_name == "weight" and isinstance(module, QuantizedLinear)
+        return tensor_name == "weight" and isinstance(module, (QuantizedLinear, QuantizedEmbedding))
 
     def get_quantize_ops(self):
         return _QuantizeOnLoad(self)
@@ -435,7 +451,7 @@ class TorchnativeHfQuantizer(HfQuantizer):
         unfilled = [
             name
             for name, module in model.named_modules()
-            if isinstance(module, QuantizedLinear) and module.qweight is None
+            if isinstance(module, (QuantizedLinear, QuantizedEmbedding)) and module.qweight is None
         ]
         if unfilled:
             raise RuntimeError(
@@ -526,6 +542,361 @@ class _LoadReport:
     __repr__ = __str__
 
 
+# -- Gemma's QAT checkpoints (issue #596) -----------------------------------
+#
+# `google/gemma-4-E4B-it-qat-mobile-transformers` stores its weights in 2, 4 and 8
+# bits. transformers' `gemma` quantizer keeps them packed and unpacks a whole weight
+# in every forward, which for the head of that model takes several gigabytes.
+# The same integers fit into the blocks that `_C._quantized_linear` multiplies.
+
+_ONE = 0x3C00  # 1.0 as a float16
+
+
+def _q4_0_blocks(packed):
+    """`(rows, columns / 2)` bytes of two 4-bit values each, as `q4_0` blocks of scale 1."""
+    import numpy as np
+
+    half = packed.reshape(-1, 2, 8)
+    first, second = half[:, 0], half[:, 1]  # values 0 to 15 and 16 to 31 of a block
+    blocks = np.empty((len(half), 18), np.uint8)
+    blocks[:, 0], blocks[:, 1] = _ONE & 0xFF, _ONE >> 8
+    blocks[:, 2::2] = (first & 0x0F) | (second << 4)
+    blocks[:, 3::2] = (first >> 4) | (second & 0xF0)
+    return blocks
+
+
+def _q2_k_blocks(packed):
+    """`(rows, columns / 4)` bytes of four 2-bit values each, as `q2_k` blocks of scale 1."""
+    import numpy as np
+
+    quarter = packed.reshape(-1, 2, 4, 8)  # a block is two groups of 128 values, which it stores 32 apart
+    blocks = np.empty((len(quarter), 84), np.uint8)
+    blocks[:, :16] = 0x21  # of every 16 values: scale 1, and 2 is taken off
+    values = blocks[:, 16:80].reshape(-1, 2, 8, 4)
+    for place in range(4):
+        byte = np.zeros(quarter.shape[:2] + (8,), np.uint8)
+        for part in range(4):
+            byte |= ((quarter[:, :, part] >> (2 * place)) & 3) << (2 * part)
+        values[:, :, :, place] = byte
+    blocks[:, 16:80] = values.reshape(-1, 64)
+    blocks[:, 80::2], blocks[:, 81::2] = _ONE & 0xFF, _ONE >> 8
+    return blocks
+
+
+def _q8_0_blocks(values):
+    """`(rows, columns)` 8-bit values as `q8_0` blocks of scale 1."""
+    import numpy as np
+
+    values = values.reshape(-1, 32)
+    blocks = np.empty((len(values), 34), np.uint8)
+    blocks[:, 0], blocks[:, 1] = _ONE & 0xFF, _ONE >> 8
+    blocks[:, 2:] = values.view(np.uint8)
+    return blocks
+
+
+# bits: the format that holds them, its block size, and the conversion
+_GEMMA_FORMATS = {2: ("q2_k", 256, _q2_k_blocks), 4: ("q4_0", 32, _q4_0_blocks), 8: ("q8_0", 32, _q8_0_blocks)}
+_ROWS_AT_ONCE = 4096
+
+
+class GemmaQuantizedLinear(QuantizedLinear):
+    """transformers' `gemma_quant.QuantizedLinear`, multiplying its integers in blocks.
+
+    The blocks hold the integers of the checkpoint, exactly: their own scale is 1. The
+    scale of each output is applied to the product, in float32, so no scale is rounded
+    to the float16 of a block. The kernel multiplies the 8-bit integers of the input as they are.
+    """
+
+    def __init__(self, layer):
+        fmt, _, self._to_blocks = _GEMMA_FORMATS[layer.num_bits]
+        super().__init__(layer.in_features, layer.out_features, None, layer.bias, fmt)
+        self.num_bits = layer.num_bits
+        for name in ("weight", "weight_scale", "input_activation_scale", "output_activation_scale"):
+            self.register_parameter(name, getattr(layer, name))
+
+    @staticmethod
+    def takes(layer):
+        """Whether every row of `layer` is a whole number of blocks."""
+        known = _GEMMA_FORMATS.get(layer.num_bits)
+        return known is not None and layer.in_features % known[1] == 0
+
+    def map(self, path, offset):
+        """Leave the packed weight in its file: the kernel multiplies from there."""
+        self.qweight = torch._C._PackedIntegers(path, offset, (self.out_features, self.in_features), self.num_bits, False)
+        self.format = f"{self.num_bits} bits, in the file"
+        del self._parameters["weight"]
+
+    def adopt(self, weight):
+        """Take the packed weight, some rows at a time and never unpacked."""
+        import io
+
+        if self.qweight is not None:
+            raise ValueError("this layer has its weight already")
+        if weight.shape != self.weight.shape:
+            raise ValueError(f"a packed weight of shape {tuple(weight.shape)} for {tuple(self.weight.shape)}")
+        packed = weight.detach().numpy()
+        blob = io.BytesIO()
+        for start in range(0, len(packed), _ROWS_AT_ONCE):
+            blob.write(self._to_blocks(packed[start:start + _ROWS_AT_ONCE]))
+        self.qweight = torch._C._quantized_from_blob(
+            blob.getvalue(), [self.out_features, self.in_features], self.format
+        )
+        del self._parameters["weight"]
+
+    def forward(self, x):
+        from transformers.integrations.gemma_quant import apply_srq
+
+        if x.dtype is torch.float32:
+            return self._multiply(x)
+        # transformers divides by the scale in the dtype of `x`. The kernel finds the same integers again.
+        return self._multiply(apply_srq(x, self.input_activation_scale).to(torch.float32)).to(x.dtype)
+
+    def _multiply(self, x):
+        if torch.compiler.is_compiling():
+            return _quantized_linear_srq_op(x, self._handle)
+        return torch._C._quantized_linear_srq(
+            x, self.qweight, self.input_activation_scale, self.weight_scale, self.output_activation_scale, self.bias
+        )
+
+
+class _MappedLinear(QuantizedLinear):
+    """A layer whose dense weight stays in its file."""
+
+    # Gemma 4 asks a layer for the dtype of its weight before it converts an image to it.
+    weight = property(lambda self: self.qweight)
+
+
+class _PackedTable:
+    """The table of a packed embedding, unpacked only in the rows that are read.
+
+    Gemma 4 reads `embed_tokens.weight[pad_token_id, :]` in every forward, for which
+    transformers unpacks all of the table.
+    """
+
+    def __init__(self, embedding):
+        self._embedding = embedding
+
+    shape = property(lambda self: torch.Size((self._embedding.num_embeddings, self._embedding.embedding_dim)))
+    dtype = property(lambda self: self._embedding.output_dtype)
+    device = property(lambda self: self._embedding.embedding_scale.device)
+
+    def __getitem__(self, index):
+        row, *rest = index if isinstance(index, tuple) else (index,)
+        if type(row) is not int:
+            return self._whole()[index]
+        values = self._embedding.rows(torch.tensor(range(self.shape[0])[row]))
+        return values[tuple(rest)] if rest else values
+
+    def _whole(self):
+        return self._embedding.rows(torch.arange(self.shape[0]))
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self._whole(), name)
+
+
+def _tensors_in_files(model, files, conversions):
+    """`{parameter: (path, offset, dtype, shape)}` of a model's safetensors files.
+
+    `conversions` is what the loader renames the names in the files with.
+    """
+    import copy
+    import json
+
+    from transformers.core_model_loading import WeightRenaming, rename_source_key
+
+    if not files or not all(str(path).endswith(".safetensors") for path in files):
+        return {}
+    conversions = copy.deepcopy(conversions)  # they note what they were used for
+    if not all(isinstance(conversion, WeightRenaming) for conversion in conversions):
+        return {}  # what is stored is not what the model holds
+    names, prefix, found = model.state_dict(), model.base_model_prefix, {}
+    for path in files:
+        with open(path, "rb") as file:
+            size = int.from_bytes(file.read(8), "little")
+            header = json.loads(file.read(size))
+        for key, tensor in header.items():
+            if key != "__metadata__":
+                name = rename_source_key(key, conversions, [], prefix, names)[0]
+                found[name if name in names else key] = (
+                    str(path), 8 + size + tensor["data_offsets"][0], tensor["dtype"], tuple(tensor["shape"]))
+    return found
+
+
+def _gemma_quantizer(base):
+    """transformers' `GemmaQuantizer`, `base`, with the products done in blocks where they hold the weight."""
+    from transformers.integrations import gemma_quant
+
+    class PackedEmbedding(gemma_quant.QuantizedEmbedding):
+        weight = property(_PackedTable)
+        qweight = None  # the table, if it stays in its file
+
+        def map(self, path, offset):
+            """Leave the table in its file, where a token reads one row."""
+            self.qweight = torch._C._PackedIntegers(path, offset, tuple(self.weight.shape), self.num_bits)
+            self._handle = next(_HANDLES)
+            _LAYERS[self._handle] = self
+            del self._parameters["embedding_quantized"]
+
+        def rows(self, ids):
+            """Rows of the table, without `scalar_embed_scale`."""
+            scale = self.embedding_scale[ids]
+            if self.qweight is None:
+                return self._dequantize_weights(self.embedding_quantized[ids], scale)
+            if torch.compiler.is_compiling():
+                values = _quantized_embedding_op(ids, self._handle)
+            else:
+                values = torch._C._quantized_embedding(ids, self.qweight)
+            scale = scale.repeat_interleave(self.embedding_dim // scale.shape[-1], dim=-1)
+            return values.to(self.output_dtype) * scale.to(self.output_dtype)
+
+        def forward(self, input_ids):
+            return (self.rows(input_ids) * self.scalar_embed_scale).to(self.output_dtype)
+
+        def adopt(self, scale):
+            """Take the scales, of which a row may have several, one for each stretch of its values.
+
+            transformers' forward applies them, but a newer loader (5.23) refuses the checkpoint for
+            them: the layer is made for one. Gemma 4 E4B has 42, one for each of its layers.
+            """
+            rows, stretches = scale.shape
+            if rows != self.num_embeddings or self.embedding_dim % stretches:
+                raise ValueError(f"scales of shape {tuple(scale.shape)} for a table of {tuple(self.weight.shape)}")
+            self.embedding_scale = torch.nn.Parameter(scale, requires_grad=False)
+            self.embedding_scale._is_hf_initialized = True
+
+    class TorchnativeGemmaQuantizer(base):
+        def __init__(self, quantization_config, **kwargs):
+            super().__init__(quantization_config, **kwargs)
+            self.converted, self.left, self.adopted, self.mapped = [], [], set(), []
+            self._devices = {"cpu"}
+            self._model = None  # while it is loaded
+            self._to_map = None  # the names of tied weights and the files, until the names in them are known
+
+        def validate_environment(self, *args, **kwargs):
+            super().validate_environment(*args, **kwargs)
+            device_map = kwargs.get("device_map")
+            if device_map is not None:
+                places = device_map.values() if isinstance(device_map, dict) else [device_map]
+                self._devices = {str(place) for place in places}
+
+        def _process_model_before_weight_loading(self, model, **kwargs):
+            super()._process_model_before_weight_loading(model, **kwargs)
+            reason = None
+            if self._devices != {"cpu"}:
+                reason = f"the model goes to {sorted(self._devices)}, not to the CPU"
+            tied = {name for pair in (getattr(model, "all_tied_weights_keys", None) or {}).items() for name in pair}
+            for name, module in list(model.named_modules()):
+                if type(module) is gemma_quant.QuantizedEmbedding:
+                    module.__class__ = PackedEmbedding
+                elif type(module) is gemma_quant.QuantizedLinear:
+                    if reason or f"{name}.weight" in tied or not GemmaQuantizedLinear.takes(module):
+                        self.left.append(name)
+                    else:
+                        model.set_submodule(name, GemmaQuantizedLinear(module))
+                        self.converted.append(name)
+            if self.left:
+                reason = reason or "their widths, bits or a tied weight do not fit into blocks without loss"
+                logger.warning(
+                    f"{len(self.left)} of {len(self.left) + len(self.converted)} quantized Gemma layers run in "
+                    f"transformers' own code, which unpacks the whole weight in every forward ({reason}), "
+                    f"e.g. {self.left[0]}"
+                )
+            self._to_map = None if self._devices != {"cpu"} else (tied, kwargs.get("checkpoint_files"))
+            self._model = model
+            if not hasattr(base, "get_new_dtype"):
+                # An older loader (5.15) does not ask that, and does not cast what is converted.
+                self.pre_quantized = False
+
+        def update_weight_conversions(self, weight_conversions, *model):  # transformers 5.23 passes the model too
+            # The first place that is told all the names, with the `key_mapping` of the caller:
+            # one who loads the text part of a larger model alone renames its tensors with that.
+            conversions = super().update_weight_conversions(weight_conversions, *model)
+            if self._to_map is not None:
+                (tied, files), self._to_map = self._to_map, None
+                self._map_all(self._model, tied, _tensors_in_files(self._model, files, conversions))
+            return conversions
+
+        def _map_all(self, model, tied, stored):
+            for name, module in list(model.named_modules()):
+                if type(module) is PackedEmbedding:
+                    self._map_table(name, module, stored)
+                elif type(module) is GemmaQuantizedLinear:
+                    self._map_packed(name, module, stored)
+                elif type(module) is torch.nn.Linear and f"{name}.weight" not in tied:
+                    self._map_linear(model, name, module, stored)
+            if self.mapped:
+                # The loader finds these in the checkpoint and no longer in the model.
+                known = set(model._keys_to_ignore_on_load_unexpected or ())
+                model._keys_to_ignore_on_load_unexpected = known | {f"{re.escape(name)}$" for name in self.mapped}
+
+        def _map_table(self, name, module, stored):
+            name = f"{name}.embedding_quantized"
+            path, offset, dtype, shape = stored.get(name, (None, 0, None, None))
+            if (path and dtype in ("U8", "I8") and shape == tuple(module.embedding_quantized.shape)
+                    and module.embedding_dim * module.num_bits % 8 == 0):
+                module.map(path, offset)
+                self.mapped.append(name)
+
+        def _map_packed(self, name, module, stored):
+            path, offset, dtype, shape = stored.get(f"{name}.weight", (None, 0, None, None))
+            if (path and dtype in ("U8", "I8") and shape == tuple(module.weight.shape)
+                    and torch._C._PackedIntegers.kernel() != "plain"):
+                module.map(path, offset)
+                self.mapped.append(f"{name}.weight")
+
+        def _map_linear(self, model, name, module, stored):
+            """A layer that is stored in bfloat16 and would be widened to twice its bytes."""
+            path, offset, stored_as, shape = stored.get(f"{name}.weight", (None, 0, None, None))
+            if path and stored_as == "BF16" and module.weight.dtype == torch.float32 and shape == tuple(module.weight.shape):
+                weight = torch._C._quantized_mapped(path, offset, shape, "bf16", False)
+                model.set_submodule(
+                    name, _MappedLinear(module.in_features, module.out_features, weight, module.bias, "bf16"))
+                self.mapped.append(f"{name}.weight")
+
+        def get_quantize_ops(self):
+            return _QuantizeOnLoad(self)
+
+        def param_needs_quantization(self, model, param_name, **kwargs):
+            module, tensor_name = get_module_from_name(model, param_name)
+            return (tensor_name == "weight" and isinstance(module, GemmaQuantizedLinear)
+                    or tensor_name == "embedding_scale" and isinstance(module, PackedEmbedding))
+
+        def get_new_dtype(self, converter, param, dtype):
+            # The loader gives an operation only to tensors that a quantizer makes out of
+            # a dense checkpoint, and casts those to the dtype of the model. This is
+            # where it asks about each tensor of a quantized checkpoint before it reads it.
+            if self.param_needs_quantization(self._model, converter.target_patterns[0]):
+                converter.quantization_operation = self.get_quantize_ops()
+                return None
+            return super().get_new_dtype(converter, param, dtype)
+
+        def _process_model_after_weight_loading(self, model, **kwargs):
+            self._model = None
+            self.pre_quantized = True
+            missing = [name for name in self.converted if model.get_submodule(name).qweight is None]
+            if missing:
+                raise RuntimeError(f"the checkpoint has no weight for {len(missing)} quantized layers, e.g. {missing[0]}")
+            return super()._process_model_after_weight_loading(model, **kwargs)
+
+        @property
+        def is_serializable(self):
+            return not (self.converted or self.mapped)  # those are not in `state_dict()`
+
+    return TorchnativeGemmaQuantizer
+
+
+def _register_gemma():
+    """Take over transformers' `gemma` quantizer, where there is one and this torch has the block products."""
+    from transformers.quantizers.auto import AUTO_QUANTIZER_MAPPING
+
+    base = AUTO_QUANTIZER_MAPPING.get("gemma")
+    if base is None or not hasattr(torch._C, "_quantized_from_blob") or base.__name__ == "TorchnativeGemmaQuantizer":
+        return
+    AUTO_QUANTIZER_MAPPING["gemma"] = _gemma_quantizer(base)
+
+
 def _register():
     """Put the name in transformers' tables. Idempotent, and inert until used.
 
@@ -549,3 +920,4 @@ def _register():
 
 
 _register()
+_register_gemma()

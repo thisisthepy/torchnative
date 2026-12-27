@@ -297,6 +297,10 @@
     "aten::bitwise_xor.Tensor(Tensor self, Tensor other) -> Tensor",
     "aten::bitwise_xor.Scalar(Tensor self, Scalar other) -> Tensor"
   ],
+  "__rshift__": [
+    "aten::__rshift__.Scalar(Tensor self, Scalar other) -> Tensor",
+    "aten::__rshift__.Tensor(Tensor self, Tensor other) -> Tensor"
+  ],
   "__xor__": [
     "aten::bitwise_xor.Tensor(Tensor self, Tensor other) -> Tensor",
     "aten::bitwise_xor.Scalar(Tensor self, Scalar other) -> Tensor"
@@ -531,6 +535,9 @@
   "masked_scatter": [
     "aten::masked_scatter(Tensor self, Tensor mask, Tensor source) -> Tensor"
   ],
+  "masked_scatter_": [
+    "aten::masked_scatter_(Tensor(a!) self, Tensor mask, Tensor source) -> Tensor(a!)"
+  ],
   "prod": [
     "aten::prod(Tensor self, *, ScalarType? dtype=None) -> Tensor",
     "aten::prod.dim_int(Tensor self, int dim, bool keepdim=False, *, ScalarType? dtype=None) -> Tensor"
@@ -667,6 +674,9 @@
   "floor_divide": [
     "aten::floor_divide(Tensor self, Tensor other) -> Tensor",
     "aten::floor_divide.Scalar(Tensor self, Scalar other) -> Tensor"
+  ],
+  "bincount": [
+    "aten::bincount(Tensor self, Tensor? weights=None, SymInt minlength=0) -> Tensor"
   ],
   "histc": [
     "aten::histc(Tensor self, int bins=100, Scalar min=0, Scalar max=0) -> Tensor"

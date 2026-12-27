@@ -11,6 +11,7 @@ torch at module import time).
 
 import enum
 import sys
+import threading
 import types
 import weakref
 
@@ -53,7 +54,20 @@ class GlobalStateGuard:
         return d
 
     def check(self):
-        return self._st == self._snapshot()
+        """`self._st == self._snapshot()`, which every call of a compiled frame asks, without the dictionary."""
+        import torch
+        st = self._st
+        try:
+            return (st["grad_mode"] == torch.is_grad_enabled()
+                    and st["torch_function"] == torch._C._is_torch_function_enabled()
+                    and st["deterministic"] == torch.are_deterministic_algorithms_enabled()
+                    and st["warn_only"] == torch.is_deterministic_algorithms_warn_only_enabled()
+                    and st["num_threads"] == torch.get_num_threads()
+                    and st["default_dtype"] == torch.get_default_dtype()
+                    and st["autocast"] == (torch.is_autocast_enabled("cpu"), torch.get_autocast_dtype("cpu"),
+                                           torch.is_autocast_cache_enabled()))
+        except NotImplementedError:  # a getter this shim lacks reads as None in the snapshot
+            return st == self._snapshot()
 
     def reason(self):
         cur = self._snapshot()
@@ -82,9 +96,26 @@ class LeafGuard:
         return GuardDebugInfo(False, self._vcp, 0, self._user_stack)
 
 
+#: The relational guards that took state during the root evaluation running on
+#: this thread (issue #505). A root used to walk its whole tree after every
+#: evaluation to find them (2,400 managers for one SmolLM2-135M decode graph,
+#: for a handful of such guards); now each one says so when it takes state.
+_EVALUATING = threading.local()
+
+
 class RelationalGuard(LeafGuard):
     def reset_state(self):
         pass
+
+    def _took_state(self):
+        """Called by a subclass whenever a check leaves state behind. Inside a
+        root evaluation the guard is reset when that evaluation ends; checked on
+        its own, it is reset at the end of its root's next evaluation."""
+        touched = getattr(_EVALUATING, "touched", None)
+        if touched is not None:
+            touched.append(self)
+        elif self._root is not None:
+            self._root.__dict__.setdefault("_stray", []).append(self)
 
 
 def _eq(a, b, false_on_error=True):
@@ -309,6 +340,7 @@ class OBJECT_ALIASING(RelationalGuard):
     def check_nopybind(self, v):
         if self._first is _SENTINEL:
             self._first = v
+            self._took_state()
             return True
         return self._first is v
 
@@ -326,6 +358,8 @@ class NO_TENSOR_ALIASING(RelationalGuard):
         k = id(v)
         if k in self._seen:
             return False
+        if not self._seen:
+            self._took_state()
         self._seen.add(k)
         return True
 
@@ -340,6 +374,7 @@ class STORAGE_OVERLAPPING(RelationalGuard):
         self._ck.reset()
 
     def check_nopybind(self, v):
+        self._took_state()
         return self._ck.add(self._ov, v)
 
 
@@ -468,7 +503,12 @@ def _tls_dispatch_state():
         return None
 
 
+_UNSET = object()
+
+
 class TENSOR_MATCH(LeafGuard):
+    _fast = _UNSET
+
     def __init__(self, root, value, sizes, strides, name, vcp, us, ptype, dispatch_keys):
         super().__init__(root, vcp, us)
         self._name = name
@@ -510,7 +550,27 @@ class TENSOR_MATCH(LeafGuard):
                     return f"tensor '{self._name}' stride mismatch at index {i}. expected {k}, actual {v.stride(i)}"
         return None
 
+    def _fast_arguments(self):
+        """What `TensorBase._guard_same` compares in one call (issue #505), or `None`.
+
+        Only for a strided tensor on a shim that has the method. `_fail` stays the
+        comparison that decides: the one call can only say "all of it matches".
+        """
+        try:
+            import torch
+            if self._layout is not torch.strided or not hasattr(self._pt, "_guard_same"):
+                return None
+            return (self._dtype, self._dev, bool(self._rg), tuple(self._sizes), tuple(self._strides))
+        except Exception:
+            return None
+
     def check_nopybind(self, v):
+        if type(v) is self._pt:
+            fast = self._fast
+            if fast is _UNSET:
+                fast = self._fast = self._fast_arguments()
+            if fast is not None and v._guard_same(*fast):
+                return True
         return self._fail(v) is None
 
     def check_verbose(self, v):
@@ -748,6 +808,115 @@ class _OffAcc(TensorPropertyGuardAccessor):
 
 
 # ---------------------------------------------------------------- managers
+#: Bumped whenever any guard tree gains a leaf or an accessor. A root's
+#: flattened plan (`_plan_for`) is valid for the count it was built at.
+_TREE_EDITS = [0]
+
+#: Evaluations a root passes in Python before its tree is flattened: a tree is
+#: still being built while its first checks run, and most are checked once.
+_PLAN_AFTER = 3
+
+
+def _plan_ops(mgr, ops, sets):
+    """`mgr`'s subtree as `torch._C._GuardPlan` operations, in the order `_check` walks it.
+
+    Nine kinds of leaf and thirteen kinds of accessor are spelled out (a pointer
+    comparison, a lookup or a field each), and so is a dictionary manager's
+    walk over its keyed managers (`_plan_manager`); every other object is
+    handed over as its own bound method, so the plan asks it the question the
+    walk would. The codes are `guard_plan.rs`'s.
+    """
+    for g in mgr._leaf:
+        t = type(g)
+        if t is TYPE_MATCH or t is FAKE_SCRIPT_TYPE_MATCH:
+            ops.append((0, g._t))
+        elif t is ID_MATCH:
+            ops.append((1, g._id))
+        elif t is NONE_MATCH:
+            ops.append((2,))
+        elif t is NOT_NONE:
+            ops.append((3,))
+        elif t is TRUE_MATCH:
+            ops.append((4,))
+        elif t is FALSE_MATCH:
+            ops.append((5,))
+        elif t is EQUALS_MATCH:
+            ops.append((6, g._v, g.check_nopybind))
+        elif t is DICT_CONTAINS and type(g._c) is bool:
+            ops.append((7, g._k, g._c, g.check_nopybind))
+        elif t is TENSOR_MATCH and g._fast_arguments() is not None:
+            ops.append((8, id(g._pt)) + g._fast_arguments())
+        elif t is DIMENSION_DYNAMIC_MARKING_GUARD and g._all_absent:
+            ops.append((9,))
+        elif t is NO_TENSOR_ALIASING:
+            ops.append((10, sets.setdefault(id(g), len(sets))))
+        elif t is LENGTH_CHECK and type(g._n) is int:
+            ops.append((37, g._n))
+        elif t is DICT_LENGTH and type(g._n) is int:
+            ops.append((38, g._n))
+        else:
+            ops.append((11, g.check_nopybind))
+    for a in mgr._acc:
+        t = type(a)
+        if t is DictGetItemGuardAccessor:
+            ops.append((20, a._key))
+        elif t is GetGenericDictGuardAccessor:
+            ops.append((21,))
+        elif t is GetAttrGuardAccessor and type(a._key) is str:
+            ops.append((22, a._key))
+        elif t is ListGetItemGuardAccessor and type(a._key) is int and a._key >= 0:
+            ops.append((23, a._key))
+        elif t is TupleGetItemGuardAccessor and type(a._key) is int and a._key >= 0:
+            ops.append((24, a._key))
+        elif t is TypeGuardAccessor:
+            ops.append((25,))
+        elif t is TypeMROGuardAccessor:
+            ops.append((22, "__mro__"))
+        elif t is CodeGuardAccessor:
+            ops.append((26,))
+        elif t is GetItemGuardAccessor or t is FrameLocalsGuardAccessor:
+            ops.append((39, a._key))
+        elif t is FuncDefaultsGuardAccessor:
+            ops.append((40, "__defaults__"))
+        elif t is ClosureGuardAccessor:
+            ops.append((40, "__closure__"))
+        elif t is TypeDictGuardAccessor:
+            ops.append((41, a.get))
+        else:
+            ops.append((29, a.get))
+        _plan_manager(a._mgr, ops, sets)
+        ops.append((30,))
+
+
+def _plan_manager(mgr, ops, sets):
+    """One manager and what is below it: a plain one, a dictionary one, or itself to ask."""
+    t = type(mgr)
+    if t is GuardManager:
+        _plan_ops(mgr, ops, sets)
+    elif t is DictGuardManager:
+        # `DictGuardManager._check`: the shape, then (unless empty) its own
+        # leaves and accessors, then the keyed managers in index order.
+        ops.append((32, id(mgr._expected_type), mgr._size))
+        if mgr._size == 0:
+            return
+        _plan_ops(mgr, ops, sets)
+        if mgr._kv:
+            ops.append((33,))
+            for i in sorted(mgr._kv):
+                km, vm = mgr._kv[i]
+                if km is not None:
+                    ops.append((34, i))
+                    _plan_manager(km, ops, sets)
+                    ops.append((30,))
+                if vm is not None:
+                    ops.append((35, i))
+                    _plan_manager(vm, ops, sets)
+                    ops.append((30,))
+            ops.append((36,))
+    else:
+        ops.append((31, mgr._check))
+
+
 class GuardManager:
     def __init__(self, root, source, example_value=None):
         self._root = root if root is not None else self
@@ -816,6 +985,7 @@ class GuardManager:
                 return a.get_guard_manager()
         a = cls(self._root, key, source, ev, en)
         self._acc.append(a)
+        _TREE_EDITS[0] += 1
         return a.get_guard_manager()
 
     # Accessor creators
@@ -903,6 +1073,7 @@ class GuardManager:
     # Leaf guards
     def _add(self, g):
         self._leaf.append(g)
+        _TREE_EDITS[0] += 1
 
     def add_lambda_guard(self, fn, vcp, us):
         self._add(LAMBDA_GUARD(self._root, fn, vcp, us))
@@ -1008,7 +1179,23 @@ class GuardManager:
         return True
 
     def _check(self, v):
-        return self._check_leaf(v) and self._check_acc(v)
+        # `_check_leaf(v) and _check_acc(v)` written out (issue #505): a decode step's
+        # tree has about 2,630 managers, and four helper calls a manager were a
+        # measurable part of the 2.3 ms a token the tree cost.
+        for g in self._leaf:
+            if not g.check_nopybind(v):
+                self._fail += 1
+                return False
+        for a in self._acc:
+            try:
+                x = a.get(v)
+            except Exception:
+                self._fail += 1
+                return False
+            if not a._mgr._check(x):
+                self._fail += 1
+                return False
+        return True
 
     def _verbose(self, v):
         n = 0
@@ -1034,6 +1221,7 @@ class GuardManager:
         return self._verbose(value)
 
     def _clone_into(self, cloned_root, to, filt):
+        _TREE_EDITS[0] += 1
         for g in self._leaf:
             to._leaf.append(g)
         for a in self._acc:
@@ -1071,21 +1259,50 @@ class RootGuardManager(GuardManager):
     def attach_compile_id(self, cid):
         self._compile_id = cid
 
-    def _reset_relational(self):
-        def walk(m):
-            for g in m._leaf:
-                if isinstance(g, RelationalGuard):
-                    g.reset_state()
-            for c in m.get_child_managers():
-                walk(c)
-            if isinstance(m, DictGuardManager):
-                for k, v in m._kv.values():
-                    for x in (k, v):
-                        if x is not None:
-                            walk(x)
-        walk(self)
+    def _plan_for(self):
+        """This root's tree as one `torch._C._GuardPlan` walk (issue #505), or `None`.
+
+        Built once the root has passed `_PLAN_AFTER` evaluations in Python, and
+        again after any tree gains a guard. `None` on a shim without the class,
+        and for good on a tree the builder cannot list.
+        """
+        d = self.__dict__
+        held = d.get("_plan")
+        if held is not None:
+            if held[0] == _TREE_EDITS[0]:
+                return held[1]
+            d["_plan"] = None
+            d["_plan_passes"] = 0
+            return None
+        if d.get("_plan_passes", 0) < _PLAN_AFTER or d.get("_plan_off"):
+            return None
+        try:
+            cls = sys.modules["torch"]._C._GuardPlan
+            ops, sets = [], {}
+            _plan_ops(self, ops, sets)
+            plan = cls(ops, len(sets))
+        except Exception:
+            d["_plan_off"] = True
+            return None
+        d["_plan"] = (_TREE_EDITS[0], plan)
+        return plan
 
     def _eval(self, value, verbose):
+        outer = getattr(_EVALUATING, "touched", None)
+        _EVALUATING.touched = touched = []
+        try:
+            return self._eval_guards(value, verbose)
+        finally:
+            _EVALUATING.touched = outer
+            for g in touched:
+                g.reset_state()
+            stray = self.__dict__.get("_stray")
+            if stray:
+                for g in stray:
+                    g.reset_state()
+                stray.clear()
+
+    def _eval_guards(self, value, verbose):
         td = None
         if "torch" in sys.modules:
             torch_mod = sys.modules["torch"]
@@ -1097,26 +1314,37 @@ class RootGuardManager(GuardManager):
                         td = dtf()
                     except (NotImplementedError, TypeError):
                         td = None
+        if td is not None and hasattr(td, "__enter__"):
+            td.__enter__()
         try:
-            if td is not None and hasattr(td, "__enter__"):
-                td.__enter__()
-            try:
-                if verbose:
-                    r = GuardManager._verbose(self, value)
-                    if r.result:
-                        for g in self._epilogue:
-                            rr = g.check_verbose(value)
-                            if not rr.result:
-                                return rr
-                    return r
-                if not GuardManager._check(self, value):
-                    return False
-                return all(g.check_nopybind(value) for g in self._epilogue)
-            finally:
-                if td is not None and hasattr(td, "__exit__"):
-                    td.__exit__(None, None, None)
+            if verbose:
+                r = GuardManager._verbose(self, value)
+                if r.result:
+                    for g in self._epilogue:
+                        rr = g.check_verbose(value)
+                        if not rr.result:
+                            return rr
+                return r
+            plan = self._plan_for()
+            if plan is not None:
+                if plan.check(value):
+                    return all(g.check_nopybind(value) for g in self._epilogue)
+                # Not established by the plan: the walk below decides and counts
+                # the failure. A relational guard the plan called has taken
+                # state; the walk has to meet it as new.
+                touched = getattr(_EVALUATING, "touched", None)
+                if touched:
+                    for g in touched:
+                        g.reset_state()
+                    del touched[:]
+            if not GuardManager._check(self, value):
+                return False
+            if plan is None:
+                self._plan_passes = self.__dict__.get("_plan_passes", 0) + 1
+            return all(g.check_nopybind(value) for g in self._epilogue)
         finally:
-            self._reset_relational()
+            if td is not None and hasattr(td, "__exit__"):
+                td.__exit__(None, None, None)
 
     def check(self, value):
         return self._eval(value, False)
@@ -1154,12 +1382,14 @@ class DictGuardManager(GuardManager):
         e = self._idx(index)
         if e[0] is None:
             e[0] = _make_manager(self._root, source, ev, en)
+            _TREE_EDITS[0] += 1
         return e[0]
 
     def get_value_manager(self, index, source, ev, en):
         e = self._idx(index)
         if e[1] is None:
             e[1] = _make_manager(self._root, source, ev, en)
+            _TREE_EDITS[0] += 1
         return e[1]
 
     def get_key_value_managers(self):
@@ -1287,15 +1517,15 @@ def profile_guard_manager(gm, f_locals, n):
     return (time.perf_counter() - t) / n
 
 
-_mode_state = {"value": False}
+_mode_state = threading.local()  # per thread, as the modes are (#586)
 
 
 def set_is_in_mode_without_ignore_compile_internals(v):
-    _mode_state["value"] = bool(v)
+    _mode_state.value = bool(v)
 
 
 def is_in_mode_without_ignore_compile_internals():
-    return _mode_state["value"]
+    return getattr(_mode_state, "value", False)
 
 
 class TensorGuards:

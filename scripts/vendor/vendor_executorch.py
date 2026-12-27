@@ -34,6 +34,14 @@ and --check; cloning them at vendor time (never at build time); shipping their
 licence files; KleidiAI and SME2 off; aarch64 only at first (macOS arm64,
 Android arm64).
 
+Since 2026-12-13 (issue #498, AGENTS.md section 15.3) the trees this script
+writes are not committed: they are git-ignored except their MANIFEST.tsv, and
+scripts/vendor/fetch_upstream.py runs this script at build time on checkouts it
+fetches at the pins below. The owner on fetching at build time: "내려받는 거는
+괜찮지. 그럼 빌드 캐시잖아, 그거는. 그거는 해." That replaces the 2026-11-14
+rule above that the network and flatc never run at build time; "vendor time"
+below now means that build step. CMake still never runs.
+
 What is vendored in torchnative/rust/vendor/executorch/ (pinned: tag v1.4.1,
 commit e4d02f41):
 
@@ -929,6 +937,13 @@ def build_groups_bytes(desc):
     return (json.dumps(desc, indent=1) + "\n").encode()
 
 
+def lf(data):
+    """A generated C or C++ file with LF line endings. flatc.exe, torchgen and
+    XNNPACK's scripts write in text mode, so on Windows the same file comes out
+    with CRLF (fork CI run 49044268803); the manifests pin the LF bytes."""
+    return data.replace(b"\r\n", b"\n")
+
+
 def select(src, tracked, generated):
     """Return {rel: (bytes, group, upstream)} for the whole tree."""
     ns = build_variables(src)
@@ -965,7 +980,7 @@ def select(src, tracked, generated):
                 raise Refusal(f"vendor_executorch: {rel} ({group}) is not tracked at {TAG}")
             tree[rel] = ((src / rel).read_bytes(), group, rel)
     for rel, (data, upstream) in generated.items():
-        tree[rel] = (data, "generated", upstream)
+        tree[rel] = (lf(data), "generated", upstream)
 
     seeds = HEADER_SEEDS + sorted(t for t in tracked if t.startswith(XNN_RUNTIME) and t.endswith(".h")
                                   and "/test/" not in t)
@@ -1526,8 +1541,17 @@ def xnnpack_microkernel_check(src, work):
     run([sys.executable, "-B", src / "tools" / "update-microkernels.py", "--root_dir", src, "--output", out],
         cwd=work)
     gen = out / "cmake" / "gen"
+    # Upstream's script builds its paths with os.path.join and writes in text
+    # mode, so on Windows the same lists come out with backslashes and CRLF
+    # (fork CI run 49034808566), and sorted with the backslash in the key, which
+    # orders `hwc\\` after `hwc2chw\\`. So a file that holds the same lines once
+    # the two spellings are undone is the same list, and the checked-in bytes
+    # are then what the evaluation below reads.
+    same = lambda b: sorted(b.replace(b"\r\n", b"\n").replace(b"\\", b"/").split(b"\n"))  # noqa: E731
     for p in sorted(gen.iterdir()):
         mine = src / "cmake" / "gen" / p.name
+        if mine.is_file() and mine.read_bytes() != p.read_bytes() and same(mine.read_bytes()) == same(p.read_bytes()):
+            p.write_bytes(mine.read_bytes())
         if not mine.is_file() or mine.read_bytes() != p.read_bytes():
             raise Refusal(f"vendor_executorch: refusing: upstream's tools/update-microkernels.py produces a "
                           f"cmake/gen/{p.name} that differs from the checked-in one; the lists this script "
@@ -1656,7 +1680,7 @@ def select_xnnpack(src, tracked, work):
                 raise Refusal(f"vendor_executorch: {rel} (group {g['name']}) is not tracked in XNNPACK")
             kind = "microkernels" if (rel in prod or g["name"] == "microkernels-prod/tables") else "sources"
             tree[rel] = ((src / rel).read_bytes(), kind, rel)
-    tree[GEN_BUILD_ID] = ((work / "build_identifier.c").read_bytes(), "generated",
+    tree[GEN_BUILD_ID] = (lf((work / "build_identifier.c").read_bytes()), "generated",
                           "generated: python scripts/generate-build-identifier.py over the sorted "
                           "PROD_MICROKERNEL_SRCS (CMakeLists.txt's custom command)")
     inputs = ["CMakeLists.txt", "tools/update-microkernels.py", "scripts/generate-build-identifier.py"]

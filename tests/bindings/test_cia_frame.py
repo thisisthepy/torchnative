@@ -1047,6 +1047,48 @@ print(json.dumps({"is_shim": IS_SHIM, "out": out}))
 '''
 
 
+_FAKE_ALONE_PROBE = r'''
+import json, sys
+import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils._python_dispatch import TorchDispatchMode
+IS_SHIM = hasattr(torch._C, "_aten_implemented")
+assert IS_SHIM == (sys.argv[1] == "shim"), ("shim" if IS_SHIM else "upstream", sys.argv[1])  # AGENTS.md 15.2
+
+def meta(t):
+    return [type(t).__name__, list(t.shape), str(t.dtype), bool(t.requires_grad), t.grad_fn is not None]
+
+def row():
+    return dict(torch._C._shim_cia_counters().get("aten.linear.default", {})) if IS_SHIM else None
+
+class Log(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.seen.append(str(func))
+        return func(*args, **(kwargs or {}))
+
+out = {}
+mode = FakeTensorMode()
+with mode:
+    x, w, b = torch.empty(3, 8), torch.empty(4, 8), torch.empty(4)
+    w.requires_grad_(True)
+    before = row()
+    with torch.no_grad():
+        y = [torch.nn.functional.linear(x, w, b) for _ in range(3)][-1]
+    out["alone"] = {"meta": meta(y), "before": before, "after": row()}
+    before = row()
+    y = torch.nn.functional.linear(x, w, b)
+    out["grad"] = {"meta": meta(y), "before": before, "after": row()}
+    before = row()
+    with torch.no_grad(), Log() as log:
+        y = torch.nn.functional.linear(x, w, b)
+    out["watched"] = {"meta": meta(y), "seen": log.seen, "before": before, "after": row()}
+print(json.dumps({"is_shim": IS_SHIM, "out": out}))
+'''
+
+
 _SHIM_PROBE = r'''
 import json, sys
 import torch
@@ -1071,12 +1113,16 @@ class Log(TorchDispatchMode):
 
 
 def counters():
-    return torch._C._shim_cia_counters().get("aten.linear.default", {"door": 0, "backend": 0, "op_dk": 0})
+    # `fast`: calls answered by aten.rs `linear_unobserved` (issue #505), which issues the
+    # body's ops from Rust when nothing can observe them, so the Python body does not run.
+    row = dict(torch._C._shim_cia_counters().get("aten.linear.default", {"door": 0, "backend": 0, "op_dk": 0}))
+    row["fast"] = torch._C._shim_linear_unobserved_count()
+    return row
 
 
 def delta(before):
     after = counters()
-    return {k: after.get(k, 0) - before.get(k, 0) for k in ("door", "backend", "op_dk")}
+    return {k: after.get(k, 0) - before.get(k, 0) for k in ("door", "backend", "op_dk", "fast")}
 
 
 def refusal(fn):
@@ -1115,6 +1161,18 @@ out["below_autograd"] = {"log": m.log, "counters": delta(c)}
 c = counters()
 r = aten.linear.default.decompose(x, w, b)
 out["decompose"] = {"delta": delta(c), "equal_to_eager": bool(torch.equal(r, F.linear(x, w, b)))}
+# The Rust path against the body, bit for bit, on its two branches and on one it leaves alone.
+x3 = torch.randn(2, 3, 8)
+c = counters(); fast_nb = F.linear(x3, w); d_nb = delta(c)
+c = counters(); fast_3b = F.linear(x3, w, b); d_3b = delta(c)
+xg = torch.randn(2, 8, requires_grad=True)
+c = counters(); yg = F.linear(xg, w, b); d_g = delta(c)
+yg.sum().backward()
+out["fast_path"] = {
+    "no_bias_equal": bool(torch.equal(fast_nb, aten.linear.default._op_dk(CIA, x3, w))), "no_bias": d_nb,
+    "bias_3d_equal": bool(torch.equal(fast_3b, aten.linear.default._op_dk(CIA, x3, w, b))), "bias_3d": d_3b,
+    "grad": d_g, "grad_equal": bool(torch.equal(xg.grad, w.sum(0).expand(2, 8))),
+}
 
 # Refusals by name.
 stand_in = sys.argv[2]
@@ -1985,23 +2043,25 @@ def test_lstm_float32_rows_take_onednn_upstream_only_where_it_is_built():
 
 def test_the_counters_show_which_entry_ran_the_body():
     """`_shim_cia_counters()` per entry, against upstream's measured dispatch:
-    eager `F.linear` runs the body at the door; `_op_dk` and `decompose` run
-    it directly; under a mode the mode sees upstream's `t, addmm`; in
-    inference mode and below autograd the mode sees `aten.linear.default`
-    itself (upstream's log, `UPSTREAM_FACTS`) and the backend phase runs the
-    body afterwards."""
+    eager `F.linear`, with nothing observing, is answered by the Rust path
+    that issues the body's ops without running the Python body (`fast`, issue
+    #505), in inference mode too; `_op_dk` and `decompose` run the body
+    directly; under a mode the body runs at the door and the mode sees
+    upstream's `t, addmm`; in inference mode and below autograd a mode sees
+    `aten.linear.default` itself (upstream's log, `UPSTREAM_FACTS`) and the
+    backend phase runs the body afterwards."""
     if not _have_shim():
         _skip.skip("vendored tree not built")
         return
     got = _shim_only()
-    one = lambda **k: {"door": 0, "backend": 0, "op_dk": 0, **k}  # noqa: E731
-    assert got["eager"] == one(door=1), got["eager"]
+    one = lambda **k: {"door": 0, "backend": 0, "op_dk": 0, "fast": 0, **k}  # noqa: E731
+    assert got["eager"] == one(fast=1), got["eager"]
     assert got["op_dk"] == one(op_dk=1), got["op_dk"]
     assert got["mode"]["log"] == UPSTREAM_FACTS["logs"]["mode"], got["mode"]
     assert got["mode"]["counters"] == one(door=1), got["mode"]
     assert got["inference_mode"]["log"] == UPSTREAM_FACTS["logs"]["inference_mode"], got["inference_mode"]
     assert got["inference_mode"]["counters"] == one(backend=1), got["inference_mode"]
-    assert got["inference_mode_no_mode"] == one(backend=1), got["inference_mode_no_mode"]
+    assert got["inference_mode_no_mode"] == one(fast=1), got["inference_mode_no_mode"]
     assert got["below_autograd"]["log"] == UPSTREAM_FACTS["logs"]["below_autograd"], got["below_autograd"]
     assert got["below_autograd"]["counters"] == one(backend=1), got["below_autograd"]
     assert got["decompose"]["delta"]["op_dk"] == 1, got["decompose"]
@@ -2037,18 +2097,111 @@ def test_an_uncovered_op_refuses_by_name():
     assert got["arm_non_aten"] is not None and "tnpl.f.default" in got["arm_non_aten"], got["arm_non_aten"]
 
 
+def test_a_lone_fake_mode_is_handed_the_op_and_anything_else_still_sees_the_body():
+    """Issue #443. When the only mode is a FakeTensorMode, the arguments are its
+    own fake tensors and no autograd graph is being built, nothing but that
+    mode can observe the decomposition, so the door hands it `linear` itself
+    (the `fake` counter) and its cache covers the repeats. The output's
+    metadata is upstream's. With a gradient to record, or with another mode
+    watching, the body still runs above the modes exactly as before: the
+    watcher sees upstream's ops, never `aten.linear.default`."""
+    if not _need_both():
+        return
+    shim = _run(_FAKE_ALONE_PROBE, True)["out"]
+    up = _run(_FAKE_ALONE_PROBE, False)["out"]
+    for case in ("alone", "grad", "watched"):
+        assert shim[case]["meta"] == up[case]["meta"], (case, shim[case]["meta"], up[case]["meta"])
+    # The aten ops only: under a fake mode upstream's watcher also receives
+    # `prim.device.default` (the C++ body reading a fake tensor's device),
+    # which this shim's body does not emit. That difference is not this test's.
+    aten = lambda seen: [n for n in seen if n.startswith("aten.")]  # noqa: E731
+    assert aten(shim["watched"]["seen"]) == aten(up["watched"]["seen"]), (
+        shim["watched"]["seen"], up["watched"]["seen"])
+    assert "aten.linear.default" not in shim["watched"]["seen"] and shim["watched"]["seen"], shim["watched"]
+
+    def moved(case, phase):
+        return shim[case]["after"].get(phase, 0) - (shim[case]["before"] or {}).get(phase, 0)
+
+    assert moved("alone", "fake") == 3 and moved("alone", "door") == 0, shim["alone"]
+    assert moved("grad", "fake") == 0 and moved("grad", "door") == 1, shim["grad"]
+    assert moved("watched", "fake") == 0 and moved("watched", "door") == 1, shim["watched"]
+
+
+def test_the_rust_path_for_linear_equals_the_body_and_leaves_the_rest_to_it():
+    """Issue #505. With nothing observing, `linear_unobserved` issues `t, matmul` (no bias)
+    or `t, addmm` (bias, 2-D input) itself: the result is the body's bit for bit, autograd
+    still records it, and a bias with a 3-D input is left to the body."""
+    if not _have_shim():
+        _skip.skip("vendored tree not built")
+        return
+    got = _shim_only()["fast_path"]
+    one = lambda **k: {"door": 0, "backend": 0, "op_dk": 0, "fast": 0, **k}  # noqa: E731
+    assert got["no_bias_equal"] is True and got["no_bias"] == one(fast=1), got
+    assert got["bias_3d_equal"] is True and got["bias_3d"] == one(door=1), got
+    assert got["grad"] == one(fast=1) and got["grad_equal"] is True, got
+
+
 def test_disarming_the_body_takes_linear_away():
     """Nullification (AGENTS.md 17.5): with `aten.linear.default` disarmed the
     door has nothing for it (no native kernel), so `F.linear` refuses naming
-    the op; armed again, the body runs and the counter moves. This is what
-    makes the counter tests above evidence of the body, not of a kernel."""
+    the op, the Rust path included (it is taken only for an armed op); armed
+    again, the call is answered and the counter moves. This is what makes the
+    counter tests above evidence of the body's ops, not of a kernel."""
     if not _have_shim():
         _skip.skip("vendored tree not built")
         return
     got = _shim_only()
     assert got["disarmed_was_armed"] is True, got
     assert got["disarmed"] and "aten.linear.default" in got["disarmed"], got["disarmed"]
-    assert got["rearmed"]["door"] == 1, got["rearmed"]
+    assert got["rearmed"]["fast"] == 1, got["rearmed"]
+
+
+_DOOR_PROBE = r"""
+import json, sys
+import torch
+assert hasattr(torch._C, "_aten_implemented"), "this probe runs on the shim only"  # AGENTS.md 15.2
+from torch.utils._python_dispatch import TorchDispatchMode
+
+real, calls = torch._C._shim_cia_dispatch, []
+
+def counting(phase, op_key, observable, /, *args, **kwargs):
+    calls.append([phase, op_key, bool(observable)])
+    return real(phase, op_key, observable, *args, **kwargs)
+
+torch._C._shim_set_cia_hook(counting, torch._C._shim_no_cia)
+x, w = torch.randn(1, 3, 8), torch.randn(8, 8)
+want = torch.matmul(x, w)
+out = {"native": "aten.matmul.default" in torch._C._aten_all_implemented(),
+       "armed": "aten.matmul.default" in torch._C._shim_armed_cia(),
+       "eager": list(calls)}
+
+class Log(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        return func(*args, **(kwargs or {}))
+
+del calls[:]
+with Log():
+    got = torch.matmul(x, w)
+out["watched"] = [c for c in calls if c[1] == "aten.matmul.default" and c[0] == "door"]
+out["equal"] = bool(torch.equal(want, got))
+torch._C._shim_set_cia_hook(real, torch._C._shim_no_cia)
+print(json.dumps({"out": out}))
+"""
+
+
+def test_an_unobserved_op_with_a_kernel_does_not_call_the_hook():
+    """Issue #505. An eager `matmul` that nothing observes is not decomposed, and the door
+    says so without calling `_shim_cia_dispatch` (2.4 microseconds a call when it did). With a
+    mode on the stack the hook is asked as before."""
+    if not _have_shim():
+        _skip.skip("vendored tree not built")
+        return
+    got = _run(_DOOR_PROBE, True)["out"]
+    assert got["native"] is True and got["armed"] is True, got
+    assert got["eager"] == [], got["eager"]
+    assert got["watched"] and got["watched"][0][2] is True, got["watched"]
+    assert got["equal"] is True, got
+    print("ok   cia_frame: an eager matmul does not call the hook; under a mode it does")
 
 
 if __name__ == "__main__":
