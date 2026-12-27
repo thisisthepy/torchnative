@@ -68,7 +68,8 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 
 - **`torchnative.compile.in_background` (#583).** A model that answers at once,
   uncompiled, and gets faster when its graphs are there. The compile rests while
-  a call runs. Answers are the same before, during and after. It runs the model and its
+  a call runs. Greedy answers are the same before, during and after; a
+  sampled one after `torch.manual_seed` may differ while it compiles (section 6). It runs the model and its
   drafter in a thread of its own, their hooks included: a hook that is meant for one
   request has to look at the thread it is in.
 - **Compiled graphs are kept between starts (#649, #651, #657).** `cache_dir=`.
