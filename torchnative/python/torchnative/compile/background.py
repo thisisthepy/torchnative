@@ -470,8 +470,12 @@ class BackgroundCompile:
             # and not in the first answer: for Gemma 4 E4B its first step took four times as long.
             with torch.no_grad():
                 self._converse(torch, *_PROMPTS[0], 1)
-            if not self.engine.kept.met:
-                raise kept.NotKept("none of them takes a prompt")
+                if not self.engine.kept.met and not self._stop.is_set():
+                    raise kept.NotKept("none of them takes a prompt")
+                if (drafter := self.compiled_drafter) is not None:
+                    self._with_drafter(torch, lambda call, stopped: drafter.run(call, _HELD[1], stopped), None)
+                    if not drafter.engine.kept.met and not self._stop.is_set():
+                        raise kept.NotKept("none of them takes a call of the drafter")
         except Exception as error:
             for engine in self._engines():
                 engine.kept = None
@@ -504,7 +508,7 @@ class BackgroundCompile:
         finally:
             self.engine.keeping = None
 
-    def _with_drafter(self, torch, work):
+    def _with_drafter(self, torch, work, translator=threading.get_ident):
         """`work` with what the drafter is called with and whether to stop, while this thread compiles for it."""
         calls, drafter = [], self.compiled_drafter
         hook = self.drafter.register_forward_pre_hook(lambda _, args, kwargs: calls.append(kwargs), with_kwargs=True)
@@ -513,7 +517,8 @@ class BackgroundCompile:
         finally:
             hook.remove()
         if calls:
-            drafter.engine.translator = threading.get_ident()
+            if translator is not None:
+                drafter.engine.translator = translator()
             work(calls[-1], self._stop.is_set)
 
     def _keep_drafter(self, torch, kept):
