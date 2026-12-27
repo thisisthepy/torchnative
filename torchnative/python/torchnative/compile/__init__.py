@@ -1427,6 +1427,13 @@ def _generate_with_drafts(model, gen, args, kwargs):
             del model.prepare_inputs_for_generation
 
 
+def _one_sequence(args, kwargs):
+    """Whether a `generate` call is of the kind that `in_background` has graphs for."""
+    ids = next((x for x in (*args[:1], kwargs.get("inputs"), kwargs.get("input_ids"), kwargs.get("inputs_embeds"))
+                if x is not None), None)
+    return ids is None or len(ids) == 1
+
+
 def _install_static_cache_default(model):
     """`generate` on a compiled module uses transformers' `StaticCache` by default.
 
@@ -1449,7 +1456,7 @@ def _install_static_cache_default(model):
         if _drafting.wanted(model, kwargs):
             return _generate_with_drafts(model, gen, args, kwargs)
         if not _caller_chose_a_cache(model, kwargs):
-            if "background" in getattr(model, "torchnative_compile", ()):
+            if "background" in getattr(model, "torchnative_compile", ()) and _one_sequence(args, kwargs):
                 # Its graphs are for the caches of `static_cache`, which may keep float16 (#638).
                 config = model.config.get_text_config(decoder=True)
                 kwargs["past_key_values"] = static_cache(config, config.max_position_embeddings)

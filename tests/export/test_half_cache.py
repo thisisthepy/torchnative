@@ -213,6 +213,23 @@ def test_a_cache_the_caller_chose_keeps_its_type():
         assert layer.keys.dtype == torch.bfloat16
 
 
+def test_room_that_is_not_used_takes_no_memory():
+    """As in float32. The room of a cache is up to twice what it holds."""
+    if sys.platform not in ("darwin", "linux", "android"):
+        _skip.skip(f"no reading of the process's own memory on {sys.platform}")
+        return
+    from _memory import charged
+
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        start = charged()
+        x = torch.zeros(1, 8, 1 << 20, 8, dtype=dtype)
+        assert charged() - start < 8 << 20, f"{dtype}: {(charged() - start) >> 20} MB for zeros nobody wrote"
+        x[0, 0, 0, 0] = 1
+        assert float(x[0, 0, :4].sum()) == 1
+        # Another size next, so that it does not take the memory of this one.
+        del x
+
+
 def test_the_cache_grows_and_is_cut_back_in_its_type():
     model = _qwen()
     cache = static_cache(model.config, 256, dtype=torch.float16)

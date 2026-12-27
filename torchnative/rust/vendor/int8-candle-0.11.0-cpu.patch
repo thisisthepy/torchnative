@@ -206,7 +206,7 @@ index 82460ab..debd1ac 100644
              .broadcast_as((b, k, n))?;
          MatMul((b, m, n, k)).f(&col, &col_l, &kernel_c, &kernel_l)?
 diff --git a/src/cpu_backend/mod.rs b/src/cpu_backend/mod.rs
-index 216e185..23bdd61 100644
+index 216e185..b07da0c 100644
 --- a/src/cpu_backend/mod.rs
 +++ b/src/cpu_backend/mod.rs
 @@ -23,6 +23,7 @@ pub enum CpuStorage {
@@ -950,14 +950,21 @@ index 216e185..23bdd61 100644
              DType::I32 => {
                  let mut v = Vec::with_capacity(elem_count);
                  v.set_len(elem_count);
-@@ -3297,6 +3528,7 @@ impl BackendDevice for CpuDevice {
+@@ -3297,10 +3528,12 @@ impl BackendDevice for CpuDevice {
              DType::U8 => CpuStorage::U8(vec![0u8; elem_count]),
              DType::U32 => CpuStorage::U32(vec![0u32; elem_count]),
              DType::I16 => CpuStorage::I16(vec![0i16; elem_count]),
 +            DType::I8 => CpuStorage::I8(vec![0i8; elem_count]),
              DType::I32 => CpuStorage::I32(vec![0i32; elem_count]),
              DType::I64 => CpuStorage::I64(vec![0i64; elem_count]),
-             DType::BF16 => CpuStorage::BF16(vec![bf16::ZERO; elem_count]),
+-            DType::BF16 => CpuStorage::BF16(vec![bf16::ZERO; elem_count]),
+-            DType::F16 => CpuStorage::F16(vec![f16::ZERO; elem_count]),
++            // As `u16`: those zeros come from the system, and take memory when something is written.
++            DType::BF16 => CpuStorage::BF16(half::vec::HalfBitsVecExt::reinterpret_into(vec![0u16; elem_count])),
++            DType::F16 => CpuStorage::F16(half::vec::HalfBitsVecExt::reinterpret_into(vec![0u16; elem_count])),
+             DType::F32 => CpuStorage::F32(vec![0f32; elem_count]),
+             DType::F64 => CpuStorage::F64(vec![0f64; elem_count]),
+             DType::F8E4M3 => CpuStorage::F8E4M3(vec![F8E4M3::ZERO; elem_count]),
 diff --git a/src/cpu_backend/utils.rs b/src/cpu_backend/utils.rs
 index e909a6c..eac5657 100644
 --- a/src/cpu_backend/utils.rs
@@ -3765,7 +3772,7 @@ index dc1cea8..0ffcd24 100644
                              )
                          };
 diff --git a/src/quantized/neon.rs b/src/quantized/neon.rs
-index 0756103..3c68e28 100644
+index 0756103..55e426c 100644
 --- a/src/quantized/neon.rs
 +++ b/src/quantized/neon.rs
 @@ -1,3 +1,5 @@
