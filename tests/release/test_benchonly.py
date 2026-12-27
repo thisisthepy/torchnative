@@ -23,7 +23,7 @@ import sys
 
 REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
 BENCH_ONLY = ("onnxruntime", "ai_edge_litert", "ai_edge_torch", "litert_torch", "tflite_runtime",
-              "llama_cpp", "onnxruntime_genai")
+              "llama_cpp", "onnxruntime_genai", "litert_lm")
 REQ = "tests/bench/requirements-competitors.txt"
 _IMPORT = re.compile(r"^\s*(?:import|from)\s+(" + "|".join(BENCH_ONLY) + r")\b", re.M)
 
@@ -84,7 +84,7 @@ def test_requirements_competitors_pins_every_line_with_exact_equals():
     assert not bad, f"{REQ}: lines not pinned with ==: {bad}"
     names = {l.split("==")[0].lower() for l in lines}
     for need in ("torch", "transformers", "onnxruntime", "ai-edge-litert", "llama-cpp-python",
-                 "onnxruntime-genai"):
+                 "onnxruntime-genai", "litert-lm-api"):
         assert need in names, f"{REQ} does not pin {need}"
 
 
@@ -159,7 +159,7 @@ def test_a_kv_cached_decode_is_timed_over_the_steps_after_the_first_token():
 
 def test_every_kv_cached_competitor_is_a_known_backend():
     h = _harness()
-    for name in ("onnxruntime-genai-cpu", "litert-kv-cpu", "llamacpp-cpu", "llamacpp-metal"):
+    for name in ("onnxruntime-genai-cpu", "litert-kv-cpu", "litertlm-cpu", "litertlm-gpu", "llamacpp-cpu", "llamacpp-metal"):
         assert name in h.ALL_BACKENDS, name
 
 

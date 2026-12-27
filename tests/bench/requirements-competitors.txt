@@ -25,3 +25,6 @@ litert-converter==0.5.0
 # llama.cpp, the one competitor with a KV cache (#283). Built from its sdist at install time
 # (needs cmake and a C++ compiler; Metal is on by default on macOS). Read from PyPI on 2026-12-13.
 llama-cpp-python==0.3.38
+# LiteRT-LM, Google's on-device LLM runtime (python API + native runtime wheel, macosx_12_0_arm64), the
+# real LiteRT LLM path next to the plain-converter rows (2026-12-14). Model: .caches/litertlm/.
+litert-lm-api==0.20.1
