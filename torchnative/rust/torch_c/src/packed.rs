@@ -66,14 +66,15 @@ impl PackedIntegers {
         }
     }
 
-    /// What multiplied two or more rows last, in any thread: as `kernel`, or `None`.
+    /// What multiplied two or more rows last, in any thread: as `kernel`, `gemm`, or `None`.
     #[staticmethod]
     fn ran() -> Option<&'static str> {
         match RAN.load(Ordering::Relaxed) {
             0 => None,
             1 => Some("plain"),
             2 => Some("sdot"),
-            _ => Some("smmla"),
+            3 => Some("smmla"),
+            _ => Some("gemm"),
         }
     }
 
@@ -103,6 +104,11 @@ impl PackedIntegers {
     pub(crate) fn multiply(&self, x: &[i8], finish: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
         let (parts, width) = (8 / self.bits, self.cols * self.bits / 8);
         let count = x.len() / self.cols;
+        #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+        if crate::quant::dense_rows(GEMM_FROM).is_some_and(|rows| rows != 0 && count >= rows) && self.exact_in_floats(x) {
+            RAN.store(4, Ordering::Relaxed);
+            return self.multiply_as_floats(x, finish);
+        }
         #[cfg(target_arch = "aarch64")]
         if count >= PANEL && matrix_product() && width.is_multiple_of(16) {
             RAN.store(3, Ordering::Relaxed);
@@ -182,6 +188,39 @@ impl PackedIntegers {
         } else {
             crate::host_rows::for_units(units, run);
         }
+        out
+    }
+
+    /// Whether every sum on the way to a product with `x` is an integer that a float holds,
+    /// in whatever order it is added up: none is above 2^24.
+    #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+    fn exact_in_floats(&self, x: &[i8]) -> bool {
+        let most = (1u32 << 24) >> (self.bits - 1);
+        // No row that is short enough can be too large.
+        self.cols as u32 <= most >> 7
+            || x.chunks_exact(self.cols).all(|x| x.iter().map(|x| x.unsigned_abs() as u32).sum::<u32>() <= most)
+    }
+
+    /// `multiply` by Accelerate's float GEMM, which Apple's matrix unit runs: the same bits
+    /// where `exact_in_floats` holds, and for a long prompt in a fraction of the time.
+    #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+    fn multiply_as_floats(&self, x: &[i8], finish: impl Fn(usize, &mut [f32]) + Sync) -> Vec<f32> {
+        let mut floats = vec![0f32; x.len()];
+        crate::host_rows::split_out(&mut floats, self.cols, SPLIT_FROM, |row, out| {
+            out.iter_mut().zip(&x[row * self.cols..]).for_each(|(out, &x)| *out = x as f32);
+        });
+        let mut out = crate::quant::multiply_tiles(&floats, self.rows, self.cols, |row, from, width, tile| {
+            for (row, out) in (row..).zip(tile.chunks_exact_mut(width)) {
+                self.unpack(row, from, out);
+            }
+            Ok(())
+        })
+        .expect("unpacking does not fail");
+        crate::host_rows::split_out_of(&mut out, self.rows, |_, row| {
+            // A sum of zeros may be -0.0, which no integer is.
+            row.iter_mut().for_each(|out| *out += 0.0);
+            finish(0, row);
+        });
         out
     }
 
@@ -343,8 +382,13 @@ impl PackedIntegers {
 
     /// The values of row `at` as floats, which hold them exactly.
     pub(crate) fn unpack_row(&self, at: usize, out: &mut [f32]) {
-        let width = self.cols * self.bits / 8;
-        let row = &self.map[at * width..(at + 1) * width];
+        self.unpack(at, 0, out);
+    }
+
+    /// The values of row `at` from `from` on, both that and their number whole bytes.
+    fn unpack(&self, at: usize, from: usize, out: &mut [f32]) {
+        let start = (at * self.cols + from) * self.bits / 8;
+        let row = &self.map[start..start + out.len() * self.bits / 8];
         match self.bits {
             8 => out.iter_mut().zip(row).for_each(|(out, &v)| *out = v as i8 as f32),
             4 => {
@@ -381,6 +425,11 @@ static RAN: AtomicU8 = AtomicU8::new(0);
 
 /// Rows of the table that a thread takes together: the outputs of a cache line.
 const UNIT: usize = 16;
+
+/// Rows of `x` from which Apple's float GEMM is the faster one, on an M1 with 4 threads; with 1 it is
+/// at 32 already. The bits are the same, so nothing but time depends on it.
+#[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+const GEMM_FROM: usize = 64;
 
 /// Bytes read from which a product is split over the threads.
 const SPLIT_FROM: usize = 1 << 16;

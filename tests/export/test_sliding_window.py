@@ -4,6 +4,10 @@ transformers' `StaticCache` counts the tokens of a sliding layer with a Python i
 that each token was another graph and nearly all of them ran uncompiled. `static_cache`
 keeps all tokens of such a layer and starts small. What it must not change is a single bit
 of the answer.
+
+The answer is that on transformers' default cache. On its `StaticCache` transformers from 5.23 on
+computes the layers that borrow their keys for all rows of a first prompt, and for the last row
+alone otherwise, here and on the default cache: the same up to a float32 rounding (issue #505).
 """
 
 import functools
@@ -20,7 +24,7 @@ import torch
 import _skip
 from torchnative.compile import background, in_background, replay_stats, static_cache
 from transformers import LogitsProcessor
-from transformers.cache_utils import StaticCache
+from transformers.cache_utils import DynamicCache, StaticCache
 
 try:
     from transformers import Gemma4ForCausalLM, Gemma4TextConfig
@@ -77,9 +81,10 @@ def test_every_token_past_the_window_runs_from_the_graphs_with_the_same_logits()
     # A prompt inside the window that grows out of it, a second turn, and a prompt longer than the window.
     for turns in (((6, 40), (52, 20)), ((50, 20),), ((1, 1), (50, 20))):
         room = turns[-1][0] + turns[-1][1]
-        want = _logits(plain, StaticCache(config=plain.config, max_cache_len=room), ids, turns)
-        assert not torch.equal(want, _logits(_model(400), StaticCache(config=plain.config, max_cache_len=room), ids, turns)), "the window changes nothing here"
-        assert torch.equal(want, _logits(plain, static_cache(plain.config, room), ids, turns)), "the cache changes the answer"
+        want = _logits(plain, DynamicCache(config=plain.config), ids, turns)
+        static = _logits(plain, StaticCache(config=plain.config, max_cache_len=room), ids, turns)
+        assert not torch.equal(static, _logits(_model(400), StaticCache(config=plain.config, max_cache_len=room), ids, turns)), "the window changes nothing here"
+        assert torch.equal(static, _logits(plain, static_cache(plain.config, room), ids, turns)), "the cache changes the answer"
         fast = in_background(plain)
         compiled = fast.torchnative_compile["background"]
         assert compiled.wait(300), compiled.error
@@ -93,7 +98,7 @@ def test_every_token_past_the_window_runs_from_the_graphs_with_the_same_logits()
 
 def test_the_room_grows_with_the_tokens_and_not_past_its_limit():
     plain, ids, turns = _model(), _ids(), ((6, 60), (70, 50))
-    want = _logits(plain, StaticCache(config=plain.config, max_cache_len=130), ids, turns)
+    want = _logits(plain, DynamicCache(config=plain.config), ids, turns)
     fast = in_background(plain)
     compiled = fast.torchnative_compile["background"]
     assert compiled.wait(300), compiled.error
