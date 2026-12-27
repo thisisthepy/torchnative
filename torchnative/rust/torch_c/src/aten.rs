@@ -22358,6 +22358,14 @@ fn index_tensor_on_host(
     }
 
     let total: usize = broadcast.iter().product();
+    if let [(0, values, _)] = picks.as_slice() {
+        if let Some(rows) = rows_at(input.tensor()?, values) {
+            let mut shape = broadcast;
+            shape.extend_from_slice(&dims[1..]);
+            let out = Tensor::from_vec(rows, shape, &Device::Cpu).map_err(|e| candle_err(OP, e))?;
+            return finish(py, out, input.tag());
+        }
+    }
     let mut flat: Vec<i64> = Vec::with_capacity(total);
     let mut coords = vec![0usize; broadcast_rank];
     for linear in 0..total {
@@ -22431,6 +22439,34 @@ fn index_tensor_on_host(
     // 2.13.0; `tests/ops/test_unsafe_index.py`, row `index_keyword`).
     let out = with_upstream_contiguous_stride(OP, out)?;
     finish(py, out, input.tag())
+}
+
+/// The rows of a contiguous `float32` CPU tensor that `at` names, copied on every thread:
+/// Gemma 4's drafter reads 4096 rows from all over a table of 256 MB for each token it
+/// proposes, and most of that is waiting for memory. `None` for another tensor, for less
+/// than `ROWS_SPLIT_FROM` values, and for a place outside, which the caller refuses.
+fn rows_at(source: &Tensor, at: &[i64]) -> Option<Vec<f32>> {
+    const ROWS_SPLIT_FROM: usize = 1 << 14;
+    let (count, width) = (*source.dims().first()?, source.dims()[1..].iter().product::<usize>());
+    let len = at.len() * width;
+    let places = -(count as i64)..count as i64;
+    if len < ROWS_SPLIT_FROM || !matches!(source.device(), Device::Cpu) || !at.iter().all(|at| places.contains(at)) {
+        return None;
+    }
+    let (guard, layout) = source.storage_and_layout();
+    let (from, to) = layout.contiguous_offsets()?;
+    let candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)) = &*guard else { return None };
+    let data = data.get(from..to)?;
+    let mut out = Vec::with_capacity(len);
+    crate::host_rows::split_out_of(&mut out.spare_capacity_mut()[..len], width, |row, out| {
+        let start = at[row].rem_euclid(count as i64) as usize * width;
+        out.iter_mut().zip(&data[start..start + width]).for_each(|(out, &x)| {
+            out.write(x);
+        });
+    });
+    // SAFETY: `split_out_of` has handed out each of the `at.len()` rows once, and each was written whole.
+    unsafe { out.set_len(len) };
+    Some(out)
 }
 
 /// A result that is contiguous by upstream's rule (`layout::is_contiguous`:
