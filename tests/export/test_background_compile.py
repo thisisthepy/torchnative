@@ -345,7 +345,7 @@ def test_the_first_prompt_has_a_mask_where_layers_borrow_their_keys():
     assert torch.equal(seen[0, 0], torch.arange(mask.shape[3]) <= torch.arange(50)[:, None]), "not the causal mask"
 
     rows = []
-    hooks = [layer.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[1])) for layer in plain.model.layers]
+    hooks = [layer.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[1])) for layer in still.model.layers]
     cache = static_cache(config, 256)
     first = _ask(still, prompt, new=1, cache=cache)
     _ask(still, torch.cat([first, prompt[:, :9]], dim=-1), new=1, cache=cache)
