@@ -87,8 +87,8 @@
 //! Below that, query heads that share a key/value head are computed together,
 //! four or two at a time, so that their keys and values are read once. Threads
 //! take tiles, or rows, as they get to them, so a fast core takes more.
-//! The one exception is `try_attend_prompt`, which the fused decoder layer calls
-//! for a long prompt on Apple: `blas_block`.
+//! The one exception is a long prompt on Apple, `PROMPT_ROWS` or more rows of one
+//! sequence: `blas_block`. Its rows are near their one-row calls, not equal.
 //! One row per pass measured 2.4 to 3 times slower than the general path on
 //! prefills of 128 to 2048 rows; `tests/bench/bench_sdpa_decode.py` measures it. The reference kernel (`crate::flash`), when switched on,
 //! keeps its path.
@@ -151,6 +151,11 @@ const TILE_ROWS: usize = 4;
 /// Qwen3-0.6B, a prompt of 512 tokens on an M1: blocks of 64, 128 and 256 rows
 /// take 87, 90 and 100 ms on 4 threads, 230, 245 and 274 ms on one.
 const BLAS_ROWS: usize = 64;
+
+/// Query rows of one sequence from which `try_attend` takes `blas_block` on
+/// Apple. From as many rows on, the products of a quantised prompt are float
+/// GEMMs there (`quant::interleaved_dense_rows`).
+const PROMPT_ROWS: usize = 96;
 
 /// Output columns a tile keeps in registers across the keys (four NEON or
 /// two AVX2 registers per row).
@@ -384,39 +389,14 @@ pub fn try_attend(
     scale: f64,
     is_causal: bool,
 ) -> Option<candle_core::Result<(Tensor, Tensor)>> {
-    attend(q, k, v, mask, scale, is_causal, false)
-}
-
-/// `try_attend` for a caller that does not need a row's bits to be those of its
-/// one-row call: on Apple the products are Accelerate's, in blocks of `BLAS_ROWS`
-/// rows of one head (`blas_block`), elsewhere this is `try_attend`. Declines
-/// exactly what `try_attend` declines.
-pub fn try_attend_prompt(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: Option<&Tensor>,
-    scale: f64,
-    is_causal: bool,
-) -> Option<candle_core::Result<(Tensor, Tensor)>> {
-    attend(q, k, v, mask, scale, is_causal, cfg!(all(target_vendor = "apple", not(torch_c_no_accelerate))))
-}
-
-fn attend(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: Option<&Tensor>,
-    scale: f64,
-    is_causal: bool,
-    blas: bool,
-) -> Option<candle_core::Result<(Tensor, Tensor)>> {
     let query = query_of(q)?;
     let [b, h, l, d] = query.0;
     let (q_guard, q_layout) = q.storage_and_layout();
     let q_data = f32_slice(&q_guard, q_layout.start_offset())?;
     let mut out = vec![0f32; b * h * l * d];
     let mut lse = vec![0f32; b * h * l];
+    // A batch keeps the promise that a sequence's rows are those of its own call.
+    let blas = cfg!(all(target_vendor = "apple", not(torch_c_no_accelerate))) && b == 1 && l >= PROMPT_ROWS;
     attend_into(q_data, query, k, v, mask, scale, is_causal, blas, &mut out, &mut lse)?;
     Some(
         Tensor::from_vec(out, (b, h, l, d), &Device::Cpu)

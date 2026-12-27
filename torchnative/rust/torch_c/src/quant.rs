@@ -369,12 +369,14 @@ fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Re
 }
 
 /// The dense route on Apple (issue #610): each thread takes a tile of the weight
-/// at a time, dequantises it into a buffer that stays in the cache, and adds the
+/// at a time, has `fill(row, column, width, tile)` write it into a buffer that stays in the cache, and adds the
 /// tile's product to the output. The whole weight as floats is several times
 /// the cache, and writing and reading it cost more than multiplying a prompt of
 /// 128 rows. The tiles depend on the shapes only, not on the threads.
 #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
-fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Result<Vec<f32>> {
+pub(crate) fn multiply_tiles(
+    x: &[f32], n: usize, k: usize, fill: impl Fn(usize, usize, usize, &mut [f32]) -> candle_core::Result<()> + Sync,
+) -> candle_core::Result<Vec<f32>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     extern "C" {
         // Accelerate's, which candle links: the BLAS symbol, by reference and by columns.
@@ -406,7 +408,7 @@ fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Re
                 for from in (0..k).step_by(WIDTH) {
                     let width = WIDTH.min(k - from);
                     let tile = &mut tile[..high * width];
-                    if let Err(e) = q.dequantize_tile(start, from, width, tile) {
+                    if let Err(e) = fill(start, from, width, tile) {
                         *failed.lock().unwrap() = Some(e);
                         return;
                     }
@@ -442,16 +444,20 @@ fn interleaved_dense_rows() -> Option<usize> {
     /// Issue #610, whole prompts on an M1: the two take the same time at about 80
     /// tokens with Gemma 4 E4B (q4_0) and 130 to 190 with Qwen3-0.6B (q4_0, q8_0).
     const INTERLEAVED_ROWS: usize = 96;
-    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
-        Ok("dense") => Some(prefill_rows(32)),
-        Ok("int") => None,
-        _ => cfg!(target_vendor = "apple").then(|| prefill_rows(INTERLEAVED_ROWS)),
-    })
+    dense_rows(INTERLEAVED_ROWS)
 }
 
-/// Whether `multiply` takes the dense route for `rows` rows of an input.
-pub(crate) fn prefill_dense(rows: usize, q: &QTensor) -> bool {
+/// `interleaved_dense_rows` with another number of rows for Apple.
+pub(crate) fn dense_rows(apple: usize) -> Option<usize> {
+    static KERNEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match KERNEL.get_or_init(|| std::env::var("TORCHNATIVE_QPREFILL_KERNEL").ok()).as_deref() {
+        Some("dense") => Some(prefill_rows(32)),
+        Some("int") => None,
+        _ => cfg!(target_vendor = "apple").then(|| prefill_rows(apple)),
+    }
+}
+
+fn prefill_dense(rows: usize, q: &QTensor) -> bool {
     let threshold = if q.is_interleaved() { interleaved_dense_rows().unwrap_or(0) } else { prefill_rows(32) };
     threshold != 0
         && rows >= threshold
@@ -516,7 +522,9 @@ pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core
             if let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) =
                 (&*guard, layout.contiguous_offsets())
             {
-                let out = multiply_tiles(q, &data[from..to], out_features, in_features)?;
+                let out = multiply_tiles(&data[from..to], out_features, in_features, |row, column, width, tile| {
+                    q.dequantize_tile(row, column, width, tile)
+                })?;
                 return candle_core::Tensor::from_vec(out, dims, &Device::Cpu);
             }
         }
