@@ -122,6 +122,23 @@ fn row_threads_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
     Ok(d.into_any().unbind())
 }
 
+/// `_C._started_threads()`: the size of each thread pool the kernels use, starting those that have not
+/// started. A pool takes its size from the environment then and keeps it, so this is how
+/// `torch.set_num_threads` finds out whether its number arrived everywhere (SPEC S1.18).
+#[pyfunction]
+#[pyo3(name = "_started_threads")]
+fn started_threads(py: Python<'_>) -> [usize; 4] {
+    py.detach(|| {
+        [
+            rayon::current_num_threads(),
+            candle_core::utils::with_threadpool(rayon::current_num_threads),
+            candle_core::utils::barrier_pool().n_workers() + 1,
+            crate::skinny_gemm::configured_threads().0,
+        ]
+    })
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(started_threads, m)?)?;
     m.add_function(wrap_pyfunction!(row_threads_counters, m)?)
 }
