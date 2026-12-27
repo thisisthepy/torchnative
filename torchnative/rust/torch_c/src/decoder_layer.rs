@@ -10,8 +10,11 @@
 //! `aten::kv_append_f32`, `sdpa_decode::try_attend`, `aten::residual_sum`,
 //! `aten::silu_mul`; `quant::multiply_group` gives `multiply`'s bits for several
 //! weights over one input), on the same operands in the recorded order, so the layer
-//! equals the separate calls bit for bit;
-//! `tests/export/test_decoder_layer.py` holds it to that.
+//! equals the separate calls bit for bit. One exception, on Apple: from
+//! `PROMPT_ROWS` rows of one sequence, where the products are float GEMMs, the
+//! attention's are too (`sdpa_decode::try_attend_prompt`), and the layer is
+//! within a tolerance of the separate calls.
+//! `tests/export/test_decoder_layer.py` holds it to both.
 //!
 //! What changes is what lies between the steps: no result wrapper, argument
 //! tuple or dispatcher, and with nothing between them the pool's workers are
@@ -58,6 +61,9 @@ pub(crate) struct Operands<'a> {
 }
 
 const OP: &str = "torch._C fused decoder layer";
+
+/// Rows of one sequence from which the attention may be `try_attend_prompt`.
+const PROMPT_ROWS: usize = 96;
 
 /// A contiguous dense `float32` host tensor, or `None`.
 fn host_f32<'a>(t: &'a PyTensorBase) -> Option<&'a Tensor> {
@@ -213,7 +219,11 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
 
     laps.lap("layer: cache append");
     let broken = |what: &str| pyo3::exceptions::PyRuntimeError::new_err(format!("{OP}: {what} after the cache was written"));
-    let Some(attended) = crate::sdpa_decode::try_attend(&q, key, value, mask, scale, a.is_causal) else {
+    // A prompt whose products are float GEMMs already has bits that depend on its
+    // number of rows, so its attention may be one too. Not for a batch.
+    let prompt = b == 1 && l >= PROMPT_ROWS && weights.iter().all(|w| crate::quant::prefill_dense(l, w));
+    let attend = if prompt { crate::sdpa_decode::try_attend_prompt } else { crate::sdpa_decode::try_attend };
+    let Some(attended) = attend(&q, key, value, mask, scale, a.is_causal) else {
         return Err(broken("the attention declined"));
     };
     let attended = attended
