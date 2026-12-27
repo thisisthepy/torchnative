@@ -405,6 +405,10 @@ recorded here, not an oversight.
 
 ---
 
+`masked_scatter_` is the same kernel, written through the receiver's layout. Two things
+are its own: the receiver does not grow, so a mask that would broadcast it up is an error,
+and an expanded receiver is refused, both as upstream does.
+
 ## 8. The three pinned counts that moved, and the arithmetic that keeps each a check
 
 None was relaxed; each gained a paragraph saying what the new number is made of and what a

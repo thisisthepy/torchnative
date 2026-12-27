@@ -75,7 +75,8 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
   each block stay in memory and the others are read when a token needs them. This is for
   the CPU; section 6 names what does not run on MPS.
 - **More architectures and refusals:** in-place arithmetic on meta tensors, which
-  Gemma 4 needs to load (#594).
+  Gemma 4 needs to load (#594); `masked_scatter_`, which transformers' continuous batching
+  needs for its sliding-window layers.
 
 ## 3. Speed
 
@@ -141,6 +142,10 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
   this version, and 0.1.0b12 could not do it; load it with `dtype=torch.float32`. The
   packed weights are not affected.
 - The first answer after a load without kept graphs is uncompiled.
+- **A seed set with `torch.manual_seed` may be undone while a model compiles.** Dynamo puts
+  the global random state back after each trace, for the whole process. A sampled answer in
+  that time can therefore differ from the same seed's answer before or after. It is as in
+  upstream; a `torch.Generator` of your own is not affected.
 - **MoE models do not run on MPS, and there are no expert tiers on a GPU.** A small Mixtral and a small Qwen3-MoE, both with random weights,
   do not generate there: `generate()` stops with `NotImplementedError` at `topk` (#685).
   0.1.0b12 stops at the same place. So `hot_experts` with the hot ones on `mps` does not work

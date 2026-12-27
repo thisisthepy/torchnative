@@ -12789,8 +12789,7 @@ def scatter__src_cases(torch_module, c_module, torch_call) -> list[Case]:
 # bool, and neither dtype promotes.
 
 
-def masked_scatter_cases(torch_module, c_module, torch_call) -> list[Case]:
-    op = "aten.masked_scatter.default"
+def masked_scatter_cases(torch_module, c_module, torch_call, op="aten.masked_scatter.default") -> list[Case]:
     cases: list[Case] = []
 
     def case(name, self_arg, mask_flat, mask_shape, src_arg, note, expect="match"):
@@ -12940,6 +12939,59 @@ def masked_scatter_cases(torch_module, c_module, torch_call) -> list[Case]:
                                                   source=src_c),
         )
     )
+    return cases
+
+
+def masked_scatter__cases(torch_module, c_module, torch_call) -> list[Case]:
+    """The in-place twin: the same matrix, except that a receiver cannot grow, and writes through a view."""
+    op = "aten.masked_scatter_.default"
+    cases = masked_scatter_cases(torch_module, c_module, torch_call, op)
+    grows = [c for c in cases if "broadcasts UP" in c.name]
+    assert len(grows) == 1
+    cases.remove(grows[0])
+    # The case list shares three tensors among its last cases, which an in-place call would change.
+    cases = [c for c in cases if "all by keyword" not in c.name]
+
+    def add(name, build, note, after=lambda given, got: got, expect="match", **by_name):
+        def run(side):
+            call = torch_call if side == 0 else (lambda *a, **k: c_module._aten_dispatch(op, *a, **k))
+            given, args = build(side)
+            got = call(**dict(zip(("self", "mask", "source"), args))) if by_name else call(*args)
+            return after(given, got)
+
+        cases.append(Case(name=name, op=op, run_torch=lambda: run(0), run_c=lambda: run(1), expect=expect, note=note))
+
+    def make(side, self_arg, mask_flat, mask_shape, source):
+        return (_pair(torch_module, c_module, *self_arg)[side],
+                _scatter_value_bool_pair(torch_module, c_module, mask_flat, mask_shape)[side],
+                _pair(torch_module, c_module, source, (len(source),), self_arg[2])[side])
+
+    def plain(side):
+        args = make(side, ([float(v) for v in range(6)], (2, 3), "float32"), [1, 0, 0, 0, 1, 1], (2, 3), [7.0, 8.0, 9.0])
+        return args[0], args
+
+    def through_t(side):
+        base, mask, source = make(side, ([0.0] * 6, (2, 3), "float32"), [1, 0, 1], (3, 1), [1.0, 2.0, 3.0, 4.0])
+        view = base.t() if side == 0 else c_module._aten_dispatch("aten.t.default", base)
+        return base, (view, mask, source)
+
+    def grown(side):
+        args = make(side, ([0.0] * 3, (3,), "float32"), [1] * 6, (2, 3), [float(v) for v in range(6)])
+        return args[0], args
+
+    def expanded(side):
+        base, mask, source = make(side, ([0.0] * 3, (1, 3), "float32"), [1] * 6, (2, 3), [float(v) for v in range(6)])
+        wide = base.expand(2, 3) if side == 0 else c_module._aten_dispatch("aten.expand.default", base, [2, 3])
+        return base, (wide, mask, source)
+
+    add("masked_scatter_(float32) [reads the receiver]", plain, "the receiver holds the result", lambda given, got: given)
+    add("masked_scatter_(self=/mask=/source= all by keyword)", plain, "by name", by_name=True)
+    add("base after x.t().masked_scatter_(mask (3,1), source) [reads the BASE]", through_t,
+        "the write goes through the view's layout", lambda given, got: given)
+    add("masked_scatter_(float32, a mask larger than the receiver rejected on both sides)", grown,
+        "torch refuses to expand the mask to self", expect="both_error")
+    add("masked_scatter_(float32, an expanded receiver rejected on both sides)", expanded,
+        "torch: 'more than one element of the written-to tensor refers to a single memory location'", expect="both_error")
     return cases
 
 
@@ -32133,6 +32185,7 @@ CASE_BUILDERS: dict[str, Callable[[Any, Any, Callable], list[Case]]] = {
     "aten.scatter_.src": scatter__src_cases,
     "aten.scatter_.value": scatter__value_cases,
     "aten.masked_scatter.default": masked_scatter_cases,
+    "aten.masked_scatter_.default": masked_scatter__cases,
     "aten.bucketize.Tensor": bucketize_tensor_cases,
     "aten.bucketize.Scalar": bucketize_scalar_cases,
     "aten.prod.default": prod_default_cases,

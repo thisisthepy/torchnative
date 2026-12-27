@@ -640,6 +640,7 @@ elif family == "indexing_scatter_cat_sort":
         record("aten.masked_fill.Scalar", tag, lambda mk=mk: call_op("aten.masked_fill.Scalar", mk(), mk().to(torch.bool), 1.0))
         record("aten.masked_fill.Tensor", tag, lambda mk=mk: call_op("aten.masked_fill.Tensor", mk(), mk().to(torch.bool), torch.tensor(1.0)))
         record("aten.masked_scatter.default", tag, lambda mk=mk: call_op("aten.masked_scatter.default", mk(), mk().to(torch.bool), mk()))
+        record("aten.masked_scatter_.default", tag, lambda mk=mk: call_op("aten.masked_scatter_.default", mk(), mk().to(torch.bool), mk()))
         record("aten.masked_select.default", tag, lambda mk=mk: call_op("aten.masked_select.default", mk(), mk().to(torch.bool)))
         record("aten.nonzero.default", tag, lambda mk=mk: call_op("aten.nonzero.default", mk()))
         record("aten._unique2.default", tag, lambda mk=mk: call_op("aten._unique2.default", mk(), True, False, False))

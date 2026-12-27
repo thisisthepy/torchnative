@@ -10903,6 +10903,7 @@ _EXPECTED_MUTABLE = (
     "aten.log_.default",
     "aten.logical_not_.default",
     "aten.masked_fill_.Scalar",
+    "aten.masked_scatter_.default",
     "aten.mul_.Scalar",
     "aten.mul_.Tensor",
     "aten.neg_.default",

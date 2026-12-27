@@ -336,6 +336,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "aten.bucketize.Scalar",
     "aten.bucketize.Tensor",
     "aten.masked_scatter.default",
+    "aten.masked_scatter_.default",
     "aten.prod.default",
     "aten.prod.dim_int",
     "aten.scatter.value",
@@ -7643,6 +7644,7 @@ fn aten_dispatch_inner(
         "aten.scatter_.src" => scatter_inplace(py, args, kwargs, "aten.scatter_.src"),
         "aten.scatter_.value" => scatter_inplace(py, args, kwargs, "aten.scatter_.value"),
         "aten.masked_scatter.default" => masked_scatter_default(py, args, kwargs),
+        "aten.masked_scatter_.default" => masked_scatter_inplace(py, args, kwargs),
         "aten.bucketize.Tensor" => bucketize(py, args, kwargs, "aten.bucketize.Tensor"),
         "aten.bucketize.Scalar" => bucketize(py, args, kwargs, "aten.bucketize.Scalar"),
         "aten.prod.default" => prod(py, args, kwargs, "aten.prod.default"),
@@ -34954,6 +34956,37 @@ fn masked_scatter_default(
     let device = input.tensor()?.device().clone();
     let tensor = write_flat(OP, out, shape, &device, tag)?;
     finish(py, tensor, tag)
+}
+
+/// `aten::masked_scatter_(Tensor(a!) self, Tensor mask, Tensor source) -> Tensor(a!)`
+///
+/// `transformers`' continuous batching writes the new keys and values of a
+/// sliding-window layer with it (Gemma 4). Values and refusals are
+/// `masked_scatter`'s, written through the receiver's layout by `write_back`,
+/// which refuses an expanded receiver as upstream does. The receiver does not
+/// grow: a mask that would broadcast it up is an error.
+fn masked_scatter_inplace(
+    py: Python<'_>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Py<PyAny>> {
+    const OP: &str = "aten.masked_scatter_.default";
+    let receiver = tensor_receiver(OP, args, kwargs)?;
+    let mask = tensor_arg(OP, args, kwargs, 1, "mask")?;
+    {
+        let own = receiver.borrow();
+        let own = own.tensor()?.dims();
+        let mask = mask.tensor()?.dims();
+        if broadcast_shape(OP, own, mask)?.as_slice() != own {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "{OP}: the mask of size {mask:?} cannot be expanded to the size {own:?} of self"
+            )));
+        }
+    }
+    let result = masked_scatter_default(py, args, kwargs)?;
+    let replacement = result.extract::<PyTensorBase>(py)?;
+    write_back(OP, &receiver, replacement)?;
+    Ok(receiver.into_any().unbind())
 }
 
 /// One `bucketize` position, by binary search over `boundaries`.

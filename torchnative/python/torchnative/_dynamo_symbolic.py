@@ -440,7 +440,7 @@ for _n in (
     "type_as", "square", "mish", "hardtanh", "leaky_relu", "elu", "softplus", "isnan",
     "isinf", "isposinf", "isneginf", "logical_not_", "float_power", "atan2", "addcmul", "addcdiv", "lerp",
     "nan_to_num", "dropout", "_conj", "resolve_conj", "resolve_neg", "positive",
-    "masked_scatter", "sigmoid_", "tanh_", "relu_", "silu_", "erf_",
+    "masked_scatter", "masked_scatter_", "sigmoid_", "tanh_", "relu_", "silu_", "erf_",
     "__rshift__", "round", "floor", "ceil",
 ):
     _RULES[_n] = _elementwise

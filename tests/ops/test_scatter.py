@@ -608,6 +608,7 @@ def test_every_op_this_round_added_is_advertised_and_dispatchable():
         "aten.scatter_.src",
         "aten.scatter_.value",
         "aten.masked_scatter.default",
+        "aten.masked_scatter_.default",
         "aten.bucketize.Tensor",
         "aten.bucketize.Scalar",
         "aten.prod.default",
