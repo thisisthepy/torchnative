@@ -83,6 +83,9 @@ def _second_start(model, drafter=None):
                 _check(model, fast, assistant_model=drafter)
             if start == 2:
                 assert engine.stats["translate"] == 0 and not engine.entries, engine.stats
+            if (own := background.compiled_drafter) is not None:
+                assert own.engine.stats["translate"] == (2 if start == 1 else 0), own.engine.stats
+                assert own.engine.stats["hit"] > 0, "the drafter ran uncompiled"
             background.stop()
         # After `stop` the model answers uncompiled, as without a folder.
         assert engine.kept is None
@@ -126,6 +129,39 @@ def test_a_drafters_checks_and_windows_are_kept_too():
         drafter = _drafting(pair[1], 2)
         _second_start(pair[0], drafter)
         assert drafter.generation_config.num_assistant_tokens == 2
+
+
+def test_a_kept_drafter_takes_slices_of_a_cache_and_nothing_else():
+    pair = _gemma()
+    if pair is None:
+        return
+    model, drafter = pair
+    with _place(model) as (_, graphs):
+        for start in (1, 2):
+            _, background = _start(model, graphs, _drafting(drafter, 3))
+            if start == 1:
+                background.stop()
+    own = background.compiled_drafter
+    assert background.kept and own.engine.kept is not None
+    states = {kind: tuple(torch.randn(1, 1, 64, width) for _ in range(2)) for kind, width in
+              (("sliding_attention", 16), ("full_attention", 32))}
+
+    def ask(which, cut):
+        with torch.no_grad():
+            return which(inputs_embeds=torch.ones(1, 1, 64), position_ids=torch.tensor([[9]]), use_cache=False,
+                         shared_kv_states={kind: tuple(map(cut, pair)) for kind, pair in states.items()})
+
+    contiguous = torch.contiguous_format
+    for cut, taken in (
+            (lambda x: x[:, :, :9], True),
+            (lambda x: x[:, :, :9].clone(memory_format=contiguous), False),  # a tensor of its own
+            (lambda x: x[:, :, 3:12], False),  # not from the start
+            (lambda x: x[:, :, ::2][:, :, :9], False)):  # not one next to the other
+        hit = own.engine.stats["hit"]
+        got, want = ask(own.view(), cut), ask(drafter, cut)
+        assert got.logits.equal(want.logits), taken
+        assert (own.engine.stats["hit"] > hit) == taken, own.engine.stats
+    background.stop()
 
 
 def _rewrite(path, change):

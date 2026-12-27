@@ -33,7 +33,7 @@ import zlib
 
 logger = logging.getLogger("torchnative.compile")
 
-_FORMAT = 1
+_FORMAT = 2
 _MAGIC = b"torchnative graphs\n"
 _PREFIX = "torchnative-graphs-"
 #: What a file may hold at most, packed and unpacked. Gemma 4 E4B with a drafter is far below both.
@@ -390,9 +390,25 @@ def _flat(kwargs, cache_name="past_key_values"):
             continue
         if type(value) is dict:
             for key, item in value.items():
-                yield (name, key), item
+                if type(item) is tuple:  # the keys and values of a kind of layer, for a drafter
+                    for i, one in enumerate(item):
+                        yield (name, key, i), one
+                else:
+                    yield (name, key), item
         else:
             yield (name,), value
+
+
+def _lies(tensor):
+    """How a tensor lies in memory: "tensor" in the order of its sizes, "slice" for the first part along one
+    axis of one that does, and None for any other."""
+    base = tensor._base
+    if base is None:
+        return "tensor" if tensor.is_contiguous() else None
+    if (tensor.dim() == base.dim() and base.is_contiguous() and tensor.stride() == base.stride() and not tensor.storage_offset()
+            and sum(a != b for a, b in zip(tensor.shape, base.shape)) <= 1):
+        return "slice"
+    return "tensor" if tensor.is_contiguous() else None
 
 
 def _call_of(kwargs):
@@ -402,7 +418,7 @@ def _call_of(kwargs):
     found = []
     for name, value in _flat(kwargs):
         if isinstance(value, torch.Tensor):
-            found.append([list(name), "tensor", str(value.dtype)])
+            found.append([list(name), "slice" if len(name) == 3 and _lies(value) == "slice" else "tensor", str(value.dtype)])
         elif value is None or type(value) in (bool, int, float, str):
             found.append([list(name), "value", type(value).__name__, value])
         else:
@@ -413,7 +429,7 @@ def _call_of(kwargs):
 def _holding(cache):
     """The layers with keys and values of their own. Newer transformers put a `DummyLayer` where a layer
     reads those of another one (Gemma 4)."""
-    return [layer for layer in cache.layers if type(layer).__name__ != "DummyLayer"]
+    return [layer for layer in getattr(cache, "layers", ()) if type(layer).__name__ != "DummyLayer"]
 
 
 def _kinds(cache):
@@ -425,7 +441,7 @@ def _kinds(cache):
         type(layer).__name__
         if (type(layer) is cache_utils.StaticLayer and layer.is_initialized and not vars(layer).keys() & _METHODS)
         or (type(layer) is empty and vars(layer) == {"is_initialized": True, "keys": None, "values": None}) else None
-        for layer in cache.layers]
+        for layer in getattr(cache, "layers", ())]
 
 
 def _tensors(kwargs, cache):
@@ -522,8 +538,8 @@ class KeptGraph:
 
         kwargs = loc["kwargs"]
         cache = kwargs.get("past_key_values")
-        if (type(cache) is not StaticCache or cache.offloading
-                or vars(cache).keys() & _METHODS or loc["args"] or loc["self"] is not self.model):
+        if loc["args"] or loc["self"] is not self.model or (cache is None) != (not self.layers) or cache is not None and (
+                type(cache) is not StaticCache or cache.offloading or vars(cache).keys() & _METHODS):
             return "another cache"
         if _kinds(cache) != self.layers:
             return "another layer of the cache"
@@ -535,16 +551,18 @@ class KeptGraph:
             at += 1
             if tuple(want[0]) != name:
                 return f"the argument {name}"
-            if want[1] == "tensor":
+            if want[1] in ("tensor", "slice"):
                 if not isinstance(value, torch.Tensor) or str(value.dtype) != want[2]:
                     return f"the type of {name}"
+                if want[1] == "slice" and _lies(value) != "slice" or want[1] == "tensor" and not value.is_contiguous():
+                    return f"how {name} lies in memory"
             elif type(value).__name__ != want[2] or value != want[3]:
                 return f"the value of {name}"
         if at != len(self.call):
             return "fewer arguments"
         tensors = _tensors(kwargs, cache)
-        # No two arguments may be one tensor, and each lies in memory in the order of its sizes.
-        if len({id(t) for t in tensors}) != len(tensors) or not all(t.is_contiguous() for t in tensors):
+        # No two arguments may be one tensor, and those of the cache lie in memory in the order of their sizes.
+        if len({id(t) for t in tensors}) != len(tensors) or not all(t.is_contiguous() for t in _tensors({}, cache)):
             return "how a tensor lies in memory"
         if torch.is_grad_enabled() or torch.is_autocast_enabled("cpu") or torch._C._len_torch_function_stack():
             return "the mode of the thread"
@@ -560,7 +578,7 @@ class KeptGraph:
                 return "an attribute of a module"
             if not all([holds(loc) for holds in self.always]):
                 return f"condition {[holds(loc) for holds in self.always].index(False)} of the others"
-            args = self._inputs(loc, cache.layers)
+            args = self._inputs(loc, getattr(cache, "layers", ()))
             sizes = (*[a for a in args if type(a) is int], *[layer.max_cache_len for layer in _holding(cache)],
                      *[t.shape for t in tensors])
             if sizes not in self.known:
@@ -641,7 +659,7 @@ class KeptGraphs:
             if found is not None:
                 if at:  # the next token asks for the same one
                     self.graphs = [graph, *(g for g in self.graphs if g is not graph)]
-                return (graph.run(found, loc["kwargs"]["past_key_values"]),)
+                return (graph.run(found, loc["kwargs"].get("past_key_values")),)
         return None
 
 
@@ -683,12 +701,13 @@ class Keeping:
         if id(manager) in self.graphs or threading.get_ident() != self.thread:
             return newfn(*args, **kwargs)
         cache = loc["kwargs"].get("past_key_values")
-        if cache is None:
+        if cache is None and loc["kwargs"].get("shared_kv_states") is None:
             raise NotKept("a graph for a call without a cache")
         if None in _kinds(cache):
             raise NotKept("a layer of the cache is of no known kind")
         beside = copy.deepcopy(cache)
-        before = [dict(vars(x)) for x in (cache, *cache.layers)]
+        parts = (cache, *cache.layers) if cache is not None else ()
+        before = [dict(vars(x)) for x in parts]
         runs = _runs.seen = []
         try:
             answer = newfn(*args, **kwargs)
@@ -697,12 +716,12 @@ class Keeping:
         if len(runs) != 1:
             raise NotKept(f"one call ran {len(runs)} graphs")
         if any(b.keys() != vars(x).keys() or any(vars(x)[k] is not v for k, v in b.items())
-               for b, x in zip(before, (cache, *cache.layers))):
+               for b, x in zip(before, parts)):
             raise NotKept("a call changes more of its cache than the tensors in it")
         (state, places, inputs, outs), = runs
         data = json.loads(json.dumps(self._data(manager, state, places, loc["kwargs"], cache, inputs, outs, answer), allow_nan=False))
         again = KeptGraph(data, self.model)
-        call = dict(loc, kwargs=dict(loc["kwargs"], past_key_values=beside))
+        call = loc if cache is None else dict(loc, kwargs=dict(loc["kwargs"], past_key_values=beside))
         found = again.look(call)
         if type(found) is str:
             raise NotKept(f"a graph read back does not take the call it was made from: {found}")
@@ -734,6 +753,8 @@ class Keeping:
             blend = [list(where), x, y]
             records = [record(tuple(zip(where, vals)), parts(held)) for vals, held in corners]
         else:
+            if cache is None:
+                raise NotKept("records of the drafter that hold for no other sizes")
             records = [record(key, parts(held)) for key, held in state["records"].items()]
         return {
             "places": places, "conditions": _conditions(manager), "call": _call_of(kwargs), "layers": _kinds(cache),
@@ -828,7 +849,8 @@ class Folder:
         key = [_build(), torch.get_num_threads(), str(torch.get_default_dtype()), files, model.config.to_dict(),
                model.generation_config.to_dict() if getattr(model, "generation_config", None) else None, _shape_of(model), plan]
         if assistant_model is not None:
-            key += [type(assistant_model).__qualname__, assistant_model.config.to_dict(), assistant_model.generation_config.to_dict()]
+            key += [type(assistant_model).__qualname__, assistant_model.config.to_dict(), assistant_model.generation_config.to_dict(),
+                    _shape_of(assistant_model)]
         # One file for each model and way to compile it: a second model does not remove the first one's.
         self.mine = _PREFIX + _digest([where, assistant_model is not None])[:12] + "-"
         self.key = _digest(key)
