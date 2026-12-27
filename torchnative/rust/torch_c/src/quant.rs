@@ -588,6 +588,12 @@ pub(crate) fn multiply_group(weights: &[&Arc<QTensor>], x: &candle_core::Tensor)
     weights.iter().map(|q| multiply(q, x)).collect()
 }
 
+/// Whether `multiply_group` gives one row's product with this weight to
+/// `QTensor::matmul_group`.
+pub(crate) fn row_goes_in_group(q: &QTensor) -> bool {
+    q.takes_group() && !prefill_dense(1, q)
+}
+
 fn quantized_linear(
     py: Python<'_>,
     input: PyTensorBase,

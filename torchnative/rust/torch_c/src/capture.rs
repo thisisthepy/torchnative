@@ -4336,6 +4336,8 @@ fn capture_replay_counters<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<
     out.set_item("quantized_linear", take(&REPLAY_QUANTIZED_LINEAR))?;
     // Whole layers; their parts are in the counts above too.
     out.set_item("decoder_layers", take(&REPLAY_LAYERS))?;
+    // Of those, the ones that took one token through kept memory (issue #609).
+    out.set_item("one_token_layers", take(&crate::decoder_layer::ONE_TOKEN))?;
     out.set_item("fused_fallbacks", take(&REPLAY_FUSED_FALLBACKS))?;
     let mut reasons = REPLAY_FALLBACK_REASONS.lock().unwrap_or_else(|e| e.into_inner());
     out.set_item("fallback_reasons", PyList::new(py, reasons.iter())?)?;
@@ -5372,7 +5374,10 @@ impl PyCaptureTrace {
             &length.borrow(),
             append.step,
             append.count,
-            [(&key.borrow(), &key_new.borrow()), (&value.borrow(), &value_new.borrow())],
+            [
+                (&key.borrow(), crate::aten::Rows::Of(&key_new.borrow())),
+                (&value.borrow(), crate::aten::Rows::Of(&value_new.borrow())),
+            ],
         )?;
         if let Err(reason) = done {
             note_fallback(&reason);

@@ -280,13 +280,34 @@ struct Problem<'a> {
 /// Whether `try_attend` takes these operands: everything it asks of them, so a
 /// caller that must not be declined later can ask first.
 pub fn claims(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: f64, is_causal: bool) -> bool {
-    mask_strides(q, k, v, mask, scale, is_causal).is_some()
+    query_of(q).is_some_and(|q| mask_strides(q, k, v, mask, scale, is_causal).is_some())
+}
+
+/// `claims` for `attend_row`'s query of `heads` heads.
+pub fn claims_row(heads: usize, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: f64, is_causal: bool) -> bool {
+    let d = k.dims().last().copied().unwrap_or(0);
+    mask_strides(row_query(heads, d), k, v, mask, scale, is_causal).is_some()
+}
+
+/// The shape of a query, `(batch, heads, rows, head size)`, and its strides.
+type Query = ([usize; 4], [usize; 4]);
+
+fn query_of(q: &Tensor) -> Option<Query> {
+    if q.dtype() != DType::F32 || !matches!(q.device(), Device::Cpu) {
+        return None;
+    }
+    Some((q.dims().try_into().ok()?, q.layout().stride().try_into().ok()?))
+}
+
+/// One row for each of `heads` heads, one after another.
+fn row_query(heads: usize, d: usize) -> Query {
+    ([1, heads, 1, d], [heads * d, d, d, 1])
 }
 
 /// The checks of `try_attend`: `None` for operands it does not take, else the
 /// mask's strides with zero on every broadcast axis (`None` without a mask).
 fn mask_strides(
-    q: &Tensor,
+    (q_dims, qs): Query,
     k: &Tensor,
     v: &Tensor,
     mask: Option<&Tensor>,
@@ -298,12 +319,12 @@ fn mask_strides(
     if !ENABLED.load(Ordering::Relaxed) || !routed() || (is_causal && mask.is_some()) || !scale.is_finite() {
         return None;
     }
-    for t in [q, k, v].into_iter().chain(mask) {
+    for t in [k, v].into_iter().chain(mask) {
         if t.dtype() != DType::F32 || !matches!(t.device(), Device::Cpu) || t.rank() != 4 {
             return None;
         }
     }
-    let (b, h, l, d) = q.dims4().ok()?;
+    let [b, h, l, d] = q_dims;
     let (kb, hk, s, kd) = k.dims4().ok()?;
     let (vb, vhk, vs, vd) = v.dims4().ok()?;
     if b == 0 || h == 0 || l == 0 || d == 0 || s == 0 || hk == 0 {
@@ -312,7 +333,7 @@ fn mask_strides(
     if kb != b || vb != b || vhk != hk || vs != s || kd != d || vd != d || h % hk != 0 {
         return None;
     }
-    let (qs, ks, vs_) = (q.layout().stride(), k.layout().stride(), v.layout().stride());
+    let (ks, vs_) = (k.layout().stride(), v.layout().stride());
     if qs[3] != 1 || ks[3] != 1 || vs_[3] != 1 {
         return None;
     }
@@ -352,19 +373,63 @@ pub fn try_attend(
     scale: f64,
     is_causal: bool,
 ) -> Option<candle_core::Result<(Tensor, Tensor)>> {
-    let mask_strides = mask_strides(q, k, v, mask, scale, is_causal)?;
-    let (b, h, l, d) = q.dims4().ok()?;
+    let query = query_of(q)?;
+    let [b, h, l, d] = query.0;
+    let (q_guard, q_layout) = q.storage_and_layout();
+    let q_data = f32_slice(&q_guard, q_layout.start_offset())?;
+    let mut out = vec![0f32; b * h * l * d];
+    let mut lse = vec![0f32; b * h * l];
+    attend_into(q_data, query, k, v, mask, scale, is_causal, &mut out, &mut lse)?;
+    Some(
+        Tensor::from_vec(out, (b, h, l, d), &Device::Cpu)
+            .and_then(|out| Tensor::from_vec(lse, (b, h, l), &Device::Cpu).map(|lse| (out, lse))),
+    )
+}
+
+/// `try_attend` for one row of each head, `q` and `out` with the heads one after
+/// another and `lse` with a float for each; `None` where that declines.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_row(
+    q: &[f32],
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    is_causal: bool,
+    out: &mut [f32],
+    lse: &mut [f32],
+) -> Option<()> {
+    let query = row_query(lse.len(), q.len() / lse.len().max(1));
+    out.fill(0.0);
+    lse.fill(0.0);
+    attend_into(q, query, k, v, mask, scale, is_causal, out, lse)
+}
+
+/// The kernel behind both: `out` holds a row of the head size for each row of
+/// the query and `lse` a float, all zero.
+#[allow(clippy::too_many_arguments)]
+fn attend_into(
+    q_data: &[f32],
+    query: Query,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    is_causal: bool,
+    out: &mut [f32],
+    lse: &mut [f32],
+) -> Option<()> {
+    let mask_strides = mask_strides(query, k, v, mask, scale, is_causal)?;
+    let ([b, h, l, d], qs) = query;
     let (_, hk, mut s, _) = k.dims4().ok()?;
     let mask_width = mask.map_or(s, |m| m.dims()[3]);
-    let (qs, ks, vs_) = (q.layout().stride(), k.layout().stride(), v.layout().stride());
+    let (ks, vs_) = (k.layout().stride(), v.layout().stride());
 
     // The storage read guards live in this frame until the kernel has run;
     // the slices borrow them and are read only.
-    let (q_guard, q_layout) = q.storage_and_layout();
     let (k_guard, k_layout) = k.storage_and_layout();
     let (v_guard, v_layout) = v.storage_and_layout();
     let mask_held = mask.map(|m| m.storage_and_layout());
-    let q_data = f32_slice(&q_guard, q_layout.start_offset())?;
     let k_data = f32_slice(&k_guard, k_layout.start_offset())?;
     let v_data = f32_slice(&v_guard, v_layout.start_offset())?;
     let mask_data = match &mask_held {
@@ -376,7 +441,9 @@ pub fn try_attend(
     let extent = |len: usize, st: &[usize], dims: [usize; 4]| -> bool {
         len >= (dims[0] - 1) * st[0] + (dims[1] - 1) * st[1] + (dims[2] - 1) * st[2] + dims[3]
     };
-    if !extent(q_data.len(), qs, [b, h, l, d])
+    if out.len() != b * h * l * d
+        || lse.len() != b * h * l
+        || !extent(q_data.len(), &qs, [b, h, l, d])
         || !extent(k_data.len(), ks, [b, hk, s, d])
         || !extent(v_data.len(), vs_, [b, hk, s, d])
     {
@@ -408,8 +475,6 @@ pub fn try_attend(
     let s = s - lead;
 
     let rows = b * h * l;
-    let mut out = vec![0f32; rows * d];
-    let mut lse = vec![0f32; rows];
     let madds = rows.saturating_mul(s).saturating_mul(d).saturating_mul(2);
     let pool = candle_core::utils::barrier_pool();
     let participants = pool.n_workers() + 1;
@@ -467,10 +532,7 @@ pub fn try_attend(
     if tile > 0 {
         PREFILL_TILES.fetch_add(units as u64, Ordering::Relaxed);
     }
-    Some(
-        Tensor::from_vec(out, (b, h, l, d), &Device::Cpu)
-            .and_then(|out| Tensor::from_vec(lse, (b, h, l), &Device::Cpu).map(|lse| (out, lse))),
-    )
+    Some(())
 }
 
 /// The `float32` CPU storage from `start`, or `None` for any other storage.
