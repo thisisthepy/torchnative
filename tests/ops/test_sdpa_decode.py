@@ -481,6 +481,29 @@ def test_grouped_query_heads_equal_the_repeated_cache_bit_for_bit():
     print(f"    sdpa_decode: {h} query heads over {hk} key/value heads == the repeated cache, bit for bit")
 
 
+def test_a_row_is_the_same_alone_and_in_a_tile_for_every_key_count_and_head_size():
+    """Three query heads on one key/value head are computed together, four keys at a time, and the values in blocks of keys
+    (#609). Each has to be the row it is alone, whatever is left over: keys past the last four, a head size that is no
+    multiple of eight, more keys than one block of values holds."""
+    c = _counters()
+    if not c["routed"]:
+        _skip.skip("the decode kernel is not routed on this build (BLAS matmul)")
+        return
+    shapes = [(1, 9, 3, 1, s, d) for s in (1, 3, 4, 5, 63, 64, 65, 131) for d in (8, 20, 64)] + [(1, 3, 1, 1, 600, 128)]
+    for n, shape in enumerate(shapes):
+        b, h, hk, l, s, d = shape
+        grouped = _case(shape, seed=609 + n, mask_kind="b1ls")
+        out, lse = _run_case(grouped)
+        out, lse = _flat(out), _flat(lse)
+        q, k, v = _flat(grouped["q"]), grouped["kf"], grouped["vf"]
+        for hi in range(h):
+            kh = hi // (h // hk)
+            heads = [_dense(k[kh * s * d:(kh + 1) * s * d], (1, 1, s, d)), _dense(v[kh * s * d:(kh + 1) * s * d], (1, 1, s, d))]
+            o, e = _sdpa(_dense(q[hi * d:(hi + 1) * d], (1, 1, 1, d)), *heads, grouped["mt"])
+            assert _bits(_flat(o)) == _bits(out[hi * d:(hi + 1) * d]), f"{shape}: head {hi}"
+            assert _bits(_flat(e)) == _bits(lse[hi:hi + 1]), f"{shape}: head {hi}, logsumexp"
+
+
 # --- subprocess measurements: thread count and the off switch -----------------
 
 # The one-row shapes are a decode step of Qwen3-0.6B (2 query heads to a key/value
