@@ -20,7 +20,7 @@ import threading
 import time
 
 from .drafter import _HELD, CompiledDrafter
-from .drafting import let_crop, unread
+from .drafting import cache_argument, cache_name, let_crop, unread
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +156,42 @@ def _rest_between_steps():
 
     InstructionTranslatorBase.step = resting(InstructionTranslatorBase.step)
     Guard.create = resting(Guard.create)
+
+
+class _OnThisThread:
+    """True for the thread that made it."""
+
+    def __init__(self):
+        self._thread = threading.get_ident()
+
+    def __bool__(self):
+        return threading.get_ident() == self._thread
+
+
+@functools.cache
+def _compiling_for_itself():
+    """Let `torch.compiler.is_compiling()` be true for a compiling thread only. Dynamo sets it for the whole
+    process, and what a caller runs meanwhile would take the ways of a trace: `kernels`, which transformers'
+    layers are wrapped in since 5.24, then writes into a variable that the trace has just read.
+
+    The name is private to torch: without it the compile goes on as torch has it, with one line in the log."""
+    import torch
+
+    session = getattr(torch.compiler, "_compile_session_context", None)
+    if session is None:
+        logger.warning("this torch marks a compile in a way that is not known here; "
+                       "a caller during the compile may spoil it, and the model then runs uncompiled")
+        return
+
+    @contextlib.contextmanager
+    @functools.wraps(session)
+    def of_this_thread():
+        with session():
+            if threading.get_ident() in _resting:
+                torch.compiler._is_compiling_flag = _OnThisThread()
+            yield
+
+    torch.compiler._compile_session_context = of_this_thread
 
 
 # The room a cache starts with; it doubles from there.
@@ -296,8 +332,7 @@ def _with_room(prepare, layers=None, borrows=False):
     `StaticCache` is to find the same graphs."""
     @functools.wraps(prepare)
     def prepare_inputs_for_generation(input_ids, *args, **kwargs):
-        cache = kwargs.get("past_key_values")
-        cache = kwargs.get("cache") if cache is None else cache
+        cache = kwargs.get(cache_name(kwargs))
         if cache is not None:
             mask = kwargs.get("attention_mask")
             length = mask.shape[-1] if getattr(mask, "ndim", 0) == 2 else 0
@@ -408,6 +443,7 @@ class BackgroundCompile:
         self.engine.translator = me = threading.get_ident()
         try:
             _rest_between_steps()
+            _compiling_for_itself()
             _resting[me] = self._gate
             folder = self._folder()
             if folder is not None and self._read(folder):
@@ -470,8 +506,12 @@ class BackgroundCompile:
             # and not in the first answer: for Gemma 4 E4B its first step took four times as long.
             with torch.no_grad():
                 self._converse(torch, *_PROMPTS[0], 1)
-            if not self.engine.kept.met:
-                raise kept.NotKept("none of them takes a prompt")
+                if not self.engine.kept.met and not self._stop.is_set():
+                    raise kept.NotKept("none of them takes a prompt")
+                if (drafter := self.compiled_drafter) is not None:
+                    self._with_drafter(torch, lambda call, stopped: drafter.run(call, _HELD[1], stopped), None)
+                    if not drafter.engine.kept.met and not self._stop.is_set():
+                        raise kept.NotKept("none of them takes a call of the drafter")
         except Exception as error:
             for engine in self._engines():
                 engine.kept = None
@@ -504,7 +544,7 @@ class BackgroundCompile:
         finally:
             self.engine.keeping = None
 
-    def _with_drafter(self, torch, work):
+    def _with_drafter(self, torch, work, translator=threading.get_ident):
         """`work` with what the drafter is called with and whether to stop, while this thread compiles for it."""
         calls, drafter = [], self.compiled_drafter
         hook = self.drafter.register_forward_pre_hook(lambda _, args, kwargs: calls.append(kwargs), with_kwargs=True)
@@ -513,7 +553,8 @@ class BackgroundCompile:
         finally:
             hook.remove()
         if calls:
-            drafter.engine.translator = threading.get_ident()
+            if translator is not None:
+                drafter.engine.translator = translator()
             work(calls[-1], self._stop.is_set)
 
     def _keep_drafter(self, torch, kept):
@@ -559,7 +600,7 @@ class BackgroundCompile:
                 return
             ids = torch.cat([ids, ids[:, :1].expand(1, more)], dim=-1)
             ids = self.model.generate(
-                ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=steps,
+                ids, attention_mask=torch.ones_like(ids), **{cache_argument(): cache}, max_new_tokens=steps,
                 min_new_tokens=steps, do_sample=False, pad_token_id=0, **drafter,
             )
 
