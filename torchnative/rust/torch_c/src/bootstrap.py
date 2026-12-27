@@ -7571,6 +7571,34 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         fill = (slice(None),) * max(self.dim() - consumed, 0)
         return index[:at] + fill + index[at + 1 :]
 
+    def _read_positions(index):
+        """`index` with every 0-d integer tensor read out as the Python int it holds.
+
+        Upstream's walk (`applySlicing`, measured on 2.13.0) does the same: `x[i]` is
+        `[_local_scalar_dense, select.int]`, a view of `x`, wherever `i` stands in the
+        index and also when it stands alone. `index.Tensor` gives the same numbers in a
+        copy, so a write through `x[i]` was lost, and an expert's weights
+        (`gate_up_proj[expert_idx]`) were copied for each token.
+
+        Left as it is: a tensor without a number to read (meta, fake, any other subclass
+        with a `__torch_dispatch__` of its own), which keeps `index.Tensor`.
+        """
+        read = None
+        for at, item in enumerate(index):
+            if (
+                isinstance(item, tensorbase)
+                and item.dim() == 0
+                and item.dtype in _POSITION_DTYPES
+                and item.device.type != "meta"
+                and getattr(type(item), "__torch_dispatch__", None)
+                in (None, getattr(module, "_disabled_torch_dispatch_impl", None))
+            ):
+                read = list(index) if read is None else read
+                read[at] = int(dispatch("aten._local_scalar_dense.default", item))
+        return index if read is None else tuple(read)
+
+    _POSITION_DTYPES = (module.int64, module.int32, module.int16, module.int8)
+
     def _is_full_slice(item):
         return (
             isinstance(item, slice)
@@ -7765,7 +7793,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
             # Upstream's one-slice path, before any dispatch (measured).
             raise IndexError("slice() cannot be applied to a 0-dim tensor.")
         index = _index_tuple(index)
-        index = _expand_ellipsis(self, index)
+        index = _read_positions(_expand_ellipsis(self, index))
 
         advanced = False
         for item in index:
@@ -7926,7 +7954,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         different routes.
         """
         index = _index_tuple(index)
-        index = _expand_ellipsis(self, index)
+        index = _read_positions(_expand_ellipsis(self, index))
 
         # A step != 1 slice on the *write* side, lowered to `index_put_`.
         #
