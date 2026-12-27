@@ -487,9 +487,10 @@ class BackgroundCompile:
             if folder is None or not self._read(folder):
                 if self._made:
                     torch._dynamo.config.recompile_limit += 8  # for this thread: the first set stays beside it
-                self._compile(torch)
-                if folder is not None and not self._stop.is_set():
-                    self._keep(torch, folder, before)
+                with torch.no_grad():
+                    self._compile(torch)
+                    if folder is not None and not self._stop.is_set():
+                        self._keep(torch, folder, before)
         except Exception as error:  # the model goes on uncompiled
             logger.warning("compiling in the background failed; the model runs uncompiled%s: %s",
                            f" with a cache of {kind.__name__}" if self._made else "", error)
@@ -517,18 +518,17 @@ class BackgroundCompile:
         return [entry for held in list(self.engine.entries.values()) for entry in tuple(held)]
 
     def _compile(self, torch):
-        with torch.no_grad():
-            self._watch(torch)
+        self._watch(torch)
+        for at, (length, room) in enumerate(_PROMPTS):
+            self._converse(torch, length, room, 3 if at < 2 else 2)
+        if self.assistant_model is not None:
+            # The plain calls leave no room for these graphs. The setting is this thread's own.
+            torch._dynamo.config.recompile_limit += 8
             for at, (length, room) in enumerate(_PROMPTS):
-                self._converse(torch, length, room, 3 if at < 2 else 2)
-            if self.assistant_model is not None:
-                # The plain calls leave no room for these graphs. The setting is this thread's own.
-                torch._dynamo.config.recompile_limit += 8
-                for at, (length, room) in enumerate(_PROMPTS):
-                    for steps in (*_DRAFTED, 2) if at in (0, 1, 3) else _DRAFTED:
-                        self._converse(torch, length, room, steps, assistant_model=self.drafter)
-                if self.compiled_drafter is not None and not self._drafter_is_made():
-                    self._with_drafter(torch, self.compiled_drafter.compile)
+                for steps in (*_DRAFTED, 2) if at in (0, 1, 3) else _DRAFTED:
+                    self._converse(torch, length, room, steps, assistant_model=self.drafter)
+            if self.compiled_drafter is not None and not self._drafter_is_made():
+                self._with_drafter(torch, self.compiled_drafter.compile)
 
     def _drafter_is_made(self):
         """The drafter computes in float32 with either set, so its graphs are made once."""
@@ -571,7 +571,7 @@ class BackgroundCompile:
             # and not in the first answer: for Gemma 4 E4B its first step took four times as long.
             with torch.no_grad():
                 self._converse(torch, *_PROMPTS[0], 1)
-            if not self.engine.kept.met:
+            if not self.engine.kept.sets[self._making].met:
                 raise kept.NotKept("none of them takes a prompt")
         except Exception as error:
             if self.engine.kept is not None:
