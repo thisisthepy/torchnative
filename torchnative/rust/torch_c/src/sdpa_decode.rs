@@ -100,6 +100,7 @@
 //! for an A/B against the general path on the same binary.
 
 use candle_core::{CpuStorage, Device, DType, Storage, Tensor};
+use half::{f16, slice::HalfFloatSliceExt};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -219,6 +220,30 @@ impl Drop for NarrowMasks {
     }
 }
 
+thread_local! {
+    static HALF_CACHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, a `float32` query may come with keys and values in `float16`. Only a replay holds it,
+/// for a graph that widens its caches; a program's own mix of types stays the error it is upstream.
+pub(crate) struct HalfCaches(bool);
+
+impl HalfCaches {
+    pub(crate) fn allow() -> Self {
+        HalfCaches(HALF_CACHES.with(|c| c.replace(true)))
+    }
+
+    pub(crate) fn allowed() -> bool {
+        HALF_CACHES.with(|c| c.get())
+    }
+}
+
+impl Drop for HalfCaches {
+    fn drop(&mut self) {
+        HALF_CACHES.with(|c| c.set(self.0));
+    }
+}
+
 /// `where(keep, 0.0, -inf)` as `float32`, up to the last column any row keeps:
 /// a static cache's mask is as wide as the cache has room, and all but the
 /// filled part is `-inf` in every row. `None` for a condition that is not a
@@ -265,9 +290,117 @@ pub fn routed() -> bool {
     true
 }
 
-/// A rank-4 `float32` operand read in place: `data[b * s0 + h * s1 + r * s2 + d]`.
-struct Operand<'a> {
-    data: &'a [f32],
+/// What keys and values are kept in: `float32`, or `float16`, which holds the same number of tokens
+/// in half the memory. Each number is widened to `float32` as it is loaded, which is exact, so a call
+/// on `float16` answers the bits of the call on the same numbers in `float32` (issue #638).
+trait Kept: Copy + Send + Sync + 'static {
+    fn slice(storage: &Storage, start: usize) -> Option<&[Self]>;
+    fn wide(self) -> f32;
+    /// The first `N` numbers of `row`.
+    fn lanes<const N: usize>(row: &[Self]) -> [f32; N];
+    /// `rows` rows of `d` numbers, `stride` apart, in `float32`, and how far they are apart then.
+    fn all<'a>(data: &'a [Self], rows: usize, d: usize, stride: usize, held: &'a mut Vec<f32>) -> (&'a [f32], usize);
+    /// The query rows in the type of the keys, which they are multiplied with. `dims` and `q` as in `Query`.
+    fn query<'a>(q: Operand<'a>, dims: [usize; 4], held: &'a mut Vec<Self>) -> Operand<'a, Self>;
+    /// SAFETY: `at` must be valid for reading four numbers.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn load(at: *const Self) -> std::arch::aarch64::float32x4_t;
+    /// The row, where the processor multiplies `float16` numbers into `float32` sums (FEAT_FHM).
+    #[cfg(target_arch = "aarch64")]
+    fn long(row: &[Self]) -> Option<&[f16]>;
+}
+
+impl Kept for f32 {
+    fn slice(storage: &Storage, start: usize) -> Option<&[f32]> {
+        f32_slice(storage, start)
+    }
+    #[inline(always)]
+    fn wide(self) -> f32 {
+        self
+    }
+    #[inline(always)]
+    fn lanes<const N: usize>(row: &[f32]) -> [f32; N] {
+        row[..N].try_into().unwrap()
+    }
+    fn all<'a>(data: &'a [f32], rows: usize, d: usize, stride: usize, _: &'a mut Vec<f32>) -> (&'a [f32], usize) {
+        (&data[..(rows - 1) * stride + d], stride)
+    }
+    fn query<'a>(q: Operand<'a>, _: [usize; 4], _: &'a mut Vec<f32>) -> Operand<'a> {
+        q
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn load(at: *const f32) -> std::arch::aarch64::float32x4_t {
+        std::arch::aarch64::vld1q_f32(at)
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn long(_: &[f32]) -> Option<&[f16]> {
+        None
+    }
+}
+
+impl Kept for f16 {
+    fn slice(storage: &Storage, start: usize) -> Option<&[f16]> {
+        match storage {
+            Storage::Cpu(CpuStorage::F16(data)) => data.get(start..),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn wide(self) -> f32 {
+        self.to_f32()
+    }
+    #[inline(always)]
+    fn lanes<const N: usize>(row: &[f16]) -> [f32; N] {
+        let mut wide = [0f32; N];
+        row[..N].convert_to_f32_slice(&mut wide);
+        wide
+    }
+    fn all<'a>(data: &'a [f16], rows: usize, d: usize, stride: usize, held: &'a mut Vec<f32>) -> (&'a [f32], usize) {
+        held.resize(held.len().max(rows * d), 0.0);
+        for (r, wide) in held[..rows * d].chunks_exact_mut(d).enumerate() {
+            crate::reduced::widen_f16_slice(&data[r * stride..][..d], wide);
+        }
+        (&held[..rows * d], d)
+    }
+    /// Rounded as the keys were: a product of two `float16` numbers is exact in `float32`, so what multiplies
+    /// them without widening them first (`long`) and what widens them answer the same bits.
+    fn query<'a>(q: Operand<'a>, [b, h, l, d]: [usize; 4], held: &'a mut Vec<f16>) -> Operand<'a, f16> {
+        held.resize(b * h * l * d, f16::ZERO);
+        for (r, row) in held.chunks_exact_mut(d).enumerate() {
+            let at = r / (h * l) * q.s0 + r / l % h * q.s1 + r % l * q.s2;
+            crate::reduced::narrow_f16_within(&q.data[at..][..d], row);
+        }
+        Operand { data: held, s0: h * l * d, s1: l * d, s2: d }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn load(at: *const f16) -> std::arch::aarch64::float32x4_t {
+        use std::arch::aarch64::*;
+        vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(at.cast())))
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn long(row: &[f16]) -> Option<&[f16]> {
+        multiplies_float16().then_some(row)
+    }
+}
+
+/// Whether the processor has `fmlal`: `float16` times `float16`, added to `float32`. Widening costs an
+/// instruction for every four numbers, and where the clock is low (a phone after a minute of answers) that
+/// costs more than reading half the bytes saves: 22.4 ms a token against 20.3 in `float32`, and 17.7 with `fmlal`
+/// (Galaxy Z Flip4 at 883 and 1036 MHz, Qwen3-0.6B's shape, 2048 keys, 4 threads).
+pub(crate) fn multiplies_float16() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("fhm");
+    #[cfg(not(target_arch = "aarch64"))]
+    false
+}
+
+/// A rank-4 operand read in place: `data[b * s0 + h * s1 + r * s2 + d]`.
+struct Operand<'a, T = f32> {
+    data: &'a [T],
     s0: usize,
     s1: usize,
     s2: usize,
@@ -279,15 +412,19 @@ struct Mask<'a> {
     s: [usize; 4],
 }
 
-struct Problem<'a> {
+struct Problem<'a, T> {
     heads: usize,
     q_len: usize,
     kv_len: usize,
     head_dim: usize,
     n_rep: usize,
-    q: Operand<'a>,
-    k: Operand<'a>,
-    v: Operand<'a>,
+    /// The query as given, for `blas_block`.
+    #[cfg_attr(not(all(target_vendor = "apple", not(torch_c_no_accelerate))), allow(dead_code))]
+    q_given: Operand<'a>,
+    /// The query in the type of the keys, for all others.
+    q: Operand<'a, T>,
+    k: Operand<'a, T>,
+    v: Operand<'a, T>,
     mask: Option<Mask<'a>>,
     /// `is_causal` without a mask: key `j` of query row `i` is masked when
     /// `j > i` (upstream's upper-left alignment, the rule the general path's
@@ -348,8 +485,12 @@ fn mask_strides(
     if !ENABLED.load(Ordering::Relaxed) || !routed() || (is_causal && mask.is_some()) || !scale.is_finite() {
         return None;
     }
-    for t in [k, v].into_iter().chain(mask) {
-        if t.dtype() != DType::F32 || !matches!(t.device(), Device::Cpu) || t.rank() != 4 {
+    let kept = k.dtype();
+    if !matches!(kept, DType::F32 | DType::F16) {
+        return None;
+    }
+    for (t, dtype) in [(k, kept), (v, kept)].into_iter().chain(mask.map(|m| (m, DType::F32))) {
+        if t.dtype() != dtype || !matches!(t.device(), Device::Cpu) || t.rank() != 4 {
             return None;
         }
     }
@@ -451,6 +592,25 @@ fn attend_into(
     out: &mut [f32],
     lse: &mut [f32],
 ) -> Option<()> {
+    match k.dtype() {
+        DType::F16 => attend_kept::<f16>(q_data, query, k, v, mask, scale, is_causal, blas, out, lse),
+        _ => attend_kept::<f32>(q_data, query, k, v, mask, scale, is_causal, blas, out, lse),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_kept<T: Kept>(
+    q_data: &[f32],
+    query: Query,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    scale: f64,
+    is_causal: bool,
+    blas: bool,
+    out: &mut [f32],
+    lse: &mut [f32],
+) -> Option<()> {
     let mask_strides = mask_strides(query, k, v, mask, scale, is_causal)?;
     let ([b, h, l, d], qs) = query;
     let (_, hk, mut s, _) = k.dims4().ok()?;
@@ -462,8 +622,8 @@ fn attend_into(
     let (k_guard, k_layout) = k.storage_and_layout();
     let (v_guard, v_layout) = v.storage_and_layout();
     let mask_held = mask.map(|m| m.storage_and_layout());
-    let k_data = f32_slice(&k_guard, k_layout.start_offset())?;
-    let v_data = f32_slice(&v_guard, v_layout.start_offset())?;
+    let k_data = T::slice(&k_guard, k_layout.start_offset())?;
+    let v_data = T::slice(&v_guard, v_layout.start_offset())?;
     let mask_data = match &mask_held {
         None => None,
         Some((guard, layout)) => Some(f32_slice(guard, layout.start_offset())?),
@@ -539,13 +699,18 @@ fn attend_into(
     } else {
         tile
     };
+    let given = || Operand { data: q_data, s0: qs[0], s1: qs[1], s2: qs[2] };
+    let mut held = Vec::new();
+    // `blas_block` does not look at it.
+    let q = if tile == BLAS_ROWS { Operand { data: &[][..], s0: 0, s1: 0, s2: 0 } } else { T::query(given(), [b, h, l, d], &mut held) };
     let problem = Problem {
         heads: h,
         q_len: l,
         kv_len: s,
         head_dim: d,
         n_rep: h / hk,
-        q: Operand { data: q_data, s0: qs[0], s1: qs[1], s2: qs[2] },
+        q_given: given(),
+        q,
         k: Operand { data: k_data, s0: ks[0], s1: ks[1], s2: ks[2] },
         v: Operand { data: v_data, s0: vs_[0], s1: vs_[1], s2: vs_[2] },
         mask,
@@ -675,30 +840,30 @@ fn simd_name() -> &'static str {
 }
 
 /// Rows `row_start..row_end` through the body the CPU has.
-fn dispatch(p: &Problem<'_>, row_start: usize, row_end: usize) {
+fn dispatch<T: Kept>(p: &Problem<'_, T>, row_start: usize, row_end: usize) {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             // SAFETY: both features were just detected on this CPU.
             unsafe { rows_avx2_fma(p, row_start, row_end) };
         } else {
-            units::<false>(p, row_start, row_end);
+            units::<false, T>(p, row_start, row_end);
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        units::<true>(p, row_start, row_end);
+        units::<true, T>(p, row_start, row_end);
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
     {
-        units::<false>(p, row_start, row_end);
+        units::<false, T>(p, row_start, row_end);
     }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn rows_avx2_fma(p: &Problem<'_>, row_start: usize, row_end: usize) {
-    units::<true>(p, row_start, row_end)
+unsafe fn rows_avx2_fma<T: Kept>(p: &Problem<'_, T>, row_start: usize, row_end: usize) {
+    units::<true, T>(p, row_start, row_end)
 }
 
 /// One step of the stated arithmetic: fused where `FMA`, else a multiply
@@ -715,21 +880,21 @@ fn madd<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
 /// `q . k` over the head dimension: `LANES` partial sums, product `t` into
 /// sum `t mod LANES`, added in lane order.
 #[inline(always)]
-fn dot<const FMA: bool>(q: &[f32], k: &[f32]) -> f32 {
+fn dot<const FMA: bool, T: Kept>(q: &[T], k: &[T]) -> f32 {
     let n = q.len();
     let full = n / LANES * LANES;
     let mut acc = [0f32; LANES];
     let mut t = 0;
     while t < full {
-        let a: &[f32; LANES] = q[t..t + LANES].try_into().unwrap();
-        let r: &[f32; LANES] = k[t..t + LANES].try_into().unwrap();
+        let a: [f32; LANES] = T::lanes(&q[t..]);
+        let r: [f32; LANES] = T::lanes(&k[t..]);
         for l in 0..LANES {
             acc[l] = madd::<FMA>(a[l], r[l], acc[l]);
         }
         t += LANES;
     }
     for (l, t) in (full..n).enumerate() {
-        acc[l] = madd::<FMA>(q[t], k[t], acc[l]);
+        acc[l] = madd::<FMA>(q[t].wide(), k[t].wide(), acc[l]);
     }
     let mut s = acc[0];
     for l in 1..LANES {
@@ -740,15 +905,15 @@ fn dot<const FMA: bool>(q: &[f32], k: &[f32]) -> f32 {
 
 /// Units `start..end`: rows, or row tiles on the prefill path.
 #[inline(always)]
-fn units<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
+fn units<const FMA: bool, T: Kept>(p: &Problem<'_, T>, start: usize, end: usize) {
     #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
     if p.tile == BLAS_ROWS {
         return (start..end).for_each(|u| blas_block(p, u));
     }
     if p.tile > 0 {
-        tiles::<FMA>(p, start, end)
+        tiles::<FMA, T>(p, start, end)
     } else {
-        rows::<FMA>(p, start, end)
+        rows::<FMA, T>(p, start, end)
     }
 }
 
@@ -759,7 +924,7 @@ fn units<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
 /// infinity in a key this row must not see no longer reaches it. All `s` keys
 /// for a row that masks every one.
 #[inline(always)]
-fn tile_extent(p: &Problem<'_>, bi: usize, s: usize, rows: impl Iterator<Item = (usize, usize)>) -> usize {
+fn tile_extent<T: Kept>(p: &Problem<'_, T>, bi: usize, s: usize, rows: impl Iterator<Item = (usize, usize)>) -> usize {
     let mut keep = 0;
     for (hi, i) in rows {
         let row = match &p.mask {
@@ -782,7 +947,7 @@ fn tile_extent(p: &Problem<'_>, bi: usize, s: usize, rows: impl Iterator<Item = 
 /// unit `u` is rows `g0..g0 + n` of group `u / per_group`, `g0 = (u % per_group) * p.unit`.
 /// With `n_rep == 1` that is rows `i0..i0 + n` of one head.
 #[inline(always)]
-fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
+fn tiles<const FMA: bool, T: Kept>(p: &Problem<'_, T>, start: usize, end: usize) {
     thread_local! {
         static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -795,7 +960,7 @@ fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
         }
         for u in start..end {
             let g0 = (u % per_group) * p.unit;
-            block::<FMA>(p, u / per_group, g0, p.unit.min(group - g0), &mut scores);
+            block::<FMA, T>(p, u / per_group, g0, p.unit.min(group - g0), &mut scores);
         }
     })
 }
@@ -812,14 +977,14 @@ struct Tile {
 impl Tile {
     /// (query head, row) of the tile's row `t`; past the last one, the last one.
     #[inline(always)]
-    fn at(&self, p: &Problem<'_>, t: usize) -> (usize, usize) {
+    fn at<T: Kept>(&self, p: &Problem<'_, T>, t: usize) -> (usize, usize) {
         let g = self.g0 + t.min(self.n - 1);
         (self.bk % (p.heads / p.n_rep) * p.n_rep + g / p.q_len, g % p.q_len)
     }
 
     /// (batch, key/value head).
     #[inline(always)]
-    fn head(&self, p: &Problem<'_>) -> (usize, usize) {
+    fn head<T: Kept>(&self, p: &Problem<'_, T>) -> (usize, usize) {
         let kv_heads = p.heads / p.n_rep;
         (self.bk / kv_heads, self.bk % kv_heads)
     }
@@ -829,10 +994,10 @@ impl Tile {
 macro_rules! by_rows {
     ($n:expr, $f:ident::<$fma:ident>($($arg:expr),*)) => {
         match $n {
-            1 => $f::<$fma, 1>($($arg),*),
-            2 => $f::<$fma, 2>($($arg),*),
-            3 => $f::<$fma, 3>($($arg),*),
-            _ => $f::<$fma, TILE_ROWS>($($arg),*),
+            1 => $f::<$fma, 1, _>($($arg),*),
+            2 => $f::<$fma, 2, _>($($arg),*),
+            3 => $f::<$fma, 3, _>($($arg),*),
+            _ => $f::<$fma, TILE_ROWS, _>($($arg),*),
         }
     };
 }
@@ -846,7 +1011,7 @@ macro_rules! by_rows {
 /// and logsumexp are formed by exactly the operations `rows` performs for that row, in the same
 /// order; which rows go together decides when, not what.
 #[inline(always)]
-fn block<const FMA: bool>(p: &Problem<'_>, bk: usize, g0: usize, n: usize, scores: &mut [f32]) {
+fn block<const FMA: bool, T: Kept>(p: &Problem<'_, T>, bk: usize, g0: usize, n: usize, scores: &mut [f32]) {
     let width = p.kv_len;
     let mut tiles = [(Tile { bk, g0, n: 0, s: 0 }, [0f32; TILE_ROWS], [0f32; TILE_ROWS]); BLOCK_ROWS / 2];
     let count = n.div_ceil(p.tile);
@@ -894,11 +1059,11 @@ fn block<const FMA: bool>(p: &Problem<'_>, bk: usize, g0: usize, n: usize, score
 /// The dot products of a tile's rows with `keys`, from a multiple of four on: every row against
 /// four or two key rows at a time.
 #[inline(always)]
-fn tile_scores<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, keys: std::ops::Range<usize>, scores: &mut [f32]) {
+fn tile_scores<const FMA: bool, const N: usize, T: Kept>(p: &Problem<'_, T>, tile: &Tile, keys: std::ops::Range<usize>, scores: &mut [f32]) {
     let (width, d, n) = (p.kv_len, p.head_dim, tile.n);
     let (bi, kh) = tile.head(p);
     let k_base = bi * p.k.s0 + kh * p.k.s1;
-    let q_rows: [&[f32]; N] = std::array::from_fn(|t| {
+    let q_rows: [&[T]; N] = std::array::from_fn(|t| {
         let (hi, i) = tile.at(p, t);
         &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i * p.q.s2..][..d]
     });
@@ -910,7 +1075,7 @@ fn tile_scores<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, ke
     while j + 1 < end {
         let k0 = &p.k.data[k_base + j * p.k.s2..][..d];
         let k1 = &p.k.data[k_base + (j + 1) * p.k.s2..][..d];
-        let (d0, d1) = dot_tile2::<FMA, N>(&q_rows, k0, k1);
+        let (d0, d1) = dot_tile2::<FMA, N, T>(&q_rows, k0, k1);
         for t in 0..n {
             scores[t * width + j] = d0[t];
             scores[t * width + j + 1] = d1[t];
@@ -918,7 +1083,7 @@ fn tile_scores<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, ke
         j += 2;
     }
     if j < end {
-        let dots = dot_tile::<FMA, N>(&q_rows, &p.k.data[k_base + j * p.k.s2..][..d]);
+        let dots = dot_tile::<FMA, N, T>(&q_rows, &p.k.data[k_base + j * p.k.s2..][..d]);
         for t in 0..n {
             scores[t * width + j] = dots[t];
         }
@@ -930,8 +1095,8 @@ fn tile_scores<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, ke
 /// max)`, four lanes at a time where the target has NEON (the lanes answer `exp_s`'s bits); each
 /// row's sum in key order, the rows' chains interleaved; and each weight over it.
 #[inline(always)]
-fn tile_weights<const FMA: bool, const N: usize>(
-    p: &Problem<'_>,
+fn tile_weights<const FMA: bool, const N: usize, T: Kept>(
+    p: &Problem<'_, T>,
     tile: &Tile,
     scores: &mut [f32],
     max: &mut [f32; TILE_ROWS],
@@ -983,7 +1148,7 @@ fn tile_weights<const FMA: bool, const N: usize>(
 /// each element is `sum over j in key order of p[j] * v[j][e]`, one fused multiply-add per term,
 /// from the zeros `out` was made with.
 #[inline(always)]
-fn tile_sums<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, keys: std::ops::Range<usize>, scores: &[f32]) {
+fn tile_sums<const FMA: bool, const N: usize, T: Kept>(p: &Problem<'_, T>, tile: &Tile, keys: std::ops::Range<usize>, scores: &[f32]) {
     let (width, d, n) = (p.kv_len, p.head_dim, tile.n);
     let (bi, kh) = tile.head(p);
     let v_base = bi * p.v.s0 + kh * p.v.s1;
@@ -1008,7 +1173,7 @@ fn tile_sums<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, keys
             chunk_neon(&mut acc, p_rows, &p.v, v_base, e0, keys.clone());
         } else if w == CHUNK {
             for j in keys.clone() {
-                let v: &[f32; CHUNK] = p.v.data[v_base + j * p.v.s2 + e0..][..CHUNK].try_into().unwrap();
+                let v: [f32; CHUNK] = T::lanes(&p.v.data[v_base + j * p.v.s2 + e0..]);
                 for t in 0..N {
                     let pj = p_rows[t][j];
                     for e in 0..CHUNK {
@@ -1022,7 +1187,7 @@ fn tile_sums<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, keys
                 for t in 0..n {
                     let pj = p_rows[t][j];
                     for e in 0..w {
-                        acc[t][e] = madd::<FMA>(pj, v[e], acc[t][e]);
+                        acc[t][e] = madd::<FMA>(pj, v[e].wide(), acc[t][e]);
                     }
                 }
             }
@@ -1040,7 +1205,7 @@ fn tile_sums<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, keys
 /// weights are added in another order, so a row is near its one-row call and
 /// not equal to it. Its bits depend on the shapes only, not on the threads.
 #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
-fn blas_block(p: &Problem<'_>, u: usize) {
+fn blas_block<T: Kept>(p: &Problem<'_, T>, u: usize) {
     extern "C" {
         // The BLAS symbol, by reference and by columns, as in `quant::multiply_tiles`.
         fn sgemm_(
@@ -1049,7 +1214,7 @@ fn blas_block(p: &Problem<'_>, u: usize) {
         );
     }
     thread_local! {
-        static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SCORES: std::cell::RefCell<[Vec<f32>; 3]> = const { std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
     }
     let (l, d) = (p.q_len, p.head_dim);
     let per_head = l.div_ceil(BLAS_ROWS);
@@ -1059,9 +1224,7 @@ fn blas_block(p: &Problem<'_>, u: usize) {
     let n = BLAS_ROWS.min(l - i0);
     let s = tile_extent(p, bi, p.kv_len, (i0..i0 + n).map(|i| (hi, i)));
     // The slices check that what the products read is there.
-    let q = &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i0 * p.q.s2..][..(n - 1) * p.q.s2 + d];
-    let k = &p.k.data[bi * p.k.s0 + kh * p.k.s1..][..(s - 1) * p.k.s2 + d];
-    let v = &p.v.data[bi * p.v.s0 + kh * p.v.s1..][..(s - 1) * p.v.s2 + d];
+    let q = &p.q_given.data[bi * p.q_given.s0 + hi * p.q_given.s1 + i0 * p.q_given.s2..][..(n - 1) * p.q_given.s2 + d];
     let r0 = head * l + i0;
     // SAFETY: rows `r0 .. r0 + n` of `out` and `lse` belong to block `u`, which only
     // this call writes, and both outlive it (see `attend_into`).
@@ -1072,7 +1235,10 @@ fn blas_block(p: &Problem<'_>, u: usize) {
         )
     };
     let int = |x: usize| x as i32;
-    SCORES.with_borrow_mut(|scores| {
+    SCORES.with_borrow_mut(|[scores, wide_k, wide_v]| {
+        // Accelerate multiplies `float32` only.
+        let (k, k_row) = T::all(&p.k.data[bi * p.k.s0 + kh * p.k.s1..], s, d, p.k.s2, wide_k);
+        let (v, v_row) = T::all(&p.v.data[bi * p.v.s0 + kh * p.v.s1..], s, d, p.v.s2, wide_v);
         scores.resize(scores.len().max(n * s), 0.0);
         let scores = &mut scores[..n * s];
         // SAFETY: by columns, the keys are `d x s`, the queries `d x n` and the
@@ -1080,7 +1246,7 @@ fn blas_block(p: &Problem<'_>, u: usize) {
         unsafe {
             sgemm_(
                 &b'T', &b'N', &int(s), &int(n), &int(d), &p.scale,
-                k.as_ptr(), &int(p.k.s2), q.as_ptr(), &int(p.q.s2),
+                k.as_ptr(), &int(k_row), q.as_ptr(), &int(p.q_given.s2),
                 &0f32, scores.as_mut_ptr(), &int(s),
             );
         }
@@ -1118,7 +1284,7 @@ fn blas_block(p: &Problem<'_>, u: usize) {
         unsafe {
             sgemm_(
                 &b'N', &b'N', &int(d), &int(n), &int(s), &1f32,
-                v.as_ptr(), &int(p.v.s2), scores.as_ptr(), &int(s),
+                v.as_ptr(), &int(v_row), scores.as_ptr(), &int(s),
                 &0f32, out.as_mut_ptr(), &int(d),
             );
         }
@@ -1162,19 +1328,19 @@ fn row_max(row: &[f32]) -> f32 {
 /// The head dimension is a multiple of `LANES`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn dot_keys_neon<const N: usize>(q: &[&[f32]; N], k: &Operand<'_>, base: usize, keys: std::ops::Range<usize>, width: usize, n: usize, scores: &mut [f32]) -> usize {
+fn dot_keys_neon<const N: usize, T: Kept>(q: &[&[T]; N], k: &Operand<'_, T>, base: usize, keys: std::ops::Range<usize>, width: usize, n: usize, scores: &mut [f32]) -> usize {
     let end = keys.start + keys.len() / 4 * 4;
     let d = q[0].len();
     for j in (keys.start..end).step_by(4) {
-        let rows: [&[f32]; 4] = std::array::from_fn(|c| &k.data[base + (j + c) * k.s2..][..d]);
+        let rows: [&[T]; 4] = std::array::from_fn(|c| &k.data[base + (j + c) * k.s2..][..d]);
         let mut t = 0;
         while t < n {
             // As many query rows as the registers hold sums of.
             let m = if n - t == 4 { 2 } else { n - t };
             match m {
-                1 => dot_4keys::<1>([q[t]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
-                2 => dot_4keys::<2>([q[t], q[t + 1]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
-                _ => dot_4keys::<3>([q[t], q[t + 1], q[t + 2]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
+                1 => dot_4keys::<1, T>([q[t]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
+                2 => dot_4keys::<2, T>([q[t], q[t + 1]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
+                _ => dot_4keys::<3, T>([q[t], q[t + 1], q[t + 2]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
             }
             t += m;
         }
@@ -1186,21 +1352,43 @@ fn dot_keys_neon<const N: usize>(q: &[&[f32]; N], k: &Operand<'_>, base: usize, 
 /// `LANES`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn dot_4keys<const M: usize>(q: [&[f32]; M], k: &[&[f32]; 4], mut put: impl FnMut(usize, [f32; 4])) {
+fn dot_4keys<const M: usize, T: Kept>(q: [&[T]; M], k: &[&[T]; 4], mut put: impl FnMut(usize, [f32; 4])) {
     use std::arch::aarch64::*;
     let d = k[0].len();
-    assert!(d % LANES == 0 && k.iter().chain(&q).all(|row| row.len() == d));
-    // SAFETY: every load reads `at..at + 4` with `at + 4 <= d`.
+    assert!(d % LANES == 0 && k.iter().all(|row| row.len() == d) && q.iter().all(|row| row.len() == d));
+    // SAFETY: every load reads `at..at + 4` with `at + 4 <= d`, or `t..t + 8` with `t + 8 <= d`. The processor has
+    // `fmlal` where `long` gives a row, which it does for each or for none.
     unsafe {
         let mut acc = [[[vdupq_n_f32(0.0); 4]; 2]; M];
-        for t in (0..d).step_by(LANES) {
-            for half in 0..2 {
-                let at = t + 4 * half;
-                let keys: [float32x4_t; 4] = std::array::from_fn(|c| vld1q_f32(k[c].as_ptr().add(at)));
-                for r in 0..M {
-                    let x = vld1q_f32(q[r].as_ptr().add(at));
-                    for c in 0..4 {
-                        acc[r][half][c] = vfmaq_f32(acc[r][half][c], x, keys[c]);
+        if let (Some(_), true) = (T::long(k[0]), d > 0) {
+            let long = |row: &[T]| T::long(row).unwrap_unchecked().as_ptr();
+            let (q, k) = (q.map(long), k.map(long));
+            for t in (0..d).step_by(LANES) {
+                for c in 0..4 {
+                    let key = vld1q_u16(k[c].add(t).cast());
+                    for r in 0..M {
+                        let x = vld1q_u16(q[r].add(t).cast());
+                        let [low, high] = &mut acc[r];
+                        std::arch::asm!(
+                            ".arch_extension fp16fml",
+                            "fmlal {low:v}.4s, {x:v}.4h, {key:v}.4h",
+                            "fmlal2 {high:v}.4s, {x:v}.4h, {key:v}.4h",
+                            low = inout(vreg) low[c], high = inout(vreg) high[c], x = in(vreg) x, key = in(vreg) key,
+                            options(pure, nomem, nostack, preserves_flags),
+                        );
+                    }
+                }
+            }
+        } else {
+            for t in (0..d).step_by(LANES) {
+                for half in 0..2 {
+                    let at = t + 4 * half;
+                    let keys: [float32x4_t; 4] = std::array::from_fn(|c| T::load(k[c].as_ptr().add(at)));
+                    for r in 0..M {
+                        let x = T::load(q[r].as_ptr().add(at));
+                        for c in 0..4 {
+                            acc[r][half][c] = vfmaq_f32(acc[r][half][c], x, keys[c]);
+                        }
                     }
                 }
             }
@@ -1232,7 +1420,7 @@ unsafe fn turned(v: [std::arch::aarch64::float32x4_t; 4]) -> [std::arch::aarch64
 /// `dot` of each of `N` query rows with one key row, each in exactly
 /// `dot`'s order; the rows' chains are independent, so they overlap.
 #[inline(always)]
-fn dot_tile<const FMA: bool, const N: usize>(q: &[&[f32]; N], k: &[f32]) -> [f32; N] {
+fn dot_tile<const FMA: bool, const N: usize, T: Kept>(q: &[&[T]; N], k: &[T]) -> [f32; N] {
     #[cfg(target_arch = "aarch64")]
     {
         // NEON's `vfmaq_f32` is the same fused multiply-add per lane as
@@ -1245,9 +1433,9 @@ fn dot_tile<const FMA: bool, const N: usize>(q: &[&[f32]; N], k: &[f32]) -> [f32
     let mut acc = [[0f32; LANES]; N];
     let mut t = 0;
     while t < full {
-        let r: &[f32; LANES] = k[t..t + LANES].try_into().unwrap();
+        let r: [f32; LANES] = T::lanes(&k[t..]);
         for row in 0..N {
-            let a: &[f32; LANES] = q[row][t..t + LANES].try_into().unwrap();
+            let a: [f32; LANES] = T::lanes(&q[row][t..]);
             for l in 0..LANES {
                 acc[row][l] = madd::<FMA>(a[l], r[l], acc[row][l]);
             }
@@ -1256,7 +1444,7 @@ fn dot_tile<const FMA: bool, const N: usize>(q: &[&[f32]; N], k: &[f32]) -> [f32
     }
     for (l, t) in (full..n).enumerate() {
         for row in 0..N {
-            acc[row][l] = madd::<FMA>(q[row][t], k[t], acc[row][l]);
+            acc[row][l] = madd::<FMA>(q[row][t].wide(), k[t].wide(), acc[row][l]);
         }
     }
     std::array::from_fn(|row| {
@@ -1355,20 +1543,20 @@ fn exp_shifted(row: &mut [f32], max: f32) {
 
 /// `dot_tile` against two key rows at once, each result in `dot`'s order.
 #[inline(always)]
-fn dot_tile2<const FMA: bool, const N: usize>(q: &[&[f32]; N], k0: &[f32], k1: &[f32]) -> ([f32; N], [f32; N]) {
+fn dot_tile2<const FMA: bool, const N: usize, T: Kept>(q: &[&[T]; N], k0: &[T], k1: &[T]) -> ([f32; N], [f32; N]) {
     #[cfg(target_arch = "aarch64")]
     {
         return dot_tile2_neon(q, k0, k1);
     }
     #[allow(unreachable_code)]
-    (dot_tile::<FMA, N>(q, k0), dot_tile::<FMA, N>(q, k1))
+    (dot_tile::<FMA, N, T>(q, k0), dot_tile::<FMA, N, T>(q, k1))
 }
 
 /// `dot_tile2` in NEON registers: `4 * N` accumulators, each query load
 /// feeding two fused multiply-adds.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn dot_tile2_neon<const N: usize>(q: &[&[f32]; N], k0: &[f32], k1: &[f32]) -> ([f32; N], [f32; N]) {
+fn dot_tile2_neon<const N: usize, T: Kept>(q: &[&[T]; N], k0: &[T], k1: &[T]) -> ([f32; N], [f32; N]) {
     use std::arch::aarch64::*;
     let n = k0.len();
     let full = n / LANES * LANES;
@@ -1381,13 +1569,13 @@ fn dot_tile2_neon<const N: usize>(q: &[&[f32]; N], k0: &[f32], k1: &[f32]) -> ([
         let mut a1 = [[z; 2]; N];
         let mut t = 0;
         while t < full {
-            let x0 = vld1q_f32(k0.as_ptr().add(t));
-            let x1 = vld1q_f32(k0.as_ptr().add(t + 4));
-            let y0 = vld1q_f32(k1.as_ptr().add(t));
-            let y1 = vld1q_f32(k1.as_ptr().add(t + 4));
+            let x0 = T::load(k0.as_ptr().add(t));
+            let x1 = T::load(k0.as_ptr().add(t + 4));
+            let y0 = T::load(k1.as_ptr().add(t));
+            let y1 = T::load(k1.as_ptr().add(t + 4));
             for row in 0..N {
                 let qp = q[row].as_ptr().add(t);
-                let (q0, q1) = (vld1q_f32(qp), vld1q_f32(qp.add(4)));
+                let (q0, q1) = (T::load(qp), T::load(qp.add(4)));
                 a0[row][0] = vfmaq_f32(a0[row][0], q0, x0);
                 a0[row][1] = vfmaq_f32(a0[row][1], q1, x1);
                 a1[row][0] = vfmaq_f32(a1[row][0], q0, y0);
@@ -1404,8 +1592,8 @@ fn dot_tile2_neon<const N: usize>(q: &[&[f32]; N], k0: &[f32], k1: &[f32]) -> ([
     }
     for (l, t) in (full..n).enumerate() {
         for row in 0..N {
-            l0[row][l] = q[row][t].mul_add(k0[t], l0[row][l]);
-            l1[row][l] = q[row][t].mul_add(k1[t], l1[row][l]);
+            l0[row][l] = q[row][t].wide().mul_add(k0[t].wide(), l0[row][l]);
+            l1[row][l] = q[row][t].wide().mul_add(k1[t].wide(), l1[row][l]);
         }
     }
     let fold = |a: &[f32; LANES]| {
@@ -1423,7 +1611,7 @@ fn dot_tile2_neon<const N: usize>(q: &[&[f32]; N], k0: &[f32], k1: &[f32]) -> ([
 /// partial sums are added in lane order as `dot` does.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn dot_tile_neon<const N: usize>(q: &[&[f32]; N], k: &[f32]) -> [f32; N] {
+fn dot_tile_neon<const N: usize, T: Kept>(q: &[&[T]; N], k: &[T]) -> [f32; N] {
     use std::arch::aarch64::*;
     let n = k.len();
     let full = n / LANES * LANES;
@@ -1434,12 +1622,12 @@ fn dot_tile_neon<const N: usize>(q: &[&[f32]; N], k: &[f32]) -> [f32; N] {
         let mut acc = [[vdupq_n_f32(0.0); 2]; N];
         let mut t = 0;
         while t < full {
-            let k0 = vld1q_f32(k.as_ptr().add(t));
-            let k1 = vld1q_f32(k.as_ptr().add(t + 4));
+            let k0 = T::load(k.as_ptr().add(t));
+            let k1 = T::load(k.as_ptr().add(t + 4));
             for row in 0..N {
                 let qp = q[row].as_ptr().add(t);
-                acc[row][0] = vfmaq_f32(acc[row][0], vld1q_f32(qp), k0);
-                acc[row][1] = vfmaq_f32(acc[row][1], vld1q_f32(qp.add(4)), k1);
+                acc[row][0] = vfmaq_f32(acc[row][0], T::load(qp), k0);
+                acc[row][1] = vfmaq_f32(acc[row][1], T::load(qp.add(4)), k1);
             }
             t += LANES;
         }
@@ -1450,7 +1638,7 @@ fn dot_tile_neon<const N: usize>(q: &[&[f32]; N], k: &[f32]) -> [f32; N] {
     }
     for (l, t) in (full..n).enumerate() {
         for row in 0..N {
-            lanes[row][l] = q[row][t].mul_add(k[t], lanes[row][l]);
+            lanes[row][l] = q[row][t].wide().mul_add(k[t].wide(), lanes[row][l]);
         }
     }
     std::array::from_fn(|row| {
@@ -1466,10 +1654,10 @@ fn dot_tile_neon<const N: usize>(q: &[&[f32]; N], k: &[f32]) -> [f32; N] {
 /// v[j][e]` for the `keys` in order, each a fused multiply-add per lane.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn chunk_neon<const N: usize>(
+fn chunk_neon<const N: usize, T: Kept>(
     out: &mut [[f32; CHUNK]; N],
     p_rows: [&[f32]; N],
-    v: &Operand<'_>,
+    v: &Operand<'_, T>,
     v_base: usize,
     e0: usize,
     keys: std::ops::Range<usize>,
@@ -1483,7 +1671,7 @@ fn chunk_neon<const N: usize>(
             std::array::from_fn(|t| std::array::from_fn(|c| vld1q_f32(out[t].as_ptr().add(4 * c))));
         for j in keys {
             let vp = v.data[v_base + j * v.s2 + e0..][..CHUNK].as_ptr();
-            let vv = [vld1q_f32(vp), vld1q_f32(vp.add(4)), vld1q_f32(vp.add(8)), vld1q_f32(vp.add(12))];
+            let vv = [T::load(vp), T::load(vp.add(4)), T::load(vp.add(8)), T::load(vp.add(12))];
             for t in 0..N {
                 let pj = vdupq_n_f32(*p_rows[t].get_unchecked(j));
                 for c in 0..CHUNK / 4 {
@@ -1504,7 +1692,7 @@ fn chunk_neon<const N: usize>(
 /// with those features on; the body is safe code over slices except for the
 /// two owned-row writes.
 #[inline(always)]
-fn rows<const FMA: bool>(p: &Problem<'_>, row_start: usize, row_end: usize) {
+fn rows<const FMA: bool, T: Kept>(p: &Problem<'_, T>, row_start: usize, row_end: usize) {
     let (l, s, d) = (p.q_len, p.kv_len, p.head_dim);
     let mut scores: Vec<f32> = Vec::with_capacity(s);
     let out = p.out as *mut f32;
@@ -1524,7 +1712,7 @@ fn rows<const FMA: bool>(p: &Problem<'_>, row_start: usize, row_end: usize) {
         let mut any_nan = false;
         for j in 0..s {
             let k_row = &p.k.data[k_base + j * p.k.s2..][..d];
-            let mut score = dot::<FMA>(q_row, k_row) * p.scale + 0.0;
+            let mut score = dot::<FMA, T>(q_row, k_row) * p.scale + 0.0;
             if let Some(m) = &p.mask {
                 score += m.data[bi * m.s[0] + hi * m.s[1] + i * m.s[2] + j * m.s[3]];
             } else if p.causal && j > i {
@@ -1561,7 +1749,7 @@ fn rows<const FMA: bool>(p: &Problem<'_>, row_start: usize, row_end: usize) {
             let pj = w / sum;
             let v_row = &p.v.data[v_base + j * p.v.s2..][..d];
             for t in 0..d {
-                out_row[t] = madd::<FMA>(pj, v_row[t], out_row[t]);
+                out_row[t] = madd::<FMA>(pj, v_row[t].wide(), out_row[t]);
             }
         }
         unsafe { *lse.add(r) = sum.ln() + max };
@@ -1585,6 +1773,7 @@ fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
     d.set_item("lanes", LANES)?;
     d.set_item("simd", simd_name())?;
     d.set_item("prefill_rows", PREFILL_ROWS)?;
+    d.set_item("multiplies_float16", multiplies_float16())?;
     d.set_item("exp", "polynomial (Cephes expf, Cody-Waite), one op sequence for vector lanes and scalar")?;
     d.set_item("tile_rows", TILE_ROWS)?;
     d.set_item("blas_calls", BLAS_CALLS.load(Ordering::Relaxed))?;
@@ -1627,5 +1816,54 @@ mod exp_tests {
             }
         }
         assert!(worst <= 2.0, "worst {worst} ulp");
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    /// Keys and values in `float16` answer the bits of the same numbers in `float32`, on every path:
+    /// rows one by one, grouped tiles, a prompt's blocks and, on Apple, its BLAS blocks.
+    #[test]
+    fn float16_answers_the_bits_of_the_same_numbers_in_float32() {
+        let mut x = 7u32;
+        let mut noise = |dims: [usize; 4]| {
+            let data: Vec<f32> = (0..dims.iter().product())
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as f32 / u32::MAX as f32 * 6.0 - 3.0
+                })
+                .collect();
+            // Numbers that `float16` holds: the query too is rounded to it.
+            let t = Tensor::from_vec(data, &dims[..], &Device::Cpu).unwrap();
+            t.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap()
+        };
+        let bits = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap().into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        for (heads, kv_heads, rows, keys, d) in
+            [(4, 4, 1, 37, 24), (6, 2, 1, 70, 16), (6, 2, 1, 9, 13), (4, 2, 5, 33, 20), (4, 2, 40, 150, 32), (2, 1, 40, 45, 13), (4, 2, 100, 130, 32)]
+        {
+            for causal in [false, true] {
+                let q = noise([1, heads, rows, d]);
+                // A cache with room left, so that a head's rows are not next to those of the other head.
+                let cut = |t: Tensor| t.to_dtype(DType::F16).unwrap().narrow(2, 1, keys).unwrap();
+                let (k, v) = (cut(noise([1, kv_heads, keys + 6, d])), cut(noise([1, kv_heads, keys + 6, d])));
+                let wide = |t: &Tensor| t.to_dtype(DType::F32).unwrap();
+                let (got, got_lse) = try_attend(&q, &k, &v, None, 0.2, causal).expect("claimed").unwrap();
+                let (want, want_lse) = try_attend(&q, &wide(&k), &wide(&v), None, 0.2, causal).expect("claimed").unwrap();
+                assert_eq!(bits(&got), bits(&want), "{heads} heads, {kv_heads} for keys, {rows} rows, {keys} keys of {d}, causal {causal}");
+                assert_eq!(bits(&got_lse), bits(&want_lse));
+                assert!(try_attend(&q, &k, &wide(&v), None, 0.2, causal).is_none(), "one type for both");
+            }
+        }
+        // The query is rounded as the keys were, also one that is a part of a larger tensor.
+        let third = |t: Tensor| (t / 3.0).unwrap().narrow(2, 1, 5).unwrap();
+        let (q, k, v) = (third(noise([1, 6, 7, 32])), noise([1, 2, 41, 32]), noise([1, 2, 41, 32]));
+        let half = |t: &Tensor| t.to_dtype(DType::F16).unwrap();
+        let (got, _) = try_attend(&q, &half(&k), &half(&v), None, 0.2, false).unwrap().unwrap();
+        let (want, _) = try_attend(&half(&q).to_dtype(DType::F32).unwrap(), &k, &v, None, 0.2, false).unwrap().unwrap();
+        assert_eq!(bits(&got), bits(&want));
     }
 }

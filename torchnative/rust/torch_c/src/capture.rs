@@ -2449,6 +2449,8 @@ pub(crate) struct KvAppend {
     /// each of which is its receiver.
     pub(crate) length_read: bool,
     pub(crate) key_read: bool,
+    /// For a `float16` cache: the clamps and conversions of what is written, in recorded order.
+    pub(crate) narrowed: Vec<usize>,
 }
 
 /// One decoder layer matched over the plan's other kinds: `RmsNorm`, the q/k/v
@@ -2511,6 +2513,8 @@ pub(crate) struct GqaSdpa {
     pub(crate) inner: Vec<usize>,
     pub(crate) key: Ref,
     pub(crate) value: Ref,
+    /// The caches are `float16`, and the graph widens them whole: `inner` holds that too.
+    pub(crate) half: bool,
 }
 
 /// `x * cos + cat([-x[..., h:], x[..., :h]], -1) * sin` (the rotary position
@@ -3087,7 +3091,7 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
     for p in 0..n {
         match match_kv_append(py, trace, &consumers, &returned, &kinds, p) {
             Ok(Some(found)) => {
-                (p..p + 3).for_each(|inner| kinds[inner] = Kind::Inner(p + 3));
+                found.narrowed.iter().copied().chain(p..p + 3).for_each(|inner| kinds[inner] = Kind::Inner(p + 3));
                 kinds[p + 3] = Kind::KvAppend(found);
                 fused_kv_append += 1;
             }
@@ -3721,6 +3725,7 @@ fn match_layer(
     }
     members.extend([key_rope.1, query_rope.1]);
     members.extend(append_node - 3..=append_node);
+    members.extend(&append.narrowed);
 
     // The attention over what the append returns.
     let at = only(query_rope.1)?;
@@ -3989,13 +3994,28 @@ fn match_gqa_sdpa(
     let (Some(key), Some(value)) = (value_of(arg_at(&nodes[at], 1, "key")), value_of(arg_at(&nodes[at], 2, "value"))) else {
         return Ok(None);
     };
-    let (key_chain, value_chain) = (chain(key, at)?, chain(value, at)?);
+    // A `float16` cache under a repeat or read as it is: `_to_copy(cache, float32)`, for this attention only.
+    let widened = |operand: Ref, found: Option<(Ref, Vec<usize>)>| -> (Option<(Ref, Vec<usize>)>, bool) {
+        let (source, inner) = found.clone().unwrap_or((operand, Vec::new()));
+        let Ref::Node { node: to, output: 0 } = source else { return (found, false) };
+        let half = |r: &Ref| trace.meta_of(*r).is_some_and(|m| m.dtype == TorchDType::Float16 && m.device.starts_with("cpu"));
+        let Some(cache) = converted(py, &nodes[to], TorchDType::Float32).filter(half) else { return (found, false) };
+        let next = inner.first().copied().unwrap_or(at);
+        if returned[to] || consumers[to] != [next] || !matches!(kinds[to], Kind::Plain) || (to..at).any(|i| writes_somewhere(&nodes[i].op)) {
+            return (found, false);
+        }
+        (Some((cache, [vec![to], inner].concat())), true)
+    };
+    let ((key_chain, key_half), (value_chain, value_half)) = (widened(key, chain(key, at)?), widened(value, chain(value, at)?));
     let (Some((key, mut inner)), Some((value, more))) = (key_chain, value_chain) else {
         return Ok(None);
     };
+    if key_half != value_half {
+        return Err("only one of the two caches is float16".to_owned());
+    }
     for (name, r) in [("key", key), ("value", value)] {
         match trace.meta_of(r) {
-            Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu") => {}
+            Some(m) if (m.dtype == TorchDType::Float32 || key_half) && m.device.starts_with("cpu") => {}
             // On `mps` the attention op takes the grouped caches as they are
             // too: the fused Metal kernel indexes key/value heads by group
             // (`sdpa_metal`), and the unfused branch repeats them itself
@@ -4007,7 +4027,7 @@ fn match_gqa_sdpa(
     }
     inner.extend(more);
     inner.sort_unstable();
-    Ok(Some(GqaSdpa { inner, key, value }))
+    Ok(Some(GqaSdpa { inner, key, value, half: key_half }))
 }
 
 /// Devices the fused kernels run on: the host's, and `mps` (`fused_metal`).
@@ -4061,6 +4081,7 @@ fn match_kv_append(
     }
     let here = Ref::Node { node: p, output: 0 };
     let mut writes = Vec::with_capacity(2);
+    let mut narrowed = Vec::new();
     for node in [2, 3] {
         if arity(&run[node]) != 4 || int_arg(py, arg_at(&run[node], 1, "dim")) != Some(2) || tensor(node, 2, "index") != Some(here) {
             return Err(format!("node {} does not write those positions of dim 2", p + node));
@@ -4068,9 +4089,17 @@ fn match_kv_append(
         let (Some(cache), Some(source)) = (tensor(node, 0, "self"), tensor(node, 3, "source")) else {
             return Err(format!("node {} does not write a tensor to a tensor", p + node));
         };
+        let half = |r: Ref| trace.meta_of(r).is_some_and(|m| m.dtype == TorchDType::Float16);
+        let source = if half(cache) {
+            let (from, nodes) = match_narrowing(py, trace, consumers, returned, kinds, source, p + node)?;
+            narrowed.extend(nodes);
+            from
+        } else {
+            source
+        };
         for r in [cache, source] {
             match trace.meta_of(r) {
-                Some(m) if m.dtype == TorchDType::Float32 && m.device.starts_with("cpu") && m.shape.len() == 4 => {}
+                Some(m) if (m.dtype == TorchDType::Float32 || r == cache && half(cache)) && m.device.starts_with("cpu") && m.shape.len() == 4 => {}
                 Some(m) => return Err(format!("an operand is torch.{}{:?} on {}", m.dtype.name(), m.shape, m.device)),
                 None => return Err("an operand is not a recorded tensor".to_owned()),
             }
@@ -4083,6 +4112,14 @@ fn match_kv_append(
     if writes.iter().any(|&(cache, source)| inside(cache) || inside(source)) {
         return Err("a write reads what another node of the append makes".to_owned());
     }
+    narrowed.sort_unstable();
+    if narrowed.len() % 4 != 0 {
+        return Err("one cache is float16, the other is not".to_owned());
+    }
+    // What is narrowed is read at the append now, and no longer where it was.
+    if let Some(w) = narrowed.first().and_then(|&first| (first..p).find(|&i| writes_somewhere(&trace.nodes[i].op))) {
+        return Err(format!("node {w} writes between the narrowing and the append"));
+    }
     Ok(Some(KvAppend {
         length,
         step,
@@ -4091,7 +4128,54 @@ fn match_kv_append(
         value: writes[1],
         length_read: returned[p + 1] || !consumers[p + 1].is_empty(),
         key_read: returned[p + 2] || !consumers[p + 2].is_empty(),
+        narrowed,
     }))
+}
+
+fn writes_somewhere(op: &str) -> bool {
+    is_mutating(op) || MUTATES_WITHOUT_UNDERSCORE.contains(&op)
+}
+
+/// `node`'s operand, if `node` is `_to_copy(operand, dtype)` and changes nothing else.
+fn converted(py: Python<'_>, node: &Node, dtype: TorchDType) -> Option<Ref> {
+    let nothing = |a: &Arg| matches!(a, Arg::Literal(v) if v.is_none(py));
+    let known = node.op == "aten._to_copy.default"
+        && node.args.len() == 1
+        && node.kwargs.iter().all(|(name, a)| name == "dtype" || nothing(a))
+        && matches!(node.outputs.first(), Some(Slot::Tensor(m)) if m.dtype == dtype);
+    known.then(|| value_of(node.args.first())).flatten()
+}
+
+/// What goes into a `float16` cache is `_to_copy(clamp(x, -65504, 65504), float16)`, which is what
+/// `aten::kv_append_f32` makes of `x` itself: `x`, the clamp and the conversion, or why not.
+fn match_narrowing(
+    py: Python<'_>,
+    trace: &PyCaptureTrace,
+    consumers: &[Vec<usize>],
+    returned: &[bool],
+    kinds: &[Kind],
+    source: Ref,
+    reader: usize,
+) -> Result<(Ref, [usize; 2]), String> {
+    let not = || "a float16 cache is written in another way than clamped and converted".to_owned();
+    let nodes = &trace.nodes;
+    let Ref::Node { node: to, output: 0 } = source else { return Err(not()) };
+    let Some(Ref::Node { node: clamp, output: 0 }) = converted(py, &nodes[to], TorchDType::Float16) else { return Err(not()) };
+    let limit = |index: usize, name: &str| match arg_at(&nodes[clamp], index, name) {
+        Some(Arg::Literal(v)) => v.bind(py).extract::<f64>().ok(),
+        _ => None,
+    };
+    let most = f64::from(crate::reduced::MOST_F16);
+    if nodes[clamp].op != "aten.clamp.default" || limit(1, "min") != Some(-most) || limit(2, "max") != Some(most) {
+        return Err(not());
+    }
+    for (node, next) in [(clamp, to), (to, reader)] {
+        if returned[node] || consumers[node] != [next] || !matches!(kinds[node], Kind::Plain) {
+            return Err(format!("node {node} of what a float16 cache is given is read elsewhere"));
+        }
+    }
+    let x = value_of(arg_at(&nodes[clamp], 0, "self")).ok_or_else(not)?;
+    Ok((x, [clamp, to]))
 }
 
 struct FoundRope {
@@ -5041,6 +5125,7 @@ impl PyCaptureTrace {
                 // caches: no fallback is needed, since every path of the
                 // operator takes fewer key/value heads than query heads.
                 REPLAY_GQA_SDPA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let _half = fused.half.then(crate::sdpa_decode::HalfCaches::allow);
                 let slots = self.exec_node_with(py, env, index, false, &[(1, fused.key), (2, fused.value)])?;
                 env.nodes[index] = slots;
             }
@@ -5134,8 +5219,8 @@ impl PyCaptureTrace {
                     let value = env.get(py, append.value.0)?.unbind();
                     env.nodes[index] = vec![value];
                 } else {
-                    // The four nodes, as recorded.
-                    for inner in index - 3..index {
+                    // The four nodes, as recorded, and before them those that narrow what they write.
+                    for inner in append.narrowed.iter().copied().chain(index - 3..index) {
                         let slots = self.exec_node(py, env, inner, false)?;
                         env.nodes[inner] = slots;
                     }
