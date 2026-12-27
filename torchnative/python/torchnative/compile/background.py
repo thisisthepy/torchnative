@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 
+from .drafter import _HELD, CompiledDrafter
 from .drafting import let_crop, unread
 
 logger = logging.getLogger(__name__)
@@ -236,11 +237,11 @@ def _note_sizes(seen, layers):
     def note(code, closure, frame_locals):
         state = seen[CodeId.make(code, closure)].automatic_dynamic
         found = {f"L[{name!r}]": value for name, value in frame_locals.items()}
-        dicts = [(name, value) for name, value in found.items() if type(value) is dict]
-        for name, value in dicts:  # `kwargs`, and in it a mask for each kind of layer
-            inside = {f"{name}[{key!r}]": item for key, item in value.items()}
+        held = [(name, value) for name, value in found.items() if type(value) is dict]
+        for name, value in held:  # `kwargs`, and in it a mask, or keys and values, for each kind of layer
+            inside = {f"{name}[{key!r}]": item for key, item in (value.items() if type(value) is dict else enumerate(value))}
             found.update(inside)
-            dicts += [(key, item) for key, item in inside.items() if type(item) is dict]
+            held += [(key, item) for key, item in inside.items() if type(item) in (dict, tuple)]
         for name, value in list(found.items()):
             for i, layer in enumerate(getattr(value, "layers", ()) if hasattr(value, "get_seq_length") else ()):
                 if type(layer) is StaticLayer and layer.is_initialized:
@@ -357,6 +358,7 @@ class BackgroundCompile:
     def __init__(self, model, engine, assistant_model=None, cache_dir=None):
         self.model, self.engine, self.assistant_model, self.cache_dir = model, engine, assistant_model, cache_dir
         self.drafter = _eager(assistant_model)
+        self.compiled_drafter = None  # `drafter.CompiledDrafter` of a drafter that has one
         self.kept = False  # whether the graphs were read from `cache_dir`
         self.error = None
         self.layers = {}  # layer -> the shape, dtype and device of its keys and values (`_note_sizes`)
@@ -390,11 +392,15 @@ class BackgroundCompile:
     def _drop(self):
         from . import _all_engines
 
-        self.engine.kept = None
-        self.engine.entries.clear()
-        self.engine.frame_state.clear()
-        if self.engine in _all_engines:
-            _all_engines.remove(self.engine)
+        for engine in self._engines():
+            engine.kept = None
+            engine.entries.clear()
+            engine.frame_state.clear()
+            if engine in _all_engines:
+                _all_engines.remove(engine)
+
+    def _engines(self):
+        return [self.engine] + ([self.compiled_drafter.engine] if self.compiled_drafter is not None else [])
 
     def _run(self):
         import torch
@@ -416,6 +422,8 @@ class BackgroundCompile:
                     for at, (length, room) in enumerate(_PROMPTS):
                         for steps in (*_DRAFTED, 2) if at in (0, 1, 3) else _DRAFTED:
                             self._converse(torch, length, room, steps, assistant_model=self.drafter)
+                    if self.compiled_drafter is not None:
+                        self._with_drafter(torch, self.compiled_drafter.compile)
                 if folder is not None and not self._stop.is_set():
                     self._keep(torch, folder)
         except Exception as error:  # the model goes on uncompiled
@@ -423,8 +431,8 @@ class BackgroundCompile:
             logger.warning("compiling in the background failed; the model runs uncompiled: %s", error)
         finally:
             _resting.pop(me, None)
-            self.engine.translator = -1  # no thread has this id
-            self.engine.gate = None
+            for engine in self._engines():
+                engine.translator, engine.gate = -1, None  # no thread has this id
             self._done.set()
             if self._stop.is_set():
                 self._drop()
@@ -436,7 +444,7 @@ class BackgroundCompile:
         if self.cache_dir is None:
             return None
         try:
-            return kept.Folder(self.cache_dir, self.model, self.assistant_model, [_PROMPTS, _DRAFTED])
+            return kept.Folder(self.cache_dir, self.model, self.assistant_model, [_PROMPTS, _DRAFTED, _HELD])
         except Exception as error:
             logger.warning("the compiled graphs are not kept: %s", error)
 
@@ -454,12 +462,17 @@ class BackgroundCompile:
             for layer, held in data["cache"]:
                 self.layers[layer] = [(*shape, getattr(torch, dtype), torch.device(device)) for *shape, dtype, device in held]
             self.engine.kept = kept.KeptGraphs(graphs, type(self.model).forward)
+            if self.compiled_drafter is not None:
+                inner = self.compiled_drafter.inner
+                self.compiled_drafter.engine.kept = kept.KeptGraphs(
+                    [kept.KeptGraph(graph, inner) for graph in data["drafter"]], type(inner).forward)
             # One prompt, so that the weights come from their file now, as they do in a compile,
             # and not in the first answer: for Gemma 4 E4B its first step took four times as long.
             with torch.no_grad():
                 self._converse(torch, *_PROMPTS[0], 1)
         except Exception as error:
-            self.engine.kept = None
+            for engine in self._engines():
+                engine.kept = None
             self.layers.clear()
             logger.warning("the kept graphs in %s are not used, the model is compiled: %s", folder.path, error)
             return False
@@ -480,6 +493,7 @@ class BackgroundCompile:
                 raise kept.NotKept(f"{made} graphs, of which {len(keeping.graphs)} were seen again")
             folder.write({
                 "graphs": list(keeping.graphs.values()),
+                "drafter": self._keep_drafter(torch, kept),
                 "cache": [[layer, [(*held[:4], str(held[4]).removeprefix("torch."), str(held[5])) for held in pair]]
                           for layer, pair in self.layers.items()],
             })
@@ -487,6 +501,33 @@ class BackgroundCompile:
             logger.warning("the compiled graphs are not kept: %s", error)
         finally:
             self.engine.keeping = None
+
+    def _with_drafter(self, torch, work):
+        """`work` with what the drafter is called with and whether to stop, while this thread compiles for it."""
+        calls, drafter = [], self.compiled_drafter
+        hook = self.drafter.register_forward_pre_hook(lambda _, args, kwargs: calls.append(kwargs), with_kwargs=True)
+        try:
+            self._converse(torch, *_PROMPTS[0], 4, assistant_model=self.drafter)
+        finally:
+            hook.remove()
+        if calls:
+            drafter.engine.translator = threading.get_ident()
+            work(calls[-1], self._stop.is_set)
+
+    def _keep_drafter(self, torch, kept):
+        """The drafter's graphs as data, each beside its copy as in `_keep`."""
+        if self.compiled_drafter is None:
+            return []
+        drafter, keeping = self.compiled_drafter, kept.Keeping(self.compiled_drafter.inner)
+        drafter.engine.keeping = keeping
+        try:
+            self._with_drafter(torch, lambda call, stopped: drafter.run(call, _HELD[1], stopped))
+        finally:
+            drafter.engine.keeping = None
+        made = sum(map(len, drafter.engine.entries.values()))
+        if len(keeping.graphs) != made:
+            raise kept.NotKept(f"{made} graphs of the drafter, of which {len(keeping.graphs)} were seen again")
+        return list(keeping.graphs.values())
 
     def _watch(self, torch):
         """Two short prompts of different sizes, uncompiled, so that Dynamo knows what varies."""
@@ -530,7 +571,9 @@ def in_background(model, *, assistant_model=None, backend="replay", cache_dir=No
     windows; any other call runs uncompiled.
 
     With `assistant_model`, transformers' name for a drafter, the check of its tokens is
-    compiled as well, for `generate(assistant_model=...)`. The drafter itself is not.
+    compiled as well, for `generate(assistant_model=...)`. So is the drafter itself if it reads
+    the model's keys and values and has no cache (Gemma 4's); `generate` then finds its graphs
+    when it is given the same drafter, which is left as it is.
 
     With `cache_dir`, a folder of the app's own, the graphs are kept there, and the next start
     reads them instead of compiling. The file is for these weights files, this build and this
@@ -544,6 +587,7 @@ def in_background(model, *, assistant_model=None, backend="replay", cache_dir=No
     engine = twin.torchnative_compile["engine"]
     engine.translator = -1
     background = BackgroundCompile(twin, engine, assistant_model, cache_dir)
+    background.compiled_drafter = CompiledDrafter.of(assistant_model, backend, background._gate)
     twin.prepare_inputs_for_generation = _with_room(
         twin.prepare_inputs_for_generation, background.layers,
         borrows=bool(getattr(model.config.get_text_config(), "num_kv_shared_layers", 0)),

@@ -1860,6 +1860,7 @@ dependencies = [
  "memmap2",
  "objc2-metal",
  "pyo3",
+ "rayon",
 ]
 
 [[package]]
