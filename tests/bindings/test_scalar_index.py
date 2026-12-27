@@ -1,16 +1,20 @@
 """`x[i]` with a 0-d integer tensor `i` is `x[int(i)]`: a view, not a copy (issue #692).
 
 Upstream's index walk reads such a tensor and calls `select`. The expected values are what
-PyTorch 2.13.0 gives for the same lines, on the CPU and on mps.
+PyTorch 2.13.0 gives for the same lines. `test_every_kind_of_index_agrees_with_upstream`
+runs upstream itself, in its own process.
 """
 
+import json
 import os
 import pathlib
+import subprocess
 import sys
 
 os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
 _REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
-sys.path.insert(0, str(_REPO / "torchnative" / "python"))
+_VENDOR = str(_REPO / "torchnative" / "python")
+sys.path.insert(0, _VENDOR)
 
 import test_shim  # noqa: F401  (installs the shim under test)
 import torch
@@ -93,6 +97,104 @@ def test_an_index_out_of_range_is_refused_as_upstream_does():
                 assert want in str(error), (write, str(error))
             else:
                 raise AssertionError((index, write, "was not refused"))
+
+
+_SCRIPT = r"""
+import json, sys
+import torch
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+class Position:
+    def __index__(self):
+        return 1
+
+device = sys.argv[1]
+fresh = lambda: torch.arange(6.0, device=device).reshape(2, 3)
+KINDS = {"int64": torch.tensor(1), "int8": torch.tensor(1, dtype=torch.int8), "negative": torch.tensor(-1),
+         "there": torch.tensor(1, device=device), "__index__": Position(), "True": True, "False": False,
+         "bool": torch.tensor(True), "bool False": torch.tensor(False), "uint8": torch.tensor(1, dtype=torch.uint8),
+         "one element": torch.tensor([1]), "too large": torch.tensor(5), "too small": torch.tensor(-5), "text": "a"}
+if np is not None:
+    KINDS.update({"np.int64": np.int64(1), "np.uint8": np.uint8(1), "array 0-d": np.array(1), "array 1-d": np.array([1, 0]),
+                  "np.bool": np.bool_(True), "np.float32": np.float32(1)})
+
+def add(x, at):
+    x[at] += 1
+
+def gradient(x, at):
+    x.requires_grad_()
+    (x[at] * 2).sum().backward()
+    return x.grad
+
+WAYS = {"read": lambda x, at: x[at], "zero_": lambda x, at: (x[at].zero_(), x)[1], "=": lambda x, at: (x.__setitem__(at, 9.0), x)[1],
+        "+=": lambda x, at: (add(x, at), x)[1], "gradient": gradient}
+PLACES = {"x[i]": lambda i: i, "x[i, :]": lambda i: (i, slice(None)), "x[:, i]": lambda i: (slice(None), i),
+          "x[..., i]": lambda i: (Ellipsis, i), "x[i, 1:]": lambda i: (i, slice(1, None))}
+rows = {}
+for kind, i in KINDS.items():
+    for place, at in PLACES.items():
+        for way, f in WAYS.items():
+            try:
+                r = f(fresh(), at(i))
+                rows[" ".join((place, kind, way))] = [list(r.shape), r.tolist()]
+            except Exception as error:
+                rows[" ".join((place, kind, way))] = [type(error).__name__]
+print(json.dumps(rows))
+"""
+
+# With these the index stays a tensor. There some rows are refused by name here: a write beside
+# a slice that is not whole, and a gradient, as the tape has no rule for `index.Tensor`.
+_STAYS_A_TENSOR = ("one element", "bool", "True", "False", "uint8", "array 1-d")
+
+
+def _rows(side, device):
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "TORCH_C_ARTEFACT")}
+    if side == "shim":
+        env["PYTHONPATH"] = _VENDOR
+    done = subprocess.run([sys.executable, "-c", _SCRIPT, device], capture_output=True, text=True, timeout=300, env=env)
+    assert done.returncode == 0, side + ":\n" + done.stderr[-3000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_every_kind_of_index_agrees_with_upstream():
+    for device in DEVICES:
+        ours, theirs = _rows("shim", device), _rows("upstream", device)
+        assert set(ours) == set(theirs) and len(ours) >= 350, (len(ours), len(theirs))
+        wrong = {}
+        for row, want in theirs.items():
+            if ours[row] == ["NotImplementedError"] != want:
+                assert any(word in row for word in _STAYS_A_TENSOR), (device, row, want)
+            elif ours[row] != want:
+                wrong[row] = (ours[row], want)
+        assert not wrong, (device, len(wrong), list(wrong.items())[:5])
+
+
+def test_a_compiled_graph_keeps_the_index_an_input():
+    import torchnative.compile as C
+
+    def read(x, i):
+        return x[i] * 2
+
+    def clear(x, i):
+        x[i].zero_()
+        return x + 1
+
+    def give(x, i):
+        return x[i]
+
+    for f, replays in ((read, True), (clear, False), (give, False)):
+        C.replay_stats(reset=True)
+        fast = torch.compile(f, backend=C._replay_backend)
+        for k in (0, 1, 1, 0):
+            x, i = _x(), torch.tensor(k)
+            want_x = _x()
+            want = f(want_x, i)
+            got = fast(x, i)
+            assert torch.equal(got, want) and torch.equal(x, want_x), (f.__name__, k, got, want)
+        assert bool(C.replay_stats()["replayed"]) is replays, (f.__name__, C.replay_stats())
 
 
 def test_a_tensor_without_a_number_keeps_its_road():

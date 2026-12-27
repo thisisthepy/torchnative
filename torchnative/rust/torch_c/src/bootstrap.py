@@ -7563,7 +7563,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         consumed = sum(
             item.dim()
             if isinstance(item, tensorbase) and item.dtype in (module.bool, module.uint8)
-            else 1
+            else 0 if isinstance(item, bool) else 1
             for item in index
             if item is not None and item is not Ellipsis
         )
@@ -7571,33 +7571,80 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         fill = (slice(None),) * max(self.dim() - consumed, 0)
         return index[:at] + fill + index[at + 1 :]
 
+    _POSITION_DTYPES = (module.int64, module.int32, module.int16, module.int8)
+
     def _read_positions(index):
-        """`index` with every 0-d integer tensor read out as the Python int it holds.
+        """`index` with everything that stands for one position as a Python int.
 
-        Upstream's walk (`applySlicing`, measured on 2.13.0) does the same: `x[i]` is
-        `[_local_scalar_dense, select.int]`, a view of `x`, wherever `i` stands in the
-        index and also when it stands alone. `index.Tensor` gives the same numbers in a
-        copy, so a write through `x[i]` was lost, and an expert's weights
-        (`gate_up_proj[expert_idx]`) were copied for each token.
+        A 0-d integer tensor, a numpy integer (also a 0-d array) and an object with
+        `__index__`. Upstream's walk (`applySlicing`, measured on 2.13.0) reads them the
+        same way: `x[i]` is `[_local_scalar_dense, select.int]`, a view of `x`, wherever
+        `i` stands in the index and also when it stands alone. `index.Tensor` gives the
+        same numbers in a copy, so a write through `x[i]` was lost, and an expert's
+        weights (`gate_up_proj[expert_idx]`) were copied for each token (issue #692).
+        A numpy array with dimensions becomes the list it holds.
 
-        Left as it is: a tensor without a number to read (meta, fake, any other subclass
-        with a `__torch_dispatch__` of its own), which keeps `index.Tensor`.
+        A tensor keeps `index.Tensor` where its number must not or cannot be read: while
+        a graph is recorded (it would be a constant there, so the recorder refuses the
+        read; `torchnative.compile` keeps graphs that write through such a slice out of
+        the recorder), on meta, and for a subclass with a `__torch_dispatch__` of its
+        own, such as a fake tensor. A `SymInt` stays what it is.
         """
         read = None
         for at, item in enumerate(index):
-            if (
-                isinstance(item, tensorbase)
-                and item.dim() == 0
-                and item.dtype in _POSITION_DTYPES
-                and item.device.type != "meta"
-                and getattr(type(item), "__torch_dispatch__", None)
-                in (None, getattr(module, "_disabled_torch_dispatch_impl", None))
-            ):
-                read = list(index) if read is None else read
-                read[at] = int(dispatch("aten._local_scalar_dense.default", item))
+            kind = type(item)
+            if item is None or item is Ellipsis or kind in (int, slice, bool, list, tuple):
+                continue
+            if isinstance(item, tensorbase):
+                if (
+                    item.dim() != 0
+                    or item.dtype not in _POSITION_DTYPES
+                    or item.device.type == "meta"
+                    or getattr(kind, "__torch_dispatch__", None)
+                    not in (None, getattr(module, "_disabled_torch_dispatch_impl", None))
+                    or module._capture_active()
+                ):
+                    continue
+                item = int(dispatch("aten._local_scalar_dense.default", item))
+            elif isinstance(item, (int, slice, list, tuple)) or kind.__name__ in ("SymInt", "SymBool"):
+                continue
+            elif kind.__module__ == "numpy" and kind.__name__ == "ndarray" and item.ndim:
+                item = item.tolist()
+            else:
+                try:
+                    item = _operator.index(item)
+                except TypeError:
+                    continue
+            read = list(index) if read is None else read
+            read[at] = item
         return index if read is None else tuple(read)
 
-    _POSITION_DTYPES = (module.int64, module.int32, module.int16, module.int8)
+    def _is_zero_dim_mask(item):
+        return isinstance(item, bool) or (
+            isinstance(item, tensorbase) and item.dim() == 0 and item.dtype in (module.bool, module.uint8)
+        )
+
+    def _zero_dim_mask(self, index):
+        """`self` and `index` with a 0-d mask turned into a mask of one element.
+
+        Upstream gives `x[True]` a new dimension of length 1 or 0 where the mask stands
+        (measured: `x[:, True]` of (2, 3) is (2, 1, 3)), and copies. That is the 1-d mask
+        `[True]` on `x.unsqueeze(dim)`. Beside another tensor index it stays refused.
+        """
+        places = [at for at, item in enumerate(index) if _is_zero_dim_mask(item)]
+        if len(places) != 1 or any(
+            at != places[0] and (isinstance(item, tensorbase) or _is_sequence_index(item))
+            for at, item in enumerate(index)
+        ):
+            return self, index
+        at = places[0]
+        item = index[at]
+        dim = sum(1 for before in index[:at] if before is not None)
+        if isinstance(item, tensorbase):
+            item = dispatch("aten.unsqueeze.default", item, 0)
+        else:
+            item = [item]
+        return dispatch("aten.unsqueeze.default", self, dim), index[:at] + (item,) + index[at + 1 :]
 
     def _is_full_slice(item):
         return (
@@ -7816,6 +7863,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
             raise IndexError("slice() cannot be applied to a 0-dim tensor.")
         index = _index_tuple(index)
         index = _read_positions(_expand_ellipsis(self, index))
+        self, index = _zero_dim_mask(self, index)
 
         advanced = False
         for item in index:
@@ -7977,6 +8025,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         """
         index = _index_tuple(index)
         index = _read_positions(_expand_ellipsis(self, index))
+        self, index = _zero_dim_mask(self, index)
 
         # A step != 1 slice on the *write* side, lowered to `index_put_`.
         #

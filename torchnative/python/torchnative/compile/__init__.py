@@ -426,6 +426,53 @@ def _places(gm):
     return found
 
 
+#: What gives a view of its first argument, or that argument itself.
+_VIEWS = frozenset(
+    "getitem view reshape view_as reshape_as unsqueeze squeeze transpose swapaxes permute movedim t narrow select "
+    "expand expand_as flatten unflatten chunk split unbind diagonal detach contiguous to type_as getattr".split())
+_WRITES = frozenset("setitem iadd isub imul itruediv ifloordiv imod ipow iand ior ixor ilshift irshift".split())
+
+
+def _writes_through_a_position(gm):
+    """Whether a graph writes to, or hands out, `x[i]` with a 0-d integer tensor `i` (issue #692).
+
+    That is a view of `x`. A record cannot hold it, as the number in `i` would be a constant
+    there; it holds `index.Tensor`, which has the same numbers in a copy. For a graph that only
+    reads them this is the same, for the others the write would be lost.
+    """
+    import torch
+
+    def named(node):
+        return node.target if isinstance(node.target, str) else getattr(node.target, "__name__", "")
+
+    def in_place(name):
+        return name in _WRITES or (name.endswith("_") and not name.endswith("__"))
+
+    def position(item):
+        value = getattr(item, "meta", {}).get("example_value")
+        return isinstance(value, torch.Tensor) and value.dim() == 0 and value.dtype in (
+            torch.int64, torch.int32, torch.int16, torch.int8)
+
+    views, handed = set(), []
+    for node in gm.graph.nodes if hasattr(gm, "graph") else ():
+        if node.op == "output":
+            handed = node.all_input_nodes
+        if node.op not in ("call_function", "call_method") or not node.args:
+            continue
+        name, first = named(node), node.args[0]
+        if not isinstance(first, torch.fx.Node):
+            continue
+        if first in views and in_place(name):
+            return True
+        if name == "getitem":
+            index = node.args[1] if isinstance(node.args[1], tuple) else (node.args[1],)
+            if any(position(item) for item in index):
+                views.add(node)
+        if first in views and name in _VIEWS:
+            views.add(node)
+    return any(node in views for node in handed)
+
+
 def _drop_oldest(table):
     """Make room in a table that threads share: another may drop the same entry, or change the table meanwhile."""
     try:
@@ -485,6 +532,11 @@ def _replay_backend(gm, example_inputs, state=None):
     # inputs are all tensors, which is the only key such a graph ever has.
     state = state or {"records": {}, "refused": None, "plain": None, "full": False,
                       "blend": None, "blend_refused": None, "blended": {}, "edges": {}}
+
+    if state["refused"] is None and gm is not None and _writes_through_a_position(gm):
+        state["refused"] = "a slice at the position a tensor holds is written to or returned; a record has a copy of it"
+        _REPLAY_STATS["refused"] += 1
+        _REPLAY_STATS["reasons"].append(state["refused"])
 
     def parts(held):
         return (held.trace, held.many, held.numbers, held.width) if type(held) is _Record else (held[0], held[1], {}, None)
