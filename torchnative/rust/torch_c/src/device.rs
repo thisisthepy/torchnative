@@ -756,6 +756,7 @@ pub const MPS_HOST_READBACK_OPS: [&str; 91] = [
     // §7.16: argsort_stable -> argsort_core -> order_along -> read_flat
     "aten.argsort.stable",
     "aten.avg_pool2d.default",
+    "aten.bincount.default",
     "aten.bitwise_and.Scalar",
     "aten.bitwise_or.Scalar",
     "aten.bitwise_xor.Scalar",

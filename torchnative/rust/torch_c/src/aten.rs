@@ -91,6 +91,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "aten.baddbmm.default",
     "aten.bernoulli_.float",
     "aten.__rshift__.Scalar",
+    "aten.bincount.default",
     "aten.bitwise_and.Scalar",
     "aten.bitwise_and.Tensor",
     "aten.bitwise_not.default",
@@ -2135,6 +2136,7 @@ static FLOAT8_E4M3FN_REFUSALS: &[(&str, &str)] = &[
     ("aten.avg_pool2d.default", "avg_pool2d"),
     ("aten.baddbmm.default", "baddbmm"),
     ("aten.bernoulli_.float", "bernoulli_scalar_cpu_"),
+    ("aten.bincount.default", "bincount_cpu"),
     ("aten.bmm.default", "bmm"),
     ("aten.ceil.default", "ceil_vml_cpu"),
     ("aten.ceil_.default", "ceil_vml_cpu"),
@@ -7722,6 +7724,7 @@ fn aten_dispatch_inner(
         "aten.flip.default" => flip_default(py, args, kwargs),
         "aten.floor_divide.default" => floor_divide_default(py, args, kwargs),
         "aten.floor_divide.Scalar" => floor_divide_scalar(py, args, kwargs),
+        "aten.bincount.default" => bincount_default(py, args, kwargs),
         "aten.histc.default" => histc_default(py, args, kwargs),
         "aten.fmod.Scalar" => fmod_op(py, args, kwargs, "aten.fmod.Scalar", true),
         "aten.fmod.Tensor" => fmod_op(py, args, kwargs, "aten.fmod.Tensor", false),
@@ -26091,6 +26094,82 @@ fn floor_divide_impl(
     let device = lhs.tensor()?.device().clone();
     let out = write_flat(op, out_flat, dims, &device, tag)?;
     finish(py, out, tag)
+}
+
+/// `aten::bincount(Tensor self, Tensor? weights=None, SymInt minlength=0) -> Tensor`
+///
+/// How often each number occurs, or the sum of its weights. The expert tiers count with it which
+/// experts a router picks (issue #683). Measured on 2.13.0: counts are int64; `float32` weights are
+/// summed in `float32`, all others in `float64`; an empty input answers `minlength` int64 zeros,
+/// weights or not; a floating or bool input is refused before its shape is looked at.
+fn bincount_default(
+    py: Python<'_>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Py<PyAny>> {
+    const OP: &str = "aten.bincount.default";
+    let runtime = |message: &str| pyo3::exceptions::PyRuntimeError::new_err(message.to_string());
+    let input = tensor_arg(OP, args, kwargs, 0, "self")?;
+    let weights = optional_tensor_arg(OP, args, kwargs, 1, "weights")?;
+    let minlength = int_arg(args, kwargs, 2, "minlength")?.unwrap_or(0);
+    let tag = input.tag();
+    if tag.is_floating_point() || tag == TorchDType::Bool {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
+            "\"bincount_cpu\" not implemented for '{}'",
+            scalar_type_name(tag)
+        )));
+    }
+    if minlength < 0 {
+        return Err(runtime("minlength should be >= 0"));
+    }
+    let source = input.tensor()?;
+    let device = source.device().clone();
+    let shape = "bincount only supports 1-d non-negative integral inputs.";
+    if source.rank() != 1 {
+        return Err(runtime(shape));
+    }
+    let values = match read_flat(OP, source, tag)? {
+        Flat::Int(v) => v,
+        Flat::Float(_) => unreachable!("integral dtype checked above"),
+    };
+    let int64 = |counts: Vec<i64>| {
+        let length = counts.len();
+        write_flat(OP, Flat::Int(counts), vec![length], &device, TorchDType::Int64)
+            .and_then(|out| finish(py, out, TorchDType::Int64))
+    };
+    if values.is_empty() {
+        return int64(vec![0; minlength as usize]);
+    }
+    if values.iter().any(|&v| v < 0) {
+        return Err(runtime(shape));
+    }
+    if let Some(weights) = &weights {
+        if weights.tensor()?.dims() != source.dims() {
+            return Err(runtime("weights should be 1-d and have the same length as input"));
+        }
+    }
+    let highest = values.iter().copied().max().unwrap_or(0);
+    let length = highest.saturating_add(1).max(minlength) as usize;
+    let Some(weights) = weights else {
+        let mut counts = vec![0i64; length];
+        for v in values {
+            counts[v as usize] += 1;
+        }
+        return int64(counts);
+    };
+    let given: Vec<f64> = match read_flat(OP, weights.tensor()?, weights.tag())? {
+        Flat::Float(v) => v,
+        Flat::Int(v) => v.into_iter().map(|w| w as f64).collect(),
+    };
+    let single = weights.tag() == TorchDType::Float32;
+    let mut sums = vec![0f64; length];
+    for (v, w) in values.into_iter().zip(given) {
+        let sum = &mut sums[v as usize];
+        *sum = if single { f64::from(*sum as f32 + w as f32) } else { *sum + w };
+    }
+    let out_tag = if single { TorchDType::Float32 } else { TorchDType::Float64 };
+    let out = write_flat(OP, Flat::Float(sums), vec![length], &device, out_tag)?;
+    finish(py, out, out_tag)
 }
 
 /// `aten::histc(Tensor self, int bins=100, Scalar min=0, Scalar max=0) -> Tensor`

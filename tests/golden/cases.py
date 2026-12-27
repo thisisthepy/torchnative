@@ -20868,6 +20868,44 @@ def floor_divide_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
     return cases
 
 
+def bincount_cases(torch_module, c_module, torch_call) -> list[Case]:
+    op = "aten.bincount.default"
+    cases: list[Case] = []
+
+    def add(name, values, shape, dtype, weights=None, minlength=0, expect=None, note=""):
+        a_t, a_c = pair_from_flat(torch_module, c_module, values, shape, dtype)
+        w_t, w_c = (None, None) if weights is None else pair_from_flat(
+            torch_module, c_module, weights[0], (len(weights[0]),), weights[1])
+        extra = {} if expect is None else {"expect": expect}
+        cases.append(Case(
+            name=f"bincount({name})", op=op,
+            run_torch=lambda: torch_call(a_t, w_t, minlength),
+            run_c=lambda: c_module._aten_dispatch(op, a_c, w_c, minlength),
+            note=note, **extra))
+
+    for dtype in ("int64", "int32", "uint8"):
+        add(f"dtype={dtype}", [1, 1, 3], (3,), dtype)
+    add("minlength above the largest", [1, 1, 3], (3,), "int64", minlength=6)
+    add("minlength below the largest", [1, 1, 3], (3,), "int64", minlength=2)
+    add("empty", [], (0,), "int64")
+    add("empty, minlength", [], (0,), "int64", minlength=3)
+    add("float32 weights", [1, 1, 3, 1], (4,), "int64", ([0.1, 0.2, 1.0, 0.7], "float32"),
+        note="summed in float32")
+    add("float64 weights", [1, 1, 3], (3,), "int64", ([0.1, 0.2, 1.0], "float64"))
+    add("int64 weights", [1, 1, 3], (3,), "int64", ([1, 2, 3], "int64"), note="answers float64")
+    add("negative [refused]", [-1, 2], (2,), "int64", expect="both_error")
+    add("2-d [refused]", [1, 2], (1, 2), "int64", expect="both_error")
+    add("float input [refused]", [1.0, 2.0], (2,), "float32", expect="both_error")
+    add("negative minlength [refused]", [1, 2], (2,), "int64", minlength=-1, expect="both_error")
+    add("weights of another length [refused]", [1, 2], (2,), "int64", ([1.0], "float32"), expect="both_error")
+    kw_t, kw_c = pair_from_flat(torch_module, c_module, [1, 1, 3], (3,), "int64")
+    cases.append(Case(
+        name="bincount(self=/weights=/minlength= all by keyword)", op=op,
+        run_torch=lambda: torch_call(self=kw_t, weights=None, minlength=5),
+        run_c=lambda: c_module._aten_dispatch(op, self=kw_c, weights=None, minlength=5)))
+    return cases
+
+
 def histc_cases(torch_module, c_module, torch_call) -> list[Case]:
     op = "aten.histc.default"
     cases: list[Case] = []
@@ -32172,6 +32210,7 @@ CASE_BUILDERS: dict[str, Callable[[Any, Any, Callable], list[Case]]] = {
     "aten.ge.Tensor": ge_tensor_cases,
     "aten.floor_divide.default": floor_divide_cases,
     "aten.floor_divide.Scalar": floor_divide_scalar_cases,
+    "aten.bincount.default": bincount_cases,
     "aten.histc.default": histc_cases,
     "aten.clamp_.default": clamp__default_cases,
     # docs/architectures/ARCH20.md -- the seven blocked architectures, and the in-place

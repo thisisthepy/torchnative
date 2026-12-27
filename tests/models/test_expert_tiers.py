@@ -21,7 +21,7 @@ cold expert as hot) raises an index error on the empty hot bank; not moving the
 rows back raises "Expected all tensors to be on the same device" on mps. The
 cpu-only variant does not observe the device errors, only the slot errors.
 
-Runs on whichever `torch` is importable; loads the modules under test by file path.
+Runs on torchnative's `torch`, the vendored tree of this checkout; loads the modules under test by file path.
 """
 
 import atexit
@@ -32,10 +32,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+sys.path.insert(0, str(ROOT / "torchnative" / "python"))  # without it this is upstream's torch (#682)
+
 import _skip
 import torch
 
-ROOT = next(p for p in Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+assert hasattr(torch._C, "_aten_implemented"), "not torchnative's torch: " + torch.__file__
 _PKG = ROOT / "torchnative" / "python" / "torchnative" / "transformers"
 
 
