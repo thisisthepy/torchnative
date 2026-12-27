@@ -64,6 +64,7 @@ mod sdpa_decode;
 mod host_alloc;
 mod bf16_linear;
 mod half_linear;
+mod tanh_lanes;
 mod host_rows;
 mod decoder_layer;
 mod skinny_gemm;

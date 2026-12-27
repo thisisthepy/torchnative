@@ -16,9 +16,12 @@ Claims, all against `generate` of the plain model without a drafter:
 What this cannot find: whether drafting is faster. That is measured with real models.
 """
 
+import copy
+import gc
 import os
 import pathlib
 import sys
+import weakref
 
 os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
 _REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
@@ -155,6 +158,21 @@ def test_a_drafter_that_reads_the_models_keys():
     assert seen and all(seen), "the drafter saw a key of a token that was not accepted"
 
 
+def test_each_graph_is_compiled_once():
+    """Plain calls take three graphs (`test_background_compile`), and a drafter four: a prompt, a prompt that
+    goes on in a cache, one token, and the tokens of a check. It was up to eleven, and a call that Dynamo
+    could not take whole (#611). The masks of Gemma 4 are one for each kind of layer."""
+    pair = _gemma()
+    model, drafter = pair if pair else (_llama(0), _llama(1, layers=1))
+    fast, engine = _compiled(model, _drafting(drafter, 3))
+    assert engine.stats["translate"] == 7 and engine.stats["resume_wrapped"] == 0, engine.stats
+    assert not engine.dynamic_refusals and engine.stats.get("missed", 0) == 0, engine.stats
+    want = _ask(model, _ids())
+    assert torch.equal(_ask(fast, _ids(), assistant_model=_drafting(drafter, 3), past_key_values=static_cache(model.config, 512)), want)
+    assert engine.stats["translate"] == 7 and engine.stats.get("missed", 0) == 0, engine.stats
+    fast.torchnative_compile["background"].stop()
+
+
 def test_a_cache_that_holds_a_part_of_the_prompt_is_read_on():
     model, drafter = _llama(0), _drafting(_llama(1, layers=1), 3)
     ids = _ids()
@@ -185,6 +203,30 @@ def test_the_cache_stays_the_callers():
     cache.crop(0)
     assert int(cache.get_seq_length()) == got.shape[1] - 6
     assert torch.equal(_ask(model, got[:, :-3], new=3, past_key_values=cache), got)
+
+
+def test_a_finished_answers_cache_is_freed_at_once():
+    """Not when Python's collector next looks for cycles: an answer's cache is tens of megabytes."""
+    model = _llama(0)
+    fast, _ = _compiled(model, model)
+    gc.collect()
+    gc.disable()
+    try:
+        for kw in ({}, {"assistant_model": model}):
+            cache = static_cache(model.config, 64)
+            gone = weakref.ref(cache)
+            _ask(fast, _ids(), past_key_values=cache, **kw)
+            copied = copy.deepcopy(cache)
+            held = int(cache.get_seq_length())
+            copied.crop(-3)
+            assert int(copied.get_seq_length()) == held - 3 and int(cache.get_seq_length()) == held, "a copy cut back another cache"
+            del cache
+            assert gone() is None, [type(x).__name__ for x in gc.get_referrers(gone())]
+            copied.crop(-2)
+            assert int(copied.get_seq_length()) == held - 5
+    finally:
+        gc.enable()
+        fast.torchnative_compile["background"].stop()
 
 
 def test_a_cache_of_another_kind_is_left_to_transformers():

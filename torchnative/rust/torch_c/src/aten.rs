@@ -11671,6 +11671,35 @@ fn in_parts(
     }
 }
 
+/// `tanh` in one pass or in parts, `None` where candle's own is to be taken. Apple's
+/// vector library is quicker than `tanh_lanes`.
+fn tanh_whole(x: &Tensor) -> candle_core::Result<Option<Tensor>> {
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    return in_lanes(x, crate::tanh_lanes::tanh);
+    #[cfg(not(all(target_arch = "aarch64", not(target_vendor = "apple"))))]
+    in_parts(x, |part| part.tanh())
+}
+
+/// `each` of `tanh_lanes` over an `f32` host tensor (issue #643), in parts over the
+/// pool from `SILU_MIN` floats on; `None` for any other tensor.
+fn in_lanes(x: &Tensor, each: fn(&[f32], &mut [f32])) -> candle_core::Result<Option<Tensor>> {
+    use candle_core::{CpuStorage, Storage};
+    const UNIT: usize = 512;
+    if !x.device().is_cpu() || x.dtype() != candle_core::DType::F32 {
+        return Ok(None);
+    }
+    let x = x.contiguous()?;
+    let (guard, layout) = x.storage_and_layout();
+    let (Storage::Cpu(CpuStorage::F32(data)), Some((from, to))) = (&*guard, layout.contiguous_offsets()) else {
+        return Ok(None);
+    };
+    let data = &data[from..to];
+    let mut out = vec![0f32; data.len()];
+    let min = crate::host_rows::split_from(SILU_MIN);
+    crate::host_rows::split_out(&mut out, UNIT, min, |first, part| each(&data[first * UNIT..][..part.len()], part));
+    Tensor::from_vec(out, x.shape(), x.device()).map(Some)
+}
+
 /// `silu(gate) * up` for two `f32` host tensors of one shape: in parts where
 /// `silu_mul_split` takes them, else the two steps whole. The same bits either
 /// way.
@@ -15793,7 +15822,7 @@ fn unary_float(
             Unary::Cos => t.cos(),
             Unary::Sin => t.sin(),
             Unary::Reciprocal => t.recip(),
-            Unary::Tanh => match in_parts(&t, |part| part.tanh())? {
+            Unary::Tanh => match tanh_whole(&t)? {
                 Some(out) => Ok(out),
                 None => t.tanh(),
             },
@@ -16983,7 +17012,7 @@ fn gelu_default(
             let inner = x.add(&cube.affine(KAPPA, 0.0)?)?.affine(BETA, 0.0)?;
             x.affine(0.5, 0.0)?.mul(&inner.tanh()?.affine(1.0, 1.0)?)
         };
-        match in_parts(&x, gelu).map_err(|e| candle_err(OP, e))? {
+        match in_lanes(&x, crate::tanh_lanes::gelu).map_err(|e| candle_err(OP, e))? {
             Some(out) => out,
             None => gelu(&x).map_err(|e| candle_err(OP, e))?,
         }

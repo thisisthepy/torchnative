@@ -9,7 +9,7 @@ only the length changes. The loop, the drafters and all names are transformers'.
 
 import contextlib
 import functools
-import types
+import weakref
 
 
 def wanted(model, kwargs):
@@ -29,6 +29,23 @@ def _crop(cache, tokens_to_remove):
             layer.cumulative_length.sub_(min(abs(int(tokens_to_remove)), int(layer.cumulative_length)))
 
 
+class _CropOf:
+    """`_crop` of one cache, which it does not keep alive. A bound method on the cache itself is a
+    cycle: the keys and values of a finished answer, 50 MB in Gemma 4 E4B, stayed until Python's
+    collector next looked, which it seldom does while graphs run (issue #623)."""
+
+    def __init__(self, cache):
+        self._cache = weakref.ref(cache)
+
+    def __call__(self, tokens_to_remove):
+        _crop(self._cache(), tokens_to_remove)
+
+    def __deepcopy__(self, memo):
+        # A copy of a cache cuts back itself. It is in `memo` before its attributes are copied.
+        cache = self._cache()
+        return _CropOf(memo.get(id(cache), cache))
+
+
 def _is_static(layer):
     from transformers.cache_utils import StaticLayer
 
@@ -43,7 +60,7 @@ def let_crop(cache):
     # A layer without keys of its own, as Gemma 4 has, brings a `crop` that does nothing.
     if type(cache) is not StaticCache or not all(_is_static(x) or hasattr(x, "crop") for x in cache.layers):
         return False
-    cache.crop = types.MethodType(_crop, cache)
+    cache.crop = _CropOf(cache)
     return True
 
 
