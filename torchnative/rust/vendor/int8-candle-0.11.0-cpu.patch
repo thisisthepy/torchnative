@@ -3401,7 +3401,7 @@ index b5dd582..f3ef483 100644
  #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
  pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
 diff --git a/src/quantized/mod.rs b/src/quantized/mod.rs
-index dc1cea8..43dc6b4 100644
+index dc1cea8..0ffcd24 100644
 --- a/src/quantized/mod.rs
 +++ b/src/quantized/mod.rs
 @@ -11,6 +11,9 @@ mod dummy_metal;
@@ -3652,7 +3652,7 @@ index dc1cea8..43dc6b4 100644
      pub fn dequantize_f16(&self, device: &Device) -> Result<Tensor> {
          // In the CUDA case, we have a specialized kernel as this can be useful for volta
          // architectures. https://github.com/huggingface/candle/issues/2136
-@@ -896,6 +1022,67 @@ impl QMatMul {
+@@ -896,6 +1022,102 @@ impl QMatMul {
      }
  }
  
@@ -3664,32 +3664,57 @@ index dc1cea8..43dc6b4 100644
 +    /// and they are equally long.
 +    #[cfg(target_arch = "aarch64")]
 +    pub fn matmul_group(weights: &[&Self], lhs: &[f32]) -> Result<Option<Vec<Vec<f32>>>> {
++        let k = weights.first().map_or(0, |w| w.shape.dims().last().copied().unwrap_or(0));
++        let rows = lhs.len() / k.max(1);
++        let mut out: Vec<Vec<f32>> = weights
++            .iter()
++            .map(|w| vec![0f32; if w.takes_group() { rows * w.shape.dims()[0] } else { 0 }])
++            .collect();
++        let mut dsts: Vec<&mut [f32]> = out.iter_mut().map(|out| &mut out[..]).collect();
++        let done = Self::matmul_group_into(weights, lhs, &mut dsts)?;
++        Ok(done.then_some(out))
++    }
++
++    /// Whether `matmul_group` takes this weight.
++    #[cfg(target_arch = "aarch64")]
++    pub fn takes_group(&self) -> bool {
++        match (&self.storage, self.shape.dims()) {
++            (QStorage::Cpu(storage), &[n, _]) => n % 4 == 0 && storage.groups_x4().is_some(),
++            _ => false,
++        }
++    }
++
++    /// `matmul_group` into memory of the caller's, one slice for each weight
++    /// (torchnative, issue #609). `false`, with nothing written, where that is
++    /// `None` or a slice has another length than its product.
++    #[cfg(target_arch = "aarch64")]
++    pub fn matmul_group_into(weights: &[&Self], lhs: &[f32], dsts: &mut [&mut [f32]]) -> Result<bool> {
 +        let Some(k) = weights
 +            .first()
 +            .map(|w| w.shape.dims().last().copied().unwrap_or(0))
 +        else {
-+            return Ok(None);
++            return Ok(false);
 +        };
-+        if k == 0 || lhs.is_empty() || !lhs.len().is_multiple_of(k) {
-+            return Ok(None);
++        if k == 0 || lhs.is_empty() || !lhs.len().is_multiple_of(k) || weights.len() != dsts.len() {
++            return Ok(false);
 +        }
 +        let m = lhs.len() / k;
-+        let mut packed = Vec::with_capacity(weights.len());
-+        for weight in weights {
++        let mut parts = Vec::with_capacity(weights.len());
++        for (weight, dst) in weights.iter().zip(dsts) {
 +            let (QStorage::Cpu(storage), &[n, columns]) = (&weight.storage, weight.shape.dims())
 +            else {
-+                return Ok(None);
++                return Ok(false);
 +            };
 +            let (Some((groups, raw)), true) = (storage.groups_x4(), columns == k && n % 4 == 0) else {
-+                return Ok(None);
++                return Ok(false);
 +            };
-+            packed.push((groups, storage.dtype() == GgmlDType::Q4_0, raw, n));
++            if dst.len() != m * n {
++                return Ok(false);
++            }
++            parts.push((groups, storage.dtype() == GgmlDType::Q4_0, raw, &mut dst[..], n));
 +        }
-+        let mut out: Vec<Vec<f32>> = packed.iter().map(|&(_, _, _, n)| vec![0f32; m * n]).collect();
-+        let parts = packed.iter().zip(&mut out);
-+        let parts = parts.map(|(&(groups, nibbles, raw, n), out)| (groups, nibbles, raw, &mut out[..], n));
-+        k_quants::matmul_group_x4((m, k), lhs, parts.collect())?;
-+        Ok(Some(out))
++        k_quants::matmul_group_x4((m, k), lhs, parts)?;
++        Ok(true)
 +    }
 +
 +    /// The product with rows of integers, which are not rounded again
@@ -3715,12 +3740,22 @@ index dc1cea8..43dc6b4 100644
 +    pub fn matmul_group(_: &[&Self], _: &[f32]) -> Result<Option<Vec<Vec<f32>>>> {
 +        Ok(None)
 +    }
++
++    #[cfg(not(target_arch = "aarch64"))]
++    pub fn takes_group(&self) -> bool {
++        false
++    }
++
++    #[cfg(not(target_arch = "aarch64"))]
++    pub fn matmul_group_into(_: &[&Self], _: &[f32], _: &mut [&mut [f32]]) -> Result<bool> {
++        Ok(false)
++    }
 +}
 +
  impl crate::CustomOp1 for QTensor {
      fn name(&self) -> &'static str {
          "qmatmul"
-@@ -944,7 +1131,7 @@ impl crate::CustomOp1 for QTensor {
+@@ -944,7 +1166,7 @@ impl crate::CustomOp1 for QTensor {
                      let repacked = self.repacked_qs.get_or_init(|| {
                          let blocks = unsafe {
                              std::slice::from_raw_parts(
