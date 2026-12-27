@@ -36,15 +36,16 @@ Within 0.1.0b13 all eight runs, in two processes, gave the same tokens.
 - **Gemma 4 E4B, Google's QAT checkpoint for mobile.** On the Mac with 4 threads
   a prompt of 512 tokens is read at 114 to 150 tok/s and one of 2,048 at 127 to 135,
   the first answer after a compile left out (50 tok/s, then 3.7 tokens a second). The
-  answer after 512 tokens comes at 17.2 to 17.7 tokens a second where the model's file
-  was still in memory from an earlier start, and at 11.5 to 13.2 where it had just been
-  read from disk; after 2,048 tokens at 10.8 to 16.3. On the phone it
+  answer after 512 tokens comes at 15.9 to 17.7 tokens a second in most starts and at
+  11.5 to 13.2 in others, after 2,048 tokens at 10.8 to 16.3. A development build
+  measured in turns with this one shows the same two groups; why a start falls into the
+  slow one is not known. On the phone it
   answers with 12.2 to 12.5 tokens a second when the graphs are kept from an earlier
   start. A longer answer is slower as the phone warms: 10.8 to 11.2 over 255 tokens (`ad73d533`, an older build). In 0.1.0b12
   this checkpoint had no kernels of its own.
 - **A restart does not compile again.** With `cache_dir` the graphs are read in
-  1.6 to 1.7 s for E4B with its drafter, or 11 s when the model's file must come from
-  disk as well, where a first start with the compile took 83 s. For Qwen3-0.6B it is
+  1.6 to 1.7 s for E4B with its drafter in most starts and 5 to 11 s in others, where a
+  first start with the compile took 83 s. For Qwen3-0.6B it is
   0.3 s against 13 s (Mac, single starts).
 
 How to use it:
