@@ -7,6 +7,7 @@ call that it was not made for.
 """
 
 import contextlib
+import functools
 import json
 import logging
 import os
@@ -201,6 +202,41 @@ def test_graphs_are_met_in_a_process_that_orders_a_set_another_way():
         assert first[1:3] == ["False", "0"] and first[5] == "True", (kind, said)
         # With a drafter a call may be without a graph, but in the second process no more than after a compile.
         assert second == ["RAN", "True", "0", first[3], "0", "True"], (kind, said)
+
+
+def test_a_forward_in_a_wrapper_of_any_arguments_is_kept():
+    """transformers' outermost wrapper of `forward` has taken `*args, **kwargs` since 5.24, without a `self`."""
+    from transformers import LlamaForCausalLM
+
+    def wrapped(func):  # the name in transformers
+        @functools.wraps(func)
+        def any_arguments(*args, **kwargs):
+            return func(*args, **kwargs)
+        return any_arguments
+
+    model = _llama(0)
+    model.__class__ = type("Wrapped", (LlamaForCausalLM,), {"forward": wrapped(LlamaForCausalLM.forward), "__module__": __name__})
+    _second_start(model)
+
+
+def test_a_replaced_kernel_is_not_answered_by_a_kept_graph():
+    """`kernels` puts another `forward` on a wrapper that a layer holds. Built by hand, so without that package too."""
+    model = _llama(0)
+    layer = model.model.layers[0].self_attn
+    if "_kernel_funcs" not in vars(layer):
+        vars(layer)["_kernel_funcs"] = {"rotary": torch.nn.Identity()}
+    with _place(model) as (_, graphs), _log() as said:
+        _start(model, graphs)[1].stop()
+        fast, background = _start(model, graphs)
+        assert background.kept and not said, said
+        engine, missed = background.engine, background.engine.stats.get("missed", 0)
+        _check(model, fast)
+        assert engine.stats.get("missed", 0) == missed
+        kernel = next(iter(vars(fast.model.layers[0].self_attn)["_kernel_funcs"].values()))
+        kernel.forward = kernel.forward
+        _check(model, fast)
+        assert engine.stats["missed"] > missed, "a kept graph answered for another kernel"
+        background.stop()
 
 
 def test_graphs_that_take_no_call_end_in_a_compile():

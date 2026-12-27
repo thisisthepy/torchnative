@@ -78,6 +78,26 @@ def test_answers_before_during_and_after_are_those_of_the_plain_model():
         background.stop()
 
 
+def test_only_the_compiling_thread_is_compiling():
+    """`torch.compiler.is_compiling()` is false for a caller during the compile: what transformers' layers are
+    wrapped in since 5.24 would take the way of a trace there, and spoil the trace."""
+    seen = {True: set(), False: set()}  # for another thread, and for the compiling one
+    plain = _model()
+
+    def backend(gm, example_inputs):
+        seen[False].add(bool(torch.compiler.is_compiling()))
+        asked = threading.Thread(target=lambda: seen[True].add(bool(torch.compiler.is_compiling())))
+        asked.start(), asked.join()
+        return gm.forward
+
+    fast = in_background(plain, backend=backend)
+    background, _ = _state(fast)
+    assert background.wait(300), background.error
+    assert seen == {True: {False}, False: {True}}, seen
+    assert not torch.compiler.is_compiling()
+    background.stop()
+
+
 def test_each_graph_is_compiled_once():
     """One graph for a prompt of any length that starts a cache, which transformers calls without a mask, one for a
     prompt that goes on in it, and one for a single token, each for a cache of any room. Dynamo made each for the

@@ -20,7 +20,7 @@ import threading
 import time
 
 from .drafter import _HELD, CompiledDrafter
-from .drafting import let_crop, unread
+from .drafting import cache_argument, cache_name, let_crop, unread
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +156,36 @@ def _rest_between_steps():
 
     InstructionTranslatorBase.step = resting(InstructionTranslatorBase.step)
     Guard.create = resting(Guard.create)
+
+
+class _OnThisThread:
+    """True for the thread that made it."""
+
+    def __init__(self):
+        self._thread = threading.get_ident()
+
+    def __bool__(self):
+        return threading.get_ident() == self._thread
+
+
+@functools.cache
+def _compiling_for_itself():
+    """Let `torch.compiler.is_compiling()` be true for a compiling thread only. Dynamo sets it for the whole
+    process, and what a caller runs meanwhile would take the ways of a trace: `kernels`, which transformers'
+    layers are wrapped in since 5.24, then writes into a variable that the trace has just read."""
+    import torch
+
+    session = torch.compiler._compile_session_context
+
+    @contextlib.contextmanager
+    @functools.wraps(session)
+    def of_this_thread():
+        with session():
+            if threading.get_ident() in _resting:
+                torch.compiler._is_compiling_flag = _OnThisThread()
+            yield
+
+    torch.compiler._compile_session_context = of_this_thread
 
 
 # The room a cache starts with; it doubles from there.
@@ -296,8 +326,7 @@ def _with_room(prepare, layers=None, borrows=False):
     `StaticCache` is to find the same graphs."""
     @functools.wraps(prepare)
     def prepare_inputs_for_generation(input_ids, *args, **kwargs):
-        cache = kwargs.get("past_key_values")
-        cache = kwargs.get("cache") if cache is None else cache
+        cache = kwargs.get(cache_name(kwargs))
         if cache is not None:
             mask = kwargs.get("attention_mask")
             length = mask.shape[-1] if getattr(mask, "ndim", 0) == 2 else 0
@@ -408,6 +437,7 @@ class BackgroundCompile:
         self.engine.translator = me = threading.get_ident()
         try:
             _rest_between_steps()
+            _compiling_for_itself()
             _resting[me] = self._gate
             folder = self._folder()
             if folder is not None and self._read(folder):
@@ -564,7 +594,7 @@ class BackgroundCompile:
                 return
             ids = torch.cat([ids, ids[:, :1].expand(1, more)], dim=-1)
             ids = self.model.generate(
-                ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=steps,
+                ids, attention_mask=torch.ones_like(ids), **{cache_argument(): cache}, max_new_tokens=steps,
                 min_new_tokens=steps, do_sample=False, pad_token_id=0, **drafter,
             )
 
