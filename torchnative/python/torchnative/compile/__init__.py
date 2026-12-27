@@ -1412,6 +1412,10 @@ def _generate_with_drafts(model, gen, args, kwargs):
     cache = kwargs.get("past_key_values")
     if cache is None or not _drafting.let_crop(cache):
         return gen(*args, **kwargs)
+    background = model.torchnative_compile.get("background") if hasattr(model, "torchnative_compile") else None
+    drafter = getattr(background, "compiled_drafter", None)
+    if drafter is not None and kwargs.get("assistant_model") is drafter.drafter:
+        kwargs["assistant_model"] = drafter.view()
     prepare = vars(model).get("prepare_inputs_for_generation")
     if prepare is None:
         model.prepare_inputs_for_generation = _with_room(model.prepare_inputs_for_generation)
