@@ -350,6 +350,41 @@ jobs:
           cat "$RUNNER_TEMP/gate.log"
           exit $rc
 
+      # Issue #639: transformers 5.24 to 5.27 broke kept graphs and drafting, and
+      # nothing here noticed, because the gate pins 5.15.1. So the suites that
+      # hang on transformers' insides run once more with its newest release, in a
+      # venv over this interpreter's packages. Unpinned on purpose: a red step
+      # here can mean a new release and not the change under test, and the first
+      # line names the version. After the gate, so it never changes what the
+      # gate measured. Linux only.
+      - name: the transformers suites with its newest release (issue 639)
+        if: always()
+        run: |
+          set +e
+          python -m venv --system-site-packages "$RUNNER_TEMP/newest-venv"
+          PY="$RUNNER_TEMP/newest-venv/bin/python"
+          "$PY" -m pip install --quiet --upgrade transformers kernels || exit 1
+          "$PY" -c 'import kernels, transformers; print("transformers", transformers.__version__, "kernels", kernels.__version__)' || exit 1
+          export PY LOGS="$RUNNER_TEMP/newest-logs" HF_HUB_OFFLINE=1 TORCH_USE_RTLD_GLOBAL=1
+          export PYTHONPATH="$GITHUB_WORKSPACE/torchnative/python:$GITHUB_WORKSPACE/tests/_support"
+          mkdir -p "$LOGS"
+          printf '%s\n' \
+            tests/export/test_kept_graphs.py \
+            tests/export/test_background_compile.py \
+            tests/export/test_compile_drafting.py \
+            tests/export/test_compile_static_cache.py \
+            tests/models/test_gemma_quant.py \
+            tests/models/test_gguf.py \
+            tests/api/test_tntransformers.py \
+            | xargs -P 2 -I{} bash -c '
+                log="$LOGS/$(basename {} .py).log"; start=$SECONDS
+                timeout 1200 "$PY" -X faulthandler {} > "$log" 2>&1; rc=$?
+                echo "{} exit=$rc $((SECONDS - start)) s"
+                exit $((rc != 0))'
+          rc=$?
+          grep -HE '^(FAIL|SKIP)' "$LOGS"/*.log
+          exit $rc
+
       # Issue #69: DOCWATCH runs compare.py for its counts and prints only the
       # number that failed, so the x86_64 golden failures had no names. This
       # runs it once more where its own FAIL lines are visible, against the
@@ -433,6 +468,7 @@ jobs:
             ${{ runner.temp }}/examples-linux.log
             ${{ runner.temp }}/qwen3-1.7b.log
             ${{ runner.temp }}/gate-stage/suite-logs.*/
+            ${{ runner.temp }}/newest-logs/
           if-no-files-found: warn
           retention-days: 14
 
