@@ -104,8 +104,8 @@ def test_a_torch_without_the_private_name_still_compiles():
     and shows that a model is then compiled as before, with a line in the log."""
     assert hasattr(torch.compiler, "_compile_session_context"), "torch renamed it: mark the thread another way"
     source = "\n".join((
+        "from test_background_compile import _ask, _model, _state  # first: it puts our torch on the path",
         "import torch",
-        "from test_background_compile import _ask, _model, _state",
         "from torchnative.compile import background, in_background",
         "session = torch.compiler._compile_session_context",
         "del torch.compiler._compile_session_context",

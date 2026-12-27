@@ -52,6 +52,7 @@ and watching it go red:
   (a vacuous pass)                         -> `test_the_stub_detector_can_still_see_a_stub`
 """
 
+import math
 import os
 
 os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
@@ -160,9 +161,10 @@ def test_no_implemented_function_is_missing_its_method_spelling():
 def test_nelement_is_numel():
     """`save_pretrained` of a model with tied weights asks a tensor for `nelement()`, which was a stub."""
     for shape in ((), (0,), (2, 3)):
-        t = torch.zeros(shape)
-        assert t.nelement() == t.numel(), shape
-    assert torch.zeros(4, 6)[:, 1:3].nelement() == 8
+        t = _t([0.0] * math.prod(shape), list(shape))
+        assert t.nelement() == t.numel() == math.prod(shape), shape
+    part = _C._aten_dispatch("aten.slice.Tensor", _t([0.0] * 24, [4, 6]), 1, 1, 3)
+    assert part.nelement() == 8
 
 
 def test_the_five_members_are_reachable():
