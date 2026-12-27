@@ -21,7 +21,7 @@ import time
 
 from .drafter import _HELD, CompiledDrafter
 from .drafting import let_crop, unread
-from .half import half_layer, is_static, kept_type
+from .half import half_layer, is_static, kept_type, settle
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +193,8 @@ def static_cache(config, max_cache_len, dtype=None):
     another model, feed the first token of such a prompt in a call of its own.
 
     **float32 keys and values are kept in float16** on 64-bit ARM, which halves the memory of a
-    conversation and what attention reads of it. `dtype=torch.float32` or `TORCHNATIVE_KV_FLOAT16=0`
+    conversation and what attention reads of it. A cache that `generate` of a model from
+    `in_background` uses before the graphs are there is in float32 until then. `dtype=torch.float32` or `TORCHNATIVE_KV_FLOAT16=0`
     keeps them as they are; `half.kept_type` has the whole rule."""
     from transformers.cache_utils import StaticCache, StaticLayer, StaticSlidingWindowLayer
 
@@ -203,6 +204,7 @@ def static_cache(config, max_cache_len, dtype=None):
     kind = _layer_class(config, dtype)
     cache.layers = [kind(room) if type(layer) in (StaticLayer, StaticSlidingWindowLayer) else layer for layer in cache.layers]
     cache.torchnative_most = limit
+    cache.torchnative_settles = dtype is None
     let_crop(cache)
     return cache
 
@@ -313,8 +315,12 @@ def _with_room(prepare, background=None, borrows=False):
             mask = kwargs.get("attention_mask")
             length = mask.shape[-1] if getattr(mask, "ndim", 0) == 2 else 0
             _make_room(cache, max(input_ids.shape[-1], length))
-            if background is not None and input_ids.shape[0] == 1 and (layers := background.layers_for(cache)):
-                _start(cache, layers)
+            if background is not None:
+                layers = background.layers_for(cache) if input_ids.shape[0] == 1 else None
+                compiled = bool(layers) and background.serves(cache)
+                settle(cache, compiled)
+                if compiled:
+                    _start(cache, layers)
             if (new := unread(input_ids, kwargs)) is not None:
                 kwargs["next_sequence_length"] = new
         inputs = prepare(input_ids, *args, **kwargs)
@@ -385,6 +391,11 @@ class BackgroundCompile:
         self._lock = threading.Lock()  # of the above
         self._done, self._stop = threading.Event(), threading.Event()
         self._new_thread()
+
+    def serves(self, cache):
+        """Whether there are graphs for such a cache now, or this thread is making them."""
+        kind = next((type(layer) for layer in cache.layers if is_static(layer)), None)
+        return self.engine.translator == threading.get_ident() or (self.ready and kind in self._made)
 
     def _new_thread(self):
         self._gate = self.engine.gate = _GiveWay()

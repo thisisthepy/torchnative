@@ -46,8 +46,11 @@ def half_layer():
     from transformers.cache_utils import StaticLayer
 
     class HalfStaticLayer(StaticLayer):
+        #: Whether it starts in float32, for calls that no graph is for (`settle`).
+        wide = False
+
         def lazy_initialization(self, key_states, value_states):
-            if key_states.dtype == torch.float32 and key_states.device.type == "cpu":
+            if not self.wide and key_states.dtype == torch.float32 and key_states.device.type == "cpu":
                 # Of no length: the sizes, the type and the device are all that is read.
                 key_states, value_states = key_states[:, :, :0].to(torch.float16), value_states[:, :, :0].to(torch.float16)
             super().lazy_initialization(key_states, value_states)
@@ -65,6 +68,32 @@ def half_layer():
             return keys.to(given), values.to(given)
 
     return HalfStaticLayer
+
+
+def settle(cache, compiled):
+    """Before a call on a cache of `static_cache` that nobody chose the type of: float16 if the call is `compiled`.
+
+    Without a graph a layer in float16 widens its whole room for each token. So a cache that is used before the
+    graphs are there starts in float32, and is turned once they are. Where two tokens are practically tied,
+    the one or the other may come out."""
+    import torch
+
+    if not getattr(cache, "torchnative_settles", False):
+        return
+    for layer in cache.layers:
+        if type(layer) is not half_layer():
+            continue
+        layer.wide = not compiled
+        if not compiled or not layer.is_initialized or layer.keys.dtype != torch.float32:
+            continue
+        held = torch.arange(int(layer.cumulative_length), device=layer.keys.device)
+        for name in ("keys", "values"):
+            old = getattr(layer, name)
+            new = torch.zeros(old.shape, dtype=torch.float16, device=old.device)
+            new.index_copy_(2, held, old[:, :, : len(held)].clamp(-MOST, MOST).to(torch.float16))
+            torch._dynamo.mark_static_address(new)
+            setattr(layer, name, new)
+            del old
 
 
 def is_static(layer):

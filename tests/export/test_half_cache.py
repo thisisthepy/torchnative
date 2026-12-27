@@ -138,6 +138,38 @@ def test_a_static_cache_of_transformers_ends_on_graphs():
         assert not said and len(list(graphs.iterdir())) == 2, said
 
 
+def test_a_cache_waits_in_float32_for_the_graphs():
+    """Uncompiled, a layer in float16 widens its whole room for each token. So the cache turns when the graphs are
+    there, in the middle of a session, and the answers are those of the plain model."""
+    model, second = _llama(0), torch.arange(5)[None] + 30
+    want_first = _ask(model, 9)
+    want = _ask(model, 9, past_key_values=(plain := StaticCache(config=model.config, max_cache_len=256))), plain
+    with _set(TORCHNATIVE_KV_FLOAT16="1"):
+        fast = C.in_background(model)
+        background = fast.torchnative_compile["background"]
+        with background.busy():  # the compile rests, so there are no graphs yet
+            cache, chosen = static_cache(model.config, 256), static_cache(model.config, 256, dtype=torch.float16)
+            first = _ask(fast, 9, past_key_values=cache)
+            assert torch.equal(first, want_first) and cache.layers[0].keys.dtype == torch.float32
+            _ask(fast, 9, past_key_values=chosen)
+            assert chosen.layers[0].keys.dtype == torch.float16, "a type that was asked for is not kept"
+            assert not background.ready
+        assert background.wait(300), background.error
+        held = cache.layers[0].keys[:, :, :int(cache.get_seq_length())].clone()
+        turn = torch.cat([first, second], 1)
+        ask = lambda model, cache: model.generate(  # noqa: E731
+            turn, attention_mask=torch.ones_like(turn), past_key_values=cache, max_new_tokens=6, do_sample=False, pad_token_id=0)
+        got, compiled = _ran(background, lambda: ask(fast, cache))
+        assert compiled and torch.equal(got, ask(model, want[1]))
+        assert cache.layers[0].keys.dtype == torch.float16
+        assert torch.equal(cache.layers[0].keys[:, :, :held.shape[2]], held.to(torch.float16))
+        # Several sequences have no graphs, so their cache stays as it is fast.
+        both, many = torch.arange(8).reshape(2, 4) + 3, static_cache(model.config, 64)
+        fast.generate(both, attention_mask=torch.ones_like(both), past_key_values=many, max_new_tokens=3, do_sample=False, pad_token_id=0)
+        assert many.layers[0].keys.dtype == torch.float32
+        background.stop()
+
+
 def test_an_unused_set_is_let_go_after_a_compile_too():
     model = _llama(0)
     with _set(TORCHNATIVE_KV_FLOAT16="1"):

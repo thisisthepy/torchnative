@@ -60,16 +60,27 @@ def _prompts():
 
 
 def test_answers_before_during_and_after_are_those_of_the_plain_model():
+    """With float32 throughout. A cache that turns to float16 when the graphs are there (#638) rounds from then on, so
+    before that an answer is the one of either type: they part in q4_0 here, at two tokens 0.000007 apart."""
+    for asked in ("0", "1"):
+        with _float16(asked):
+            _before_during_and_after(both=asked == "1")
+
+
+def _before_during_and_after(both):
     for fmt in (None, "q4_0"):
         plain = _model(fmt)
         prompts = _prompts()
         want = [_ask(plain, ids) for ids in prompts]
+        with _float16("0"):
+            also = [_ask(plain, ids) for ids in prompts] if both else want
         with _patience(2.0):
             fast = in_background(plain)
         background, engine = _state(fast)
         asked = 0
         while not background._done.is_set() or not asked:
-            assert torch.equal(_ask(fast, prompts[asked % 4]), want[asked % 4]), f"{fmt}: another answer during the compile"
+            answer = _ask(fast, prompts[asked % 4])
+            assert any(torch.equal(answer, x[asked % 4]) for x in (want, also)), f"{fmt}: another answer during the compile"
             asked += 1
         assert background.ready, background.error
         made, hits = engine.stats["translate"], engine.stats["hit"]
