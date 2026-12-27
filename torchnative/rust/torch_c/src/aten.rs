@@ -10498,6 +10498,32 @@ fn sdpa_flash_cpu(
         _ => None,
     };
 
+    let half = [&key, &value].iter().all(|t| t.tag() == TorchDType::Float16) && query.tag() == TorchDType::Float32;
+    let (key, value) = if half && crate::sdpa_decode::HalfCaches::allowed() {
+        let mask0 = attn_mask.as_ref().map(|mask| mask.tensor()).transpose()?;
+        let q0 = query.tensor()?;
+        let scale0 = scale.unwrap_or_else(|| 1.0 / (q0.dims().last().copied().unwrap_or(1).max(1) as f64).sqrt());
+        if dropout_p <= 0.0 && !crate::flash::reference_enabled() {
+            if let Some(attended) = crate::sdpa_decode::try_attend(q0, key.tensor()?, value.tensor()?, mask0, scale0, is_causal) {
+                let (out, logsumexp) = attended
+                    .and_then(|(out, logsumexp)| relay_flash_layout(out, logsumexp, q0))
+                    .map_err(|e| candle_err(OP, e))?;
+                let float = TorchDType::Float32;
+                let pair = [
+                    crate::tensor::promote(py, finish(py, out, float)?)?,
+                    crate::tensor::promote(py, finish(py, logsumexp, float)?)?,
+                ];
+                return Ok(PyTuple::new(py, pair)?.into_any().unbind());
+            }
+        }
+        // Another shape than the kernel takes: what the graph says, the whole caches widened.
+        let wide = |t: &PyTensorBase| -> PyResult<PyTensorBase> {
+            PyTensorBase::new(t.tensor()?.to_dtype(candle_core::DType::F32).map_err(|e| candle_err(OP, e))?)
+        };
+        (wide(&key)?, wide(&value)?)
+    } else {
+        (key, value)
+    };
     require_same_dtype(OP, &query, &key)?;
     let tag = require_same_dtype(OP, &query, &value)?;
     if !tag.is_floating_point() {
@@ -38815,15 +38841,34 @@ impl candle_core::InplaceOp1 for PutRow<'_> {
 
     fn cpu_fwd(&self, storage: &mut candle_core::CpuStorage, layout: &candle_core::Layout) -> candle_core::Result<()> {
         let (_, _, room, d) = layout.shape().dims4()?;
-        let candle_core::CpuStorage::F32(data) = storage else {
-            candle_core::bail!("the cache is not float32 host storage")
-        };
-        let heads = data[layout.start_offset()..].chunks_exact_mut(room * d);
-        for (head, row) in heads.zip(self.row.chunks_exact(d)) {
-            head[self.at * d..][..d].copy_from_slice(row);
+        let from = layout.start_offset();
+        let rows = self.row.chunks_exact(d);
+        let there = self.at * d..(self.at + 1) * d;
+        match storage {
+            candle_core::CpuStorage::F32(data) => {
+                let heads = data[from..].chunks_exact_mut(room * d);
+                heads.zip(rows).for_each(|(head, row)| head[there.clone()].copy_from_slice(row));
+            }
+            candle_core::CpuStorage::F16(data) => {
+                let heads = data[from..].chunks_exact_mut(room * d);
+                heads.zip(rows).for_each(|(head, row)| crate::reduced::narrow_f16_within(row, &mut head[there.clone()]));
+            }
+            _ => candle_core::bail!("the cache is neither float32 nor float16 host storage"),
         }
         Ok(())
     }
+}
+
+/// Rows for a `float16` cache, as `narrow_f16_within` makes them.
+fn narrowed_rows(rows: &Tensor) -> candle_core::Result<Tensor> {
+    let rows = rows.contiguous()?;
+    let (guard, layout) = rows.storage_and_layout();
+    let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) = (&*guard, layout.contiguous_offsets()) else {
+        candle_core::bail!("the rows are not float32 host storage")
+    };
+    let mut half = vec![half::f16::ZERO; to - from];
+    crate::reduced::narrow_f16_within(&data[from..to], &mut half);
+    Tensor::from_vec(half, rows.dims(), &candle_core::Device::Cpu)
 }
 
 /// A static cache's append (issue #536): `count` rows of each source go to
@@ -38834,6 +38879,8 @@ impl candle_core::InplaceOp1 for PutRow<'_> {
 /// written: every condition, `index_copy_`'s errors included, is checked first
 /// and the recorded operators raise what they raise. The caller counts the
 /// writes (`capture::note_write`).
+///
+/// The rows are `float32`. The caches may be `float16`, which takes them as `narrow_f16_within` says.
 pub(crate) fn kv_append_f32(
     length: &PyTensorBase,
     step: i64,
@@ -38853,8 +38900,8 @@ pub(crate) fn kv_append_f32(
     };
     let mut writes = Vec::with_capacity(2);
     for (cache, source) in pairs {
-        let Some(cache) = dense(cache, TorchDType::Float32) else {
-            return no("a cache or its source is not float32 on the host");
+        let Some(cache) = dense(cache, TorchDType::Float32).or_else(|| dense(cache, TorchDType::Float16)) else {
+            return no("a cache is neither float32 nor float16 on the host");
         };
         let c = cache.dims();
         if c.len() != 4 {
@@ -38863,7 +38910,7 @@ pub(crate) fn kv_append_f32(
         let source = match source {
             Rows::Of(source) => {
                 let Some(source) = dense(source, TorchDType::Float32) else {
-                    return no("a cache or its source is not float32 on the host");
+                    return no("a cache's source is not float32 on the host");
                 };
                 if source.dims() != [c[0], c[1], count, c[3]] {
                     return no("a source is not that many rows of its cache");
@@ -38881,6 +38928,9 @@ pub(crate) fn kv_append_f32(
             return no("a cache is not contiguous");
         }
         writes.push((cache, source));
+    }
+    if writes[0].0.dtype() != writes[1].0.dtype() {
+        return no("one cache is float32, the other float16");
     }
     let identity = crate::storage::storage_identity;
     let written = [identity(&len), identity(&writes[0].0), identity(&writes[1].0)];
@@ -38916,6 +38966,13 @@ pub(crate) fn kv_append_f32(
                 cache.inplace_op1(&PutRow { row, at: at as usize }).map_err(|e| candle_err(OP, e))?;
                 continue;
             }
+        };
+        let narrowed;
+        let source = if cache.dtype() == candle_core::DType::F16 {
+            narrowed = narrowed_rows(source).map_err(|e| candle_err(OP, e))?;
+            &narrowed
+        } else {
+            source
         };
         let (guard, layout) = source.storage_and_layout();
         let candle_core::Storage::Cpu(storage) = &*guard else {

@@ -220,6 +220,30 @@ impl Drop for NarrowMasks {
     }
 }
 
+thread_local! {
+    static HALF_CACHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, a `float32` query may come with keys and values in `float16`. Only a replay holds it,
+/// for a graph that widens its caches; a program's own mix of types stays the error it is upstream.
+pub(crate) struct HalfCaches(bool);
+
+impl HalfCaches {
+    pub(crate) fn allow() -> Self {
+        HalfCaches(HALF_CACHES.with(|c| c.replace(true)))
+    }
+
+    pub(crate) fn allowed() -> bool {
+        HALF_CACHES.with(|c| c.get())
+    }
+}
+
+impl Drop for HalfCaches {
+    fn drop(&mut self) {
+        HALF_CACHES.with(|c| c.set(self.0));
+    }
+}
+
 /// `where(keep, 0.0, -inf)` as `float32`, up to the last column any row keeps:
 /// a static cache's mask is as wide as the cache has room, and all but the
 /// filled part is `-inf` in every row. `None` for a condition that is not a
