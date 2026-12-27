@@ -451,6 +451,40 @@ def test_a_new_graph_can_be_run_first_by_two_threads_at_once():
     assert not wrong, f"{len(wrong)} first runs failed, such as {wrong[0]}"
 
 
+def test_threads_that_record_one_graph_at_many_sizes_get_their_own_answers(kept=3):
+    """The records of a graph and what is worked out from them are shared, also while one is being added."""
+    import torchnative.compile as compiled
+
+    wrong, interval, most = [], sys.getswitchinterval(), compiled._REPLAY_BLENDED
+    compiled._REPLAY_BLENDED = kept  # the table is full at once, and each thread drops from it
+    sys.setswitchinterval(1e-5)
+    try:
+        for _ in range(60):
+            graph = type("G", (), {"forward": staticmethod(lambda x, n, m: (x * n + m,))})
+            run, all_there = compiled._replay_backend(graph, None), threading.Barrier(4)
+
+            def ask(k):
+                all_there.wait()
+                for i in range(60):
+                    n, m = 2 + (i * 7 + k * 5) % 23, 3 + i * (k + 3) % 19
+                    try:
+                        out = run(torch.ones(1, 4), n, m)[0].tolist()
+                        if out != [[float(n + m)] * 4]:
+                            wrong.append((n, m, out))
+                    except Exception as error:  # noqa: BLE001 (any error is the finding)
+                        wrong.append(repr(error))
+
+            threads = [threading.Thread(target=ask, args=(k,)) for k in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+        compiled._REPLAY_BLENDED = most
+    assert not wrong, f"{len(wrong)} calls failed, such as {wrong[0]}"
+
+
 def test_stopping_frees_the_weights():
     plain = _model()
     weight = weakref.ref(plain.model.layers[0].mlp.up_proj)

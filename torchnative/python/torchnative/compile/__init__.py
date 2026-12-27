@@ -522,9 +522,9 @@ def _replay_backend(gm, example_inputs, state=None):
         got, record = mix(low, high, x, vals[x])
         return record if got == vals else None
 
-    def from_blend(key):
-        """A record at `key` made from the blend, or None when `key` is not in it."""
-        where, blend = state["blend"]
+    def from_blend(key, found):
+        """A record at `key` made from the blend `found`, or None when `key` is not in it."""
+        where, blend = found
         if tuple(i for i, _ in key) != where:
             return None
         try:
@@ -569,8 +569,8 @@ def _replay_backend(gm, example_inputs, state=None):
         if state["blend_refused"] is not None or not key:
             return
         where, vals = tuple(i for i, _ in key), tuple(v for _, v in key)
-        # All at once, and this record by its key: another thread may be adding one.
-        others = [(tuple(v for _, v in k), r) for k, r in tuple(state["records"].items())
+        # A copy, which is made at once, and this record by its key: another thread may be adding one.
+        others = [(tuple(v for _, v in k), r) for k, r in state["records"].copy().items()
                   if k != key and tuple(i for i, _ in k) == where]
         found = next(shapes_of_blends(others[:8], vals), None)
         if found is None:
@@ -597,11 +597,11 @@ def _replay_backend(gm, example_inputs, state=None):
 
     def held_for(key):
         """The record for a combination of integers: made at it, or from the blend. None without either."""
-        held = state["records"].get(key)
-        if held is None and state["blend"] is not None:
+        held, blend = state["records"].get(key), state["blend"]
+        if held is None and blend is not None:
             held = state["blended"].get(key)
             if held is None:
-                held = from_blend(key)
+                held = from_blend(key, blend)
                 if held is not None:
                     if len(state["blended"]) >= _REPLAY_BLENDED:
                         _drop_oldest(state["blended"])
