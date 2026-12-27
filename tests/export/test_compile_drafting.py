@@ -158,18 +158,44 @@ def test_a_drafter_that_reads_the_models_keys():
     assert seen and all(seen), "the drafter saw a key of a token that was not accepted"
 
 
+def test_a_prompt_is_read_before_the_rows_a_drafter_needs():
+    """Gemma 4's last layers borrow their keys and values and are needed for the last rows of a prompt only.
+    With a drafter those rows are a call of their own, so transformers (5.23, not 5.15) can leave the others
+    out of these layers. A drafter that wants all hidden states gets one call as before."""
+    pair = _gemma()
+    if pair is None:
+        return
+    model, drafter = pair
+    slices = hasattr(type(model.model), "_maybe_slice_kv_shared_inputs")
+    fast = in_background(model, assistant_model=drafter)
+    fast.torchnative_compile["background"].stop()  # every call runs the layers' own code
+    fast.torchnative_compile["background"]._thread.join(120)
+    rows = []
+    for layer in fast.model.layers:
+        layer.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[1]))
+    ids, want = _ids(40), _ask(model, _ids(40))
+    for kw, last in ((dict(assistant_model=_drafting(drafter, 3)), 1), (dict(assistant_model=_drafting(_llama(1, layers=1), 3)), 4)):
+        rows.clear()
+        cache = static_cache(model.config, 512)
+        assert torch.equal(_ask(fast, ids, past_key_values=cache, **kw), want), "other tokens"
+        # The first call of the second one has three drafted tokens behind the prompt already.
+        assert rows[:12] == [39] * 4 + [1 if slices else 39] * 2 + [last] * 6, rows[:12]
+
+
 def test_each_graph_is_compiled_once():
     """Plain calls take three graphs (`test_background_compile`), and a drafter four: a prompt, a prompt that
     goes on in a cache, one token, and the tokens of a check. It was up to eleven, and a call that Dynamo
-    could not take whole (#611). The masks of Gemma 4 are one for each kind of layer."""
+    could not take whole (#611). With Gemma 4 the drafter's prompt is a plain one (`_prompt_first`): three.
+    Its masks are one for each kind of layer."""
     pair = _gemma()
     model, drafter = pair if pair else (_llama(0), _llama(1, layers=1))
+    graphs = 6 if pair else 7
     fast, engine = _compiled(model, _drafting(drafter, 3))
-    assert engine.stats["translate"] == 7 and engine.stats["resume_wrapped"] == 0, engine.stats
+    assert engine.stats["translate"] == graphs and engine.stats["resume_wrapped"] == 0, engine.stats
     assert not engine.dynamic_refusals and engine.stats.get("missed", 0) == 0, engine.stats
     want = _ask(model, _ids())
     assert torch.equal(_ask(fast, _ids(), assistant_model=_drafting(drafter, 3), past_key_values=static_cache(model.config, 512)), want)
-    assert engine.stats["translate"] == 7 and engine.stats.get("missed", 0) == 0, engine.stats
+    assert engine.stats["translate"] == graphs and engine.stats.get("missed", 0) == 0, engine.stats
     fast.torchnative_compile["background"].stop()
 
 
