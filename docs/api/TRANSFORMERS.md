@@ -200,6 +200,10 @@ split whose greedy tokens equal the all-cpu run (skipped without mps).
 
 ### 8.1 MoE expert tiers (issue #531, stage 2)
 
+**Not on MPS yet (issue #685).** A small Mixtral and a small Qwen3-MoE do not generate there: the router's `topk`, and `one_hot`
+after it, have no GPU kernel here and are refused, with tiers or without. What this section
+says about MPS was measured on upstream's torch only. The CPU, with the disk tier, works.
+
     model = AutoModelForCausalLM.from_pretrained(path, device_map="auto", hot_experts=4)
     model = AutoModelForCausalLM.from_pretrained(
         path, device_map={"": "cpu", "model.layers": "mps"},
@@ -259,6 +263,6 @@ Verified in `tests/models/test_expert_tiers.py` with a random-weight Qwen3-MoE
 built from a config (8 experts, top-2): explicit map on cpu bit-equal logits and
 tokens (CI), a wrong slot changes the logits, overlap tokens, the policies, the
 auto budget, the refusals, calibration counts, and hot-mps / cold-cpu tokens equal
-the reference (skipped without mps). The disk tier is checked on the same checkpoint
+the reference (skipped while #685 is open). The disk tier is checked on the same checkpoint
 with an LRU of 1, 2 and 24 experts: bit-equal logits, equal greedy tokens, evictions
 and loads counted, LRU order, both checkpoint layouts, and the refusals.

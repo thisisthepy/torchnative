@@ -12789,8 +12789,7 @@ def scatter__src_cases(torch_module, c_module, torch_call) -> list[Case]:
 # bool, and neither dtype promotes.
 
 
-def masked_scatter_cases(torch_module, c_module, torch_call) -> list[Case]:
-    op = "aten.masked_scatter.default"
+def masked_scatter_cases(torch_module, c_module, torch_call, op="aten.masked_scatter.default") -> list[Case]:
     cases: list[Case] = []
 
     def case(name, self_arg, mask_flat, mask_shape, src_arg, note, expect="match"):
@@ -12940,6 +12939,59 @@ def masked_scatter_cases(torch_module, c_module, torch_call) -> list[Case]:
                                                   source=src_c),
         )
     )
+    return cases
+
+
+def masked_scatter__cases(torch_module, c_module, torch_call) -> list[Case]:
+    """The in-place twin: the same matrix, except that a receiver cannot grow, and writes through a view."""
+    op = "aten.masked_scatter_.default"
+    cases = masked_scatter_cases(torch_module, c_module, torch_call, op)
+    grows = [c for c in cases if "broadcasts UP" in c.name]
+    assert len(grows) == 1
+    cases.remove(grows[0])
+    # The case list shares three tensors among its last cases, which an in-place call would change.
+    cases = [c for c in cases if "all by keyword" not in c.name]
+
+    def add(name, build, note, after=lambda given, got: got, expect="match", **by_name):
+        def run(side):
+            call = torch_call if side == 0 else (lambda *a, **k: c_module._aten_dispatch(op, *a, **k))
+            given, args = build(side)
+            got = call(**dict(zip(("self", "mask", "source"), args))) if by_name else call(*args)
+            return after(given, got)
+
+        cases.append(Case(name=name, op=op, run_torch=lambda: run(0), run_c=lambda: run(1), expect=expect, note=note))
+
+    def make(side, self_arg, mask_flat, mask_shape, source):
+        return (_pair(torch_module, c_module, *self_arg)[side],
+                _scatter_value_bool_pair(torch_module, c_module, mask_flat, mask_shape)[side],
+                _pair(torch_module, c_module, source, (len(source),), self_arg[2])[side])
+
+    def plain(side):
+        args = make(side, ([float(v) for v in range(6)], (2, 3), "float32"), [1, 0, 0, 0, 1, 1], (2, 3), [7.0, 8.0, 9.0])
+        return args[0], args
+
+    def through_t(side):
+        base, mask, source = make(side, ([0.0] * 6, (2, 3), "float32"), [1, 0, 1], (3, 1), [1.0, 2.0, 3.0, 4.0])
+        view = base.t() if side == 0 else c_module._aten_dispatch("aten.t.default", base)
+        return base, (view, mask, source)
+
+    def grown(side):
+        args = make(side, ([0.0] * 3, (3,), "float32"), [1] * 6, (2, 3), [float(v) for v in range(6)])
+        return args[0], args
+
+    def expanded(side):
+        base, mask, source = make(side, ([0.0] * 3, (1, 3), "float32"), [1] * 6, (2, 3), [float(v) for v in range(6)])
+        wide = base.expand(2, 3) if side == 0 else c_module._aten_dispatch("aten.expand.default", base, [2, 3])
+        return base, (wide, mask, source)
+
+    add("masked_scatter_(float32) [reads the receiver]", plain, "the receiver holds the result", lambda given, got: given)
+    add("masked_scatter_(self=/mask=/source= all by keyword)", plain, "by name", by_name=True)
+    add("base after x.t().masked_scatter_(mask (3,1), source) [reads the BASE]", through_t,
+        "the write goes through the view's layout", lambda given, got: given)
+    add("masked_scatter_(float32, a mask larger than the receiver rejected on both sides)", grown,
+        "torch refuses to expand the mask to self", expect="both_error")
+    add("masked_scatter_(float32, an expanded receiver rejected on both sides)", expanded,
+        "torch: 'more than one element of the written-to tensor refers to a single memory location'", expect="both_error")
     return cases
 
 
@@ -20864,6 +20916,44 @@ def floor_divide_scalar_cases(torch_module, c_module, torch_call) -> list[Case]:
             separating=(0.3, 0.7, 1.3, 0.1),
         )
     )
+    return cases
+
+
+def bincount_cases(torch_module, c_module, torch_call) -> list[Case]:
+    op = "aten.bincount.default"
+    cases: list[Case] = []
+
+    def add(name, values, shape, dtype, weights=None, minlength=0, expect=None, note=""):
+        a_t, a_c = pair_from_flat(torch_module, c_module, values, shape, dtype)
+        w_t, w_c = (None, None) if weights is None else pair_from_flat(
+            torch_module, c_module, weights[0], (len(weights[0]),), weights[1])
+        extra = {} if expect is None else {"expect": expect}
+        cases.append(Case(
+            name=f"bincount({name})", op=op,
+            run_torch=lambda: torch_call(a_t, w_t, minlength),
+            run_c=lambda: c_module._aten_dispatch(op, a_c, w_c, minlength),
+            note=note, **extra))
+
+    for dtype in ("int64", "int32", "uint8"):
+        add(f"dtype={dtype}", [1, 1, 3], (3,), dtype)
+    add("minlength above the largest", [1, 1, 3], (3,), "int64", minlength=6)
+    add("minlength below the largest", [1, 1, 3], (3,), "int64", minlength=2)
+    add("empty", [], (0,), "int64")
+    add("empty, minlength", [], (0,), "int64", minlength=3)
+    add("float32 weights", [1, 1, 3, 1], (4,), "int64", ([0.1, 0.2, 1.0, 0.7], "float32"),
+        note="summed in float32")
+    add("float64 weights", [1, 1, 3], (3,), "int64", ([0.1, 0.2, 1.0], "float64"))
+    add("int64 weights", [1, 1, 3], (3,), "int64", ([1, 2, 3], "int64"), note="answers float64")
+    add("negative [refused]", [-1, 2], (2,), "int64", expect="both_error")
+    add("2-d [refused]", [1, 2], (1, 2), "int64", expect="both_error")
+    add("float input [refused]", [1.0, 2.0], (2,), "float32", expect="both_error")
+    add("negative minlength [refused]", [1, 2], (2,), "int64", minlength=-1, expect="both_error")
+    add("weights of another length [refused]", [1, 2], (2,), "int64", ([1.0], "float32"), expect="both_error")
+    kw_t, kw_c = pair_from_flat(torch_module, c_module, [1, 1, 3], (3,), "int64")
+    cases.append(Case(
+        name="bincount(self=/weights=/minlength= all by keyword)", op=op,
+        run_torch=lambda: torch_call(self=kw_t, weights=None, minlength=5),
+        run_c=lambda: c_module._aten_dispatch(op, self=kw_c, weights=None, minlength=5)))
     return cases
 
 
@@ -32095,6 +32185,7 @@ CASE_BUILDERS: dict[str, Callable[[Any, Any, Callable], list[Case]]] = {
     "aten.scatter_.src": scatter__src_cases,
     "aten.scatter_.value": scatter__value_cases,
     "aten.masked_scatter.default": masked_scatter_cases,
+    "aten.masked_scatter_.default": masked_scatter__cases,
     "aten.bucketize.Tensor": bucketize_tensor_cases,
     "aten.bucketize.Scalar": bucketize_scalar_cases,
     "aten.prod.default": prod_default_cases,
@@ -32171,6 +32262,7 @@ CASE_BUILDERS: dict[str, Callable[[Any, Any, Callable], list[Case]]] = {
     "aten.ge.Tensor": ge_tensor_cases,
     "aten.floor_divide.default": floor_divide_cases,
     "aten.floor_divide.Scalar": floor_divide_scalar_cases,
+    "aten.bincount.default": bincount_cases,
     "aten.histc.default": histc_cases,
     "aten.clamp_.default": clamp__default_cases,
     # docs/architectures/ARCH20.md -- the seven blocked architectures, and the in-place

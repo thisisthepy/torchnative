@@ -723,7 +723,7 @@ fn shim_same_device(left: PyDevice, right: PyDevice) -> bool {
 /// third category. It would create a state `_metal_counters()` cannot tell
 /// from a real fallback -- the instrument §7.14 was built on -- and
 /// `MPS_READBACK_BUT_ALLOWED` is deliberately two names for that reason.
-pub const MPS_HOST_READBACK_OPS: [&str; 91] = [
+pub const MPS_HOST_READBACK_OPS: [&str; 93] = [
     // **Ten left on 2026-10-03 by being rewritten onto the device** (issue
     // #29, greedy `generate` on mps): `argmax.default`, `max.default`,
     // `min.default`, `max.dim`, `min.dim` (through `first_extremum_index`,
@@ -756,6 +756,7 @@ pub const MPS_HOST_READBACK_OPS: [&str; 91] = [
     // §7.16: argsort_stable -> argsort_core -> order_along -> read_flat
     "aten.argsort.stable",
     "aten.avg_pool2d.default",
+    "aten.bincount.default",
     "aten.bitwise_and.Scalar",
     "aten.bitwise_or.Scalar",
     "aten.bitwise_xor.Scalar",
@@ -801,6 +802,8 @@ pub const MPS_HOST_READBACK_OPS: [&str; 91] = [
     "aten.log2_.default",
     "aten.lstm.input",
     "aten.masked_scatter.default",
+    // masked_scatter_inplace -> masked_scatter_default -> read_flat
+    "aten.masked_scatter_.default",
     "aten.masked_select.default",
     "aten.max.other",
     "aten.max_pool1d.default",

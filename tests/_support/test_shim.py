@@ -10903,6 +10903,7 @@ _EXPECTED_MUTABLE = (
     "aten.log_.default",
     "aten.logical_not_.default",
     "aten.masked_fill_.Scalar",
+    "aten.masked_scatter_.default",
     "aten.mul_.Scalar",
     "aten.mul_.Tensor",
     "aten.neg_.default",
@@ -11541,7 +11542,9 @@ def test_schema_text_survives_the_round_trip_through_the_transcribed_tables():
     # is); both declared in the yaml. 407 measured on the shim with them.
     # 409 with `__rshift__.Scalar` and `.Tensor` (#596), +2, in `methods.json`
     # only; both declared in the yaml. 409 measured on the shim with them.
-    assert len(keys) == 409, len(keys)
+    # 410 with `bincount` (#683), +1, in both tables; declared in the yaml.
+    # 411 with `masked_scatter_`, +1, in `methods.json` only; declared in the yaml.
+    assert len(keys) == 411, len(keys)
     from_tables = sorted(
         k for k in keys
         if report["table"][f"{k[0]}|{k[1]}"]["from"] == "tables"
@@ -29933,6 +29936,8 @@ out["clip_member"] = torch.tensor([-2.0, 0.0, 5.0]).clip(min=0.0).tolist()
 out["cumprod_fn"] = torch.cumprod(torch.tensor([1.0, 2.0, 3.0, 4.0]), 0).tolist()
 out["cumprod_member"] = torch.tensor([[1, 2, 3], [4, 5, 6]]).cumprod(1).tolist()
 out["cumprod_int_dtype"] = str(torch.cumprod(torch.tensor([1, 2, 3]), 0).dtype)
+out["bincount_fn"] = torch.bincount(torch.tensor([1, 1, 3]), minlength=6).tolist()
+out["bincount_member"] = torch.tensor([1, 1, 3]).bincount(torch.tensor([0.5, 1.0, 2.0])).tolist()
 print(json.dumps(out))
 """
 
@@ -30012,6 +30017,9 @@ def test_the_voice_round_spellings_reach_their_kernels_and_match_upstream():
     eq("cumprod_fn", [1.0, 2.0, 6.0, 24.0])
     eq("cumprod_member", [[1, 2, 6], [4, 20, 120]])
     eq("cumprod_int_dtype", "torch.int64")
+
+    eq("bincount_fn", [0, 2, 0, 1, 0, 0])
+    eq("bincount_member", [0.0, 1.5, 0.0, 2.0])
 
 
 if __name__ == "__main__":

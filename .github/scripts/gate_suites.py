@@ -337,6 +337,7 @@ SUITES = {
     "ops/test_equal_allclose.py": BOTH,
     "ops/test_fft.py": BOTH,
     "ops/test_glu.py": BOTH,
+    "ops/test_index_by_list.py": BOTH,
     "ops/test_indexsel.py": BOTH,
     "ops/test_last7.py": BOTH,
     "ops/test_metaemb.py": BOTH,
@@ -469,9 +470,7 @@ def check(on_disk):
 
 
 #: Suites that run on upstream's torch although they mean torchnative's, each with the issue that ends it.
-UPSTREAM_TORCH = {
-    "models/test_expert_tiers.py": "three of its tests fail on torchnative's torch: #683",
-}
+UPSTREAM_TORCH = {}
 
 _IMPORTS_TORCH = re.compile(r"^\s*(?:import|from) (?:torch|transformers)\b", re.M)
 _ONTO_THE_PATH = re.compile(r"sys\.path\b")

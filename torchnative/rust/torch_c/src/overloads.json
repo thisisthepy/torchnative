@@ -573,6 +573,9 @@
   "detach_": [
     "aten::detach_(Tensor(a!) self) -> Tensor(a!)"
   ],
+  "bincount": [
+    "aten::bincount(Tensor self, Tensor? weights=None, SymInt minlength=0) -> Tensor"
+  ],
   "histc": [
     "aten::histc.out(Tensor self, int bins=100, Scalar min=0, Scalar max=0, *, Tensor(a!) out) -> Tensor(a!)",
     "aten::histc(Tensor self, int bins=100, Scalar min=0, Scalar max=0) -> Tensor"

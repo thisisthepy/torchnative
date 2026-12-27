@@ -5519,6 +5519,7 @@ const NOT_DIFFERENTIABLE: &[&str] = &[
     "aten.lift_fresh.default",
     "aten.view.dtype",
     "aten.histc.default",
+    "aten.bincount.default",
     "aten.multinomial.default",
     "aten.randperm.default",
 ];

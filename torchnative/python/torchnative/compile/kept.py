@@ -542,7 +542,7 @@ class KeptGraph:
         self.inside = self.modules[1:]  # the model's own hooks run around its forward, and with it
         if self.process[0] or self.process[1] or self.process[3]:
             raise NotKept("hooks on all modules, or attention functions of the user's own")
-        self.known = collections.OrderedDict()  # the sizes of a call -> its record, or why there is none
+        self.known = {}  # the sizes of a call -> its record, or why there is none
 
     def fits(self, loc):
         """The inputs and the record for a call, or None when this graph is not for it."""
@@ -554,7 +554,7 @@ class KeptGraph:
         import torch
         from transformers.cache_utils import StaticCache
 
-        from . import _REPLAY_BLENDED
+        from . import _REPLAY_BLENDED, _drop_oldest
 
         kwargs = loc["kwargs"]
         cache = kwargs.get(cache_name(kwargs))
@@ -603,13 +603,13 @@ class KeptGraph:
             args = self._inputs(loc, getattr(cache, "layers", ()))
             sizes = (*[a for a in args if type(a) is int], *[layer.max_cache_len for layer in _holding(cache)],
                      *[t.shape for t in tensors])
-            if sizes not in self.known:
+            held = self.known.get(sizes)
+            if held is None:
                 if len(self.known) >= _REPLAY_BLENDED:
-                    self.known.popitem(last=False)
-                self.known[sizes] = self._record(args) if all(holds(loc) for holds in self.sized) else "a condition on sizes"
+                    _drop_oldest(self.known)
+                held = self.known[sizes] = self._record(args) if all(holds(loc) for holds in self.sized) else "a condition on sizes"
         except (AttributeError, KeyError, IndexError, TypeError) as error:  # a place this call has not
             return f"{type(error).__name__}: {error}"
-        held = self.known[sizes]
         return held if type(held) is str else (args, held)
 
     def _inputs(self, loc, layers):

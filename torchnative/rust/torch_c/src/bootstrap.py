@@ -7600,16 +7600,36 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
     def _is_sequence_index(item):
         return isinstance(item, (list, tuple))
 
-    def _lift_sequence_index(item):
+    def _lift_sequence_index(item, owner, axis=None):
         """The `lift_fresh(_tensor_new_from_data(...))` pair upstream emits.
 
         Deliberately the same two steps `torch.tensor` takes (`_tensor_factory`
         above), because upstream's list index and upstream's `torch.tensor` are
         the same C++ path (`internal_new_from_data`) and produce the same
-        single aten record."""
-        return dispatch(
-            "aten.lift_fresh.default", module._tensor_new_from_data(item, None, None)
-        )
+        single aten record.
+
+        Two things differ from `torch.tensor` (measured, issue #683). What is
+        not bool is int64: `x[[]]` picks nothing and `x[[1.7]]` is `x[[1]]`.
+        And the index is made on the device of `owner`, the tensor it is for.
+        There a list of bools along `axis` becomes the positions it means,
+        because an accelerator takes no mask as an index here."""
+        lifted = module._tensor_new_from_data(item, None, None)
+        mask = lifted.dtype == module.bool
+        device = owner.device
+        away = device.type in ("mps", "cuda")
+        if mask and away and axis is not None and lifted.dim() == 1:
+            shape = tuple(owner.shape)
+            if axis >= len(shape) or shape[axis] != len(item):
+                raise IndexError(
+                    f"The shape of the mask [{len(item)}] at index 0 does not match the "
+                    f"shape of the indexed tensor {list(shape)} at index {axis}"
+                )
+            item, mask = [i for i, on in enumerate(item) if on], False
+        if away or not (mask or lifted.dtype == module.int64):
+            lifted = module._tensor_new_from_data(
+                item, module.bool if mask else module.int64, device if away else None
+            )
+        return dispatch("aten.lift_fresh.default", lifted)
 
     def _index_tuple(index):
         """`treatSequenceAsTuple`, transcribed from
@@ -7716,7 +7736,9 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                 dim += 1
             elif _is_sequence_index(item) or isinstance(item, tensorbase):
                 tensor = (
-                    _lift_sequence_index(item) if _is_sequence_index(item) else item
+                    _lift_sequence_index(item, result, dim)
+                    if _is_sequence_index(item)
+                    else item
                 )
                 is_mask = tensor.dtype in (module.bool, module.uint8)
                 if tensor.dim() == 0:
@@ -7790,10 +7812,10 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                     result = dispatch("aten.unsqueeze.default", result, dim)
                 dim += 1
             indices = [
-                _lift_sequence_index(item)
+                _lift_sequence_index(item, result, at)
                 if _is_sequence_index(item)
                 else (item if isinstance(item, tensorbase) else None)
-                for item in index
+                for at, item in enumerate(index)
             ]
             return dispatch("aten.index.Tensor", result, indices)
 
@@ -7986,7 +8008,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
             dispatch(
                 "aten.index_put_.default",
                 self,
-                [None] * axis + [_lift_sequence_index(positions)],
+                [None] * axis + [_lift_sequence_index(positions, self)],
                 source,
                 False,
             )
@@ -8011,10 +8033,10 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                     "does not reproduce that composition yet"
                 )
             indices = [
-                _lift_sequence_index(item)
+                _lift_sequence_index(item, self, at)
                 if _is_sequence_index(item)
                 else (item if isinstance(item, tensorbase) else None)
-                for item in index
+                for at, item in enumerate(index)
             ]
             # Issue #99: a bool mask the receiver's shape with a scalar value
             # writes exactly what `masked_fill_` writes. `index_put_` reads

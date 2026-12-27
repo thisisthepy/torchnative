@@ -426,6 +426,14 @@ def _places(gm):
     return found
 
 
+def _drop_oldest(table):
+    """Make room in a table that threads share: another may drop the same entry, or change the table meanwhile."""
+    try:
+        table.pop(next(iter(table)), None)
+    except (RuntimeError, StopIteration):
+        pass
+
+
 def _replay_backend(gm, example_inputs, state=None):
     """Run the captured graph from Rust, with no Python between its operators.
 
@@ -464,7 +472,13 @@ def _replay_backend(gm, example_inputs, state=None):
     result is of use then, which finds the record for a combination of integers.
     """
     import torch
+    from torch.fx._lazy_graph_module import _LazyGraphModule
 
+    # torch.fx writes a graph's code at its first run, and two threads that do so together
+    # mix up its names: an error, or a wrong value. With `in_background` the first
+    # run can be the compiling thread's and a caller's at once. So it is written here, before
+    # Dynamo hands the graph out.
+    _LazyGraphModule.force_recompile(gm)
     C = torch._C
     places = _places(gm)
     # One record per combination of integer graph inputs: `()` for a graph whose
@@ -498,19 +512,19 @@ def _replay_backend(gm, example_inputs, state=None):
         if y is None:
             low, high = corners
         else:
-            edges = state["edges"].get(vals[y])
-            if edges is None:
+            of, edges = state["edges"].get(vals[y], (None, None))
+            if of is not blend:  # another thread may try another blend at the same time
                 edges = mix(corners[0], corners[2], y, vals[y]), mix(corners[1], corners[3], y, vals[y])
                 if len(state["edges"]) >= 4:
-                    state["edges"].pop(next(iter(state["edges"])))
-                state["edges"][vals[y]] = edges
+                    _drop_oldest(state["edges"])
+                state["edges"][vals[y]] = blend, edges
             low, high = edges
         got, record = mix(low, high, x, vals[x])
         return record if got == vals else None
 
-    def from_blend(key):
-        """A record at `key` made from the blend, or None when `key` is not in it."""
-        where, blend = state["blend"]
+    def from_blend(key, found):
+        """A record at `key` made from the blend `found`, or None when `key` is not in it."""
+        where, blend = found
         if tuple(i for i, _ in key) != where:
             return None
         try:
@@ -555,12 +569,14 @@ def _replay_backend(gm, example_inputs, state=None):
         if state["blend_refused"] is not None or not key:
             return
         where, vals = tuple(i for i, _ in key), tuple(v for _, v in key)
-        same = [(tuple(v for _, v in k), r) for k, r in state["records"].items() if tuple(i for i, _ in k) == where]
-        found = next(shapes_of_blends(same[:-1][:8], vals), None)
+        # A copy, which is made at once, and this record by its key: another thread may be adding one.
+        others = [(tuple(v for _, v in k), r) for k, r in state["records"].copy().items()
+                  if k != key and tuple(i for i, _ in k) == where]
+        found = next(shapes_of_blends(others[:8], vals), None)
         if found is None:
             return
         state["edges"].clear()
-        trace, many, numbers, _ = parts(same[-1][1])
+        trace, many, numbers, _ = parts(state["records"][key])
         try:
             made = parts(between(found, vals))
             why = trace.agrees(made[0])
@@ -581,14 +597,14 @@ def _replay_backend(gm, example_inputs, state=None):
 
     def held_for(key):
         """The record for a combination of integers: made at it, or from the blend. None without either."""
-        held = state["records"].get(key)
-        if held is None and state["blend"] is not None:
+        held, blend = state["records"].get(key), state["blend"]
+        if held is None and blend is not None:
             held = state["blended"].get(key)
             if held is None:
-                held = from_blend(key)
+                held = from_blend(key, blend)
                 if held is not None:
                     if len(state["blended"]) >= _REPLAY_BLENDED:
-                        state["blended"].pop(next(iter(state["blended"])))
+                        _drop_oldest(state["blended"])
                     state["blended"][key] = held
                     _REPLAY_STATS["blended"] += 1
         return held
