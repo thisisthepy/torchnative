@@ -571,6 +571,8 @@ class BackgroundCompile:
             # and not in the first answer: for Gemma 4 E4B its first step took four times as long.
             with torch.no_grad():
                 self._converse(torch, *_PROMPTS[0], 1)
+            if not self.engine.kept.met:
+                raise kept.NotKept("none of them takes a prompt")
         except Exception as error:
             if self.engine.kept is not None:
                 self.engine.kept.sets.pop(self._making, None)
