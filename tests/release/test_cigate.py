@@ -97,6 +97,19 @@ def test_a_new_suite_in_neither_list_is_refused_by_name():
     assert any("_support/test_shim.py" in p for p in problems), problems
 
 
+def test_a_suite_that_would_import_upstreams_torch_is_refused():
+    gs = _gs()
+    assert gs.wrong_torch() == [], "\n".join(gs.wrong_torch())
+    known = next(iter(gs.UPSTREAM_TORCH), None)
+    with tempfile.TemporaryDirectory() as folder:
+        folder = pathlib.Path(folder)
+        (folder / "test_blind.py").write_text("import _skip\nimport torch\n")
+        (folder / "test_sees.py").write_text("sys.path.insert(0, str(ROOT / 'torchnative' / 'python'))\nimport torch\n")
+        problems = gs.wrong_torch(folder)
+    assert any("test_blind.py" in p for p in problems) and not any("test_sees.py" in p for p in problems), problems
+    assert known is None or any(known in p and "remove" in p for p in problems), problems
+
+
 def test_every_suite_kept_off_a_runner_says_why():
     gs = _gs()
     for name, runners in gs.SUITES.items():

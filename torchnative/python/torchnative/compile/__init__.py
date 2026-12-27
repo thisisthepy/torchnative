@@ -1390,7 +1390,7 @@ def _device_leaf_forward(forward, *, unit):
 
 def _caller_chose_a_cache(model, kwargs):
     """Did this `generate` call pick its own KV cache (or no cache)?"""
-    if kwargs.get("past_key_values") is not None or kwargs.get("cache_params") is not None:
+    if kwargs.get(_drafting.cache_name(kwargs)) is not None or kwargs.get("cache_params") is not None:
         return True
     if "cache_implementation" in kwargs or kwargs.get("use_cache") is False:
         return True
@@ -1408,8 +1408,8 @@ def _generate_with_drafts(model, gen, args, kwargs):
     """`generate` that checks drafted tokens (#623), on a static cache unless the caller chose another."""
     if not _caller_chose_a_cache(model, kwargs):
         config = model.config.get_text_config(decoder=True)
-        kwargs["past_key_values"] = static_cache(config, config.max_position_embeddings)  # grows with the tokens
-    cache = kwargs.get("past_key_values")
+        kwargs[_drafting.cache_argument()] = static_cache(config, config.max_position_embeddings)  # grows with the tokens
+    cache = kwargs.get(_drafting.cache_name(kwargs))
     if cache is None or not _drafting.let_crop(cache):
         return gen(*args, **kwargs)
     background = model.torchnative_compile.get("background") if hasattr(model, "torchnative_compile") else None
@@ -1441,7 +1441,7 @@ def _install_static_cache_default(model):
     `StaticCache`, preallocated and written at `cache_position`, set up here so user
     code is unchanged. A `DynamicCache` grows by one position per decode step, which is
     a new shape (and a recompile) per step; a preallocated cache keeps decode shapes
-    fixed. A call that picks its own cache (`past_key_values`, `cache_implementation`,
+    fixed. A call that picks its own cache (`cache` or `past_key_values`, `cache_implementation`,
     `use_cache=False`, or a generation config that sets one) is passed through untouched.
     Returns "static" when installed, None when the module has no `generate`.
     """

@@ -81,7 +81,7 @@ def _cache_spy(model):
     seen = []
 
     def hook(mod, args, kwargs):
-        pkv = kwargs.get("past_key_values")
+        pkv = kwargs.get("cache", kwargs.get("past_key_values"))  # the name since transformers 5.24, and before
         seen.append(type(pkv).__name__ if pkv is not None else None)
 
     model.register_forward_pre_hook(hook, with_kwargs=True)
