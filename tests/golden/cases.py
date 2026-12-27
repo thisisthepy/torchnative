@@ -18209,14 +18209,13 @@ def log_softmax_cases(torch_module, c_module, torch_call) -> list[Case]:
     #     single 15.0 so the row's largest log-probability is -1.3305 and the
     #     relative error is not divided by a large number
     #
-    #     measured: all 49152 elements differ, worst |d| = 4.39e-05,
-    #               worst relative = 3.29e-05
+    #     measured: all 49152 elements differ, worst |d| = 1.53e-05,
+    #               worst relative = 1.08e-05
     #
-    # 3.29e-05 is three times `float32`'s rtol, which is the point: the
-    # default pipeline would call this a failure and it is not one. The
-    # bounds below are the measured values with roughly 2x headroom, so
-    # ordinary re-measurement noise does not move them and a real regression
-    # does.
+    # That is what upstream's own lanes round away: this side has summed in
+    # `f64` since #675. With the serial `f32` sum before it, it was 4.39e-05
+    # and 3.29e-05, and the bounds below lie between the two, so going back
+    # to it fails here.
     wide_flat = _reduced_float_probe(49152, 20260901, 8.0)
     wide_flat[17] = 15.0
     wide_t, wide_c = pair_from_flat(
@@ -18228,8 +18227,8 @@ def log_softmax_cases(torch_module, c_module, torch_call) -> list[Case]:
             op=op,
             run_torch=lambda t=wide_t: torch_call(t, -1, False),
             run_c=lambda c=wide_c: c_module._aten_dispatch(op, c, -1, False),
-            value_check=_bounded_divergence(9e-05, 7e-05),
-            note="a serial sum of 49152 terms against upstream's 4-lane one. Not a "
+            value_check=_bounded_divergence(3.5e-05, 2.5e-05),
+            note="an f64 sum of 49152 terms against upstream's 4-lane f32 one. Not a "
                  "failure and not agreement: the case holds the ceiling, so the number "
                  "docs/training/LOSS.md §5.4 wrote down is re-measured on every run",
         )

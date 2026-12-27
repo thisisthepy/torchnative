@@ -368,6 +368,7 @@ SUITES = {
     "ops/test_elemstride.py": BOTH,
     "ops/test_empty_storage_slice.py": BOTH,
     "ops/test_extremum_index.py": BOTH,
+    "ops/test_log_softmax_sum.py": BOTH,
     "ops/test_rows_by_index.py": BOTH,
     "ops/test_unsafe_index.py": BOTH,
     "ops/test_viewdtype_alias.py": BOTH,

@@ -30313,7 +30313,8 @@ fn log_softmax_default(
 /// and again to its logarithm -- upstream's last-dim path, which round-trips
 /// both through a `scalar_t` buffer. `None` is the strided path, which holds
 /// them in `float`. See `log_softmax_default`'s docs for the measurement that
-/// decided this; for `float32`/`float64` the two are the same function.
+/// decided this. For `float64` the two are the same function; for `float32` they
+/// differ in the type of the sum alone: `f64` on the last-dim path (#675).
 fn log_softmax_body(
     source: &[f64],
     outer: usize,
@@ -30357,10 +30358,15 @@ fn log_softmax_body(
                         max = v;
                     }
                 }
-                let mut sum = 0.0f32;
-                for j in 0..n {
-                    sum += ((source[at(j)] as f32) - max).exp();
-                }
+                let term = |j: usize| ((source[at(j)] as f32) - max).exp();
+                let sum = if narrow.is_some() {
+                    // In `f64`: near 1, an `f32` sum rounds the small terms of a
+                    // vocabulary away, and every entry comes out too high (#675).
+                    (0..n).map(|j| term(j) as f64).sum::<f64>() as f32
+                } else {
+                    // Upstream's strided path adds a column up like this, bit for bit.
+                    (0..n).fold(0.0f32, |sum, j| sum + term(j))
+                };
                 let logsum = match narrow {
                     Some(f) => {
                         let narrowed = f(sum as f64) as f32;
