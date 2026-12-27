@@ -66,14 +66,15 @@ impl PackedIntegers {
         }
     }
 
-    /// What multiplied two or more rows last, in any thread: as `kernel`, or `None`.
+    /// What multiplied two or more rows last, in any thread: as `kernel`, `gemm`, or `None`.
     #[staticmethod]
     fn ran() -> Option<&'static str> {
         match RAN.load(Ordering::Relaxed) {
             0 => None,
             1 => Some("plain"),
             2 => Some("sdot"),
-            _ => Some("smmla"),
+            3 => Some("smmla"),
+            _ => Some("gemm"),
         }
     }
 
@@ -102,6 +103,11 @@ impl PackedIntegers {
     pub(crate) fn multiply(&self, x: &[i8]) -> Vec<f32> {
         let (parts, width) = (8 / self.bits, self.cols * self.bits / 8);
         let count = x.len() / self.cols;
+        #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+        if crate::quant::interleaved_dense_rows().is_some_and(|rows| count >= rows) && self.exact_in_floats(x) {
+            RAN.store(4, Ordering::Relaxed);
+            return self.multiply_as_floats(x);
+        }
         // Values `i * parts + part` of a row of `x` side by side, for each `part`.
         let mut split = vec![0i8; x.len()];
         for (split, x) in split.chunks_exact_mut(self.cols).zip(x.chunks_exact(self.cols)) {
@@ -171,6 +177,36 @@ impl PackedIntegers {
         } else {
             crate::host_rows::for_units(units, run);
         }
+        out
+    }
+
+    /// Whether every sum on the way to a product with `x` is an integer that a float holds,
+    /// in whatever order it is added up: none is above 2^24.
+    #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+    fn exact_in_floats(&self, x: &[i8]) -> bool {
+        let most = (1u32 << 24) >> (self.bits - 1);
+        // No row that is short enough can be too large.
+        self.cols as u32 <= most >> 7
+            || x.chunks_exact(self.cols).all(|x| x.iter().map(|x| x.unsigned_abs() as u32).sum::<u32>() <= most)
+    }
+
+    /// `multiply` by Accelerate's float GEMM, which Apple's matrix unit runs: the same bits
+    /// where `exact_in_floats` holds, and for a long prompt in a fraction of the time.
+    #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+    fn multiply_as_floats(&self, x: &[i8]) -> Vec<f32> {
+        let mut floats = vec![0f32; x.len()];
+        crate::host_rows::split_out(&mut floats, self.cols, SPLIT_FROM, |row, out| {
+            out.iter_mut().zip(&x[row * self.cols..]).for_each(|(out, &x)| *out = x as f32);
+        });
+        let mut out = crate::quant::multiply_tiles(&floats, self.rows, self.cols, |row, from, width, tile| {
+            for (row, out) in (row..).zip(tile.chunks_exact_mut(width)) {
+                self.unpack(row, from, out);
+            }
+            Ok(())
+        })
+        .expect("unpacking does not fail");
+        // A sum of zeros may be -0.0, which no integer is.
+        crate::host_rows::split_out(&mut out, self.rows, SPLIT_FROM, |_, out| out.iter_mut().for_each(|out| *out += 0.0));
         out
     }
 
@@ -252,8 +288,13 @@ impl PackedIntegers {
 
     /// The values of row `at` as floats, which hold them exactly.
     pub(crate) fn unpack_row(&self, at: usize, out: &mut [f32]) {
-        let width = self.cols * self.bits / 8;
-        let row = &self.map[at * width..(at + 1) * width];
+        self.unpack(at, 0, out);
+    }
+
+    /// The values of row `at` from `from` on, both that and their number whole bytes.
+    fn unpack(&self, at: usize, from: usize, out: &mut [f32]) {
+        let start = (at * self.cols + from) * self.bits / 8;
+        let row = &self.map[start..start + out.len() * self.bits / 8];
         match self.bits {
             8 => out.iter_mut().zip(row).for_each(|(out, &v)| *out = v as i8 as f32),
             4 => {

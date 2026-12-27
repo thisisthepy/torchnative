@@ -83,6 +83,30 @@ def test_products_are_those_of_the_integers():
                 assert _C._PackedIntegers.ran() == _C._PackedIntegers.kernel(), (bits, values.shape, count)
 
 
+def test_a_long_prompt_has_the_bits_of_its_parts():
+    """From 96 rows on Apple's float GEMM multiplies them, where a float holds every sum. An 8-bit
+    table of 2560 columns can go past 2^24 with an input of -128 only, and takes the integers' way then."""
+    apple = sys.platform in ("darwin", "ios")
+    for generator, bits, values, packed in _weights():
+        columns, scale = values.shape[1], np.where(np.arange(len(values)) % 2, -0.125, 0.25).astype(np.float32)
+        for count in (95, 96, 131, 300):
+            integers = generator.integers(-128, 128, (count, columns))
+            integers[1], integers[2] = 0, generator.integers(-1, 1, columns)
+            for lowest in (False, True):
+                if lowest:
+                    integers[3] = -128
+                x = integers.astype(np.float32)
+                got = _product(x, packed, np.float32(1), scale)
+                fits = np.abs(integers).sum(1).max() << bits - 1 <= 1 << 24
+                assert fits or bits == 8, (bits, columns)
+                ran = "gemm" if apple and count >= 96 and fits else _C._PackedIntegers.kernel()
+                if columns * bits // 8 % 16 == 0:
+                    assert _C._PackedIntegers.ran() == ran, (bits, values.shape, count, lowest)
+                assert np.array_equal(got, (integers @ values.T).astype(np.float32) * scale), (bits, values.shape, count)
+                parts = np.concatenate([_product(x[at:at + 64], packed, np.float32(1), scale) for at in range(0, count, 64)])
+                assert got.tobytes() == parts.tobytes(), (bits, values.shape, count, lowest)
+
+
 def test_an_input_without_a_range_is_not_rounded_to_8_bits():
     for generator, bits, values, packed in _weights():
         scale = generator.random(len(values)).astype(np.float32)

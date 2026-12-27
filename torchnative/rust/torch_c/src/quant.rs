@@ -369,12 +369,14 @@ fn dequantize_parallel(q: &QTensor, rows: usize, cols: usize) -> candle_core::Re
 }
 
 /// The dense route on Apple (issue #610): each thread takes a tile of the weight
-/// at a time, dequantises it into a buffer that stays in the cache, and adds the
+/// at a time, has `fill(row, column, width, tile)` write it into a buffer that stays in the cache, and adds the
 /// tile's product to the output. The whole weight as floats is several times
 /// the cache, and writing and reading it cost more than multiplying a prompt of
 /// 128 rows. The tiles depend on the shapes only, not on the threads.
 #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
-fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Result<Vec<f32>> {
+pub(crate) fn multiply_tiles(
+    x: &[f32], n: usize, k: usize, fill: impl Fn(usize, usize, usize, &mut [f32]) -> candle_core::Result<()> + Sync,
+) -> candle_core::Result<Vec<f32>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     extern "C" {
         // Accelerate's, which candle links: the BLAS symbol, by reference and by columns.
@@ -406,7 +408,7 @@ fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Re
                 for from in (0..k).step_by(WIDTH) {
                     let width = WIDTH.min(k - from);
                     let tile = &mut tile[..high * width];
-                    if let Err(e) = q.dequantize_tile(start, from, width, tile) {
+                    if let Err(e) = fill(start, from, width, tile) {
                         *failed.lock().unwrap() = Some(e);
                         return;
                     }
@@ -438,7 +440,7 @@ fn multiply_tiles(q: &QTensor, x: &[f32], n: usize, k: usize) -> candle_core::Re
 /// from 32 rows. The default is `int`, but on Apple, whose float GEMM runs on the
 /// AMX unit, `dense` from `INTERLEAVED_ROWS`. `None` where it is `int` for any
 /// number of rows, else the rows from which it is `dense`.
-fn interleaved_dense_rows() -> Option<usize> {
+pub(crate) fn interleaved_dense_rows() -> Option<usize> {
     /// Issue #610, whole prompts on an M1: the two take the same time at about 80
     /// tokens with Gemma 4 E4B (q4_0) and 130 to 190 with Qwen3-0.6B (q4_0, q8_0).
     const INTERLEAVED_ROWS: usize = 96;
@@ -515,7 +517,9 @@ pub(crate) fn multiply(q: &Arc<QTensor>, x: &candle_core::Tensor) -> candle_core
             if let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) =
                 (&*guard, layout.contiguous_offsets())
             {
-                let out = multiply_tiles(q, &data[from..to], out_features, in_features)?;
+                let out = multiply_tiles(&data[from..to], out_features, in_features, |row, column, width, tile| {
+                    q.dequantize_tile(row, column, width, tile)
+                })?;
                 return candle_core::Tensor::from_vec(out, dims, &Device::Cpu);
             }
         }
