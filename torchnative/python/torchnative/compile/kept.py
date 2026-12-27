@@ -33,7 +33,7 @@ import zlib
 
 logger = logging.getLogger("torchnative.compile")
 
-_FORMAT = 2
+_FORMAT = 3
 _MAGIC = b"torchnative graphs\n"
 _PREFIX = "torchnative-graphs-"
 #: What a file may hold at most, packed and unpacked. Gemma 4 E4B with a drafter is far below both.
@@ -504,7 +504,8 @@ class KeptGraph:
                 self.always.append(read.read(text))
         self.answer = _read_answer(data["answer"])
         records = []
-        for r in data["records"]:
+        for text in data["records"]:
+            r = json.loads(text)
             trace, numbers = _unpack_trace(r["trace"], model), {i: n for i, n in r["numbers"]}
             key = tuple((i, n) for i, n in r["key"])
             records.append((key, _Record(trace, r["many"], numbers, r["width"]) if numbers else (trace, r["many"])))
@@ -733,8 +734,9 @@ class Keeping:
     def _data(self, manager, state, places, kwargs, cache, inputs, outs, answer):
         def record(key, held):
             trace, many, numbers, width = held if len(held) == 4 else (*held, {}, None)
-            return {"key": [list(k) for k in key], "many": many, "numbers": [list(n) for n in numbers.items()],
-                    "width": width, "trace": _pack_trace(trace, self.names)}
+            # Text of its own, read when its turn comes: E4B's with a drafter, 9 MB together, are 70 MB of objects.
+            return json.dumps({"key": [list(k) for k in key], "many": many, "numbers": [list(n) for n in numbers.items()],
+                               "width": width, "trace": _pack_trace(trace, self.names)}, separators=(",", ":"), allow_nan=False)
 
         def parts(held):
             return held if type(held) is tuple else (held.trace, held.many, held.numbers, held.width)

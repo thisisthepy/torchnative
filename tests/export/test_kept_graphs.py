@@ -214,7 +214,12 @@ def _rewrite(path, change):
     """The file with other data in it and a checksum that is right."""
     head = len(kept._MAGIC) + 32
     data = json.loads(zlib.decompress(path.read_bytes()[head:]))
+    graphs = data["graphs"]
+    for graph in graphs:  # each record is text of its own
+        graph["records"] = [json.loads(text) for text in graph["records"]]
     change(data)
+    for graph in graphs:
+        graph["records"] = [json.dumps(record) for record in graph["records"]]
     body = zlib.compress(json.dumps(data).encode())
     path.write_bytes(kept._MAGIC + kept.hashlib.sha256(body).digest() + body)
 
