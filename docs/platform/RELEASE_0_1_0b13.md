@@ -6,34 +6,46 @@ multiplied from the file they lie in, and Gemma 4 runs, its QAT checkpoints from
 their packed integers.** The range is `git log --merges v0.1.0b12..origin/develop`
 at `cb4b95ee`.
 
-Every number below names the pull request or the run it comes from and the
-machine it was measured on. They are single measurements on one Mac (M1) and one
-phone (Galaxy Z Flip4, Snapdragon 8+ Gen 1), not promises for other devices.
+The numbers are single measurements on one Mac (M1) and one phone (Galaxy Z Flip4,
+Snapdragon 8+ Gen 1), not promises for other devices.
+
+- **Mac:** measured on this version's own `cp313-abi3` wheel, from the dry run
+  52102697085 of `publish-pypi.yml` at `22de7f2c`, with Python 3.13 and transformers
+  5.23.0.
+- **Phone:** measured on `c2d83a96`, a branch whose code differs from this version only
+  in `torch.set_num_threads` and in `round`, `floor` and `ceil` of a symbolic size; no
+  kernel differs. Python 3.15 without the GIL, 4 threads, Gemma 4 E4B QAT, a prompt of
+  128 tokens and 64 new ones, the phone cooled before each answer. Where a number is
+  from an older build, its commit stands beside it.
 
 ---
 
 ## 1. What a user gets
 
 Qwen3-0.6B in `q8_0` on the Mac with 4 threads, greedy, a prompt of 512 tokens and
-128 new ones, the slowest and the fastest of four runs:
+128 new ones, the slowest and the fastest of four runs of 0.1.0b12 and eight of 0.1.0b13:
 
 | | 0.1.0b12 | 0.1.0b13 with `in_background` and `static_cache` |
 |---|---|---|
-| prompt, tokens per second | 176 to 224 | 636 to 646 |
-| answer, tokens per second | 15.6 to 19.1 | 29.8 to 32.6 |
+| prompt, tokens per second | 176 to 224 | 591 to 689 |
+| answer, tokens per second | 15.6 to 19.1 | 28.7 to 33.8 |
 
 The answers of the two versions are not the same text: the kernels round differently.
-Within 0.1.0b13 all four runs gave the same tokens.
-
+Within 0.1.0b13 all eight runs, in two processes, gave the same tokens.
 
 - **Gemma 4 E4B, Google's QAT checkpoint for mobile.** On the Mac with 4 threads
-  a prompt of 512 tokens is read at 145 tok/s and one of 2,048 at 137 tok/s, then
-  about 19 tokens a second (#665). On the phone with 4 threads it answers with
-  11.8 to 12.2 tokens a second after a prompt of 128 (#660). In 0.1.0b12 this
-  checkpoint had no kernels of its own.
+  a prompt of 512 tokens is read at 114 to 150 tok/s and one of 2,048 at 127 to 135,
+  the first answer after a compile left out (50 tok/s, then 3.7 tokens a second). The
+  answer after 512 tokens comes at 17.2 to 17.7 tokens a second where the model's file
+  was still in memory from an earlier start, and at 11.5 to 13.2 where it had just been
+  read from disk; after 2,048 tokens at 10.8 to 16.3. On the phone it
+  answers with 12.2 to 12.5 tokens a second when the graphs are kept from an earlier
+  start. A longer answer is slower as the phone warms: 10.8 to 11.2 over 255 tokens (`ad73d533`, an older build). In 0.1.0b12
+  this checkpoint had no kernels of its own.
 - **A restart does not compile again.** With `cache_dir` the graphs are read in
-  1.7 to 2.8 s for E4B with its drafter, where the compile takes 70 to 87 s, and
-  in 0.4 s for Qwen3-0.6B, where it takes 12 to 13 s (#649, Mac).
+  1.6 to 1.7 s for E4B with its drafter, or 11 s when the model's file must come from
+  disk as well, where a first start with the compile took 83 s. For Qwen3-0.6B it is
+  0.3 s against 13 s (Mac, single starts).
 
 How to use it:
 
@@ -73,9 +85,12 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
   #660). Fewer nodes, checks and Python calls for each token (#514, #517, #543,
   #563, #568, #570, #577, #615). Attention over a long cache (#620, #654), one
   row of a block weight (#605, #652), `gelu` and `tanh` (#644), rows of a table (#666).
-- **Drafting.** Gemma 4's drafter runs from compiled graphs too: a call takes about
-  10 ms on the phone where it took 13 to 14 ms (#668). With one drafted token code is
-  answered 23 % faster there and Korean 10 %, chat 2 %.
+- **Drafting.** Gemma 4's drafter runs from compiled graphs too (#668): a call takes
+  9.4 to 10.0 ms on the phone after a restart, where it took 12.9 to 14.4 ms before
+  (`ad73d533`). With one drafted token against none, one answer each: code 15.3 against
+  12.4 tokens a second, Korean 13.4 against 12.2, on chat no sure gain. The drafted
+  Korean answer had other tokens than the plain one: two were practically tied, and this
+  checkpoint's 8-bit ranges make the last bits depend on how the tokens are grouped.
 - **Compile.** Each graph is made once (#640, #645).
 - **Metal.** Compile capture, fused prefill and kernels (#556, #557).
 
@@ -102,8 +117,11 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 
 - `torch.set_num_threads` raises `RuntimeError` once the thread pools run, unless the
   number is the one they run with. Upstream takes a new one at any time.
-- With its drafter Gemma 4 E4B takes about twice the memory on the phone, 1.1 GB of
-  its own where it takes 0.5 GB without (#668).
+- With its drafter Gemma 4 E4B takes about twice the memory on the phone: after a
+  restart 1.1 GB of its own at the highest, where it takes 0.5 GB without (`ad73d533` and
+  `8f3b2306`, older builds). A first start, which compiles, takes more: 1.6 GB at the
+  highest with the drafter, 0.7 GB without (`8f3b2306`). The pages of the model's file
+  come on top; the system can drop those.
 - A whole Gemma QAT checkpoint in the bfloat16 its config names was not compiled with
   this version, and 0.1.0b12 could not do it; load it with `dtype=torch.float32`. The
   packed weights are not affected.
@@ -124,8 +142,8 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 
 ## 8. Measured but not implemented
 
-- **Memory of a drafter.** Of the 0.5 GB that Gemma 4 E4B's drafter adds, 256 MB are
-  its table in `float32`. Leaving it in its file is written and not in this version
+- **Memory of a drafter.** 256 MB of what Gemma 4 E4B's drafter adds are its table in
+  `float32`. Leaving it in its file is written and not in this version
   (#673).
 - Carried over from 0.1.0b12, not measured again for this release:
   - **`torch.compile` through the stock path.** The structural reason is in
