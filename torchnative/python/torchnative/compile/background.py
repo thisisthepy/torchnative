@@ -281,7 +281,8 @@ def _spell_out(masks, rows, room):
     seen = torch.arange(room, device=device) <= torch.arange(rows, device=device)[:, None]
     if dtype != torch.bool:
         seen = torch.zeros(seen.shape, dtype=dtype, device=device).masked_fill(~seen, torch.finfo(dtype).min)
-    whole = seen[None, None].expand(batch, 1, rows, room)
+    # Of its own, as transformers' masks are: for a view Dynamo makes a graph that no later prompt takes.
+    whole = seen.new_empty((batch, 1, rows, room)).copy_(seen)
     return {kind: whole if mask is None else mask for kind, mask in masks.items()}
 
 

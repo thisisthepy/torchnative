@@ -94,6 +94,23 @@ def test_a_second_start_compiles_nothing_and_gives_the_same_tokens():
     _second_start(_llama(0))
 
 
+def test_layers_that_borrow_their_keys_make_no_graph_that_is_not_met_again():
+    """Gemma 4: a prompt that starts a cache has a mask from us, one that goes on in it transformers' own. Both
+    take one graph. With a graph for the first alone nothing was kept, and each start compiled again."""
+    from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+
+    torch.manual_seed(0)
+    model = Gemma4ForCausalLM(Gemma4TextConfig(
+        vocab_size=96, vocab_size_per_layer_input=96, hidden_size=32, intermediate_size=64, num_hidden_layers=6,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=16, global_head_dim=16, hidden_size_per_layer_input=8,
+        num_kv_shared_layers=2, sliding_window=16, layer_types=["sliding_attention", "full_attention"] * 3,
+        pad_token_id=0, bos_token_id=2, eos_token_id=None)).eval()
+    _second_start(model)
+    fast, background = _start(model, None)
+    assert background.engine.stats["translate"] == 2, background.engine.stats  # a prompt and one token
+    background.stop()
+
+
 def test_packed_weights_are_found_by_name():
     from torchnative.quant import quantize_
 

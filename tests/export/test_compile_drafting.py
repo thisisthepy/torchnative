@@ -185,11 +185,12 @@ def test_a_prompt_is_read_before_the_rows_a_drafter_needs():
 def test_each_graph_is_compiled_once():
     """Plain calls take three graphs (`test_background_compile`), and a drafter four: a prompt, a prompt that
     goes on in a cache, one token, and the tokens of a check. It was up to eleven, and a call that Dynamo
-    could not take whole (#611). With Gemma 4 the drafter's prompt is a plain one (`_prompt_first`): three.
+    could not take whole (#611). Gemma 4 takes two and three: its first prompt has
+    a mask as every other (`_spell_out`), and the drafter's prompt is a plain one (`_prompt_first`).
     Its masks are one for each kind of layer."""
     pair = _gemma()
     model, drafter = pair if pair else (_llama(0), _llama(1, layers=1))
-    graphs = 6 if pair else 7
+    graphs = 5 if pair else 7
     fast, engine = _compiled(model, _drafting(drafter, 3))
     assert engine.stats["translate"] == graphs and engine.stats["resume_wrapped"] == 0, engine.stats
     assert not engine.dynamic_refusals and engine.stats.get("missed", 0) == 0, engine.stats
