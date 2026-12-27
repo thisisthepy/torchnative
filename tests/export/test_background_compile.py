@@ -414,6 +414,43 @@ def test_the_first_prompt_has_a_mask_where_layers_borrow_their_keys():
     background.stop()
 
 
+def test_a_new_graph_can_be_run_first_by_two_threads_at_once():
+    """torch.fx writes a graph's code at its first run, and two threads that write it at once mix up its names."""
+    from torch.fx._lazy_graph_module import _LazyGraphModule
+    from torchnative.compile import _replay_backend
+
+    inputs, steps, wrong = [torch.ones(1) for _ in range(40)], 400, []
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-4)  # both threads get to work within one run
+    try:
+        for _ in range(25):
+            graph = torch.fx.Graph()
+            given = [graph.placeholder(f"l_in_{i}_") for i in range(len(inputs))]
+            total = given[0]
+            for i in range(steps):
+                total = graph.call_function(torch.add, (total, given[i % len(given)]))
+            graph.output((total,))
+            run, both = _replay_backend(_LazyGraphModule(torch.nn.Module(), graph), None), threading.Barrier(2)
+
+            def first():
+                both.wait()
+                try:
+                    out = run(*inputs)[0].item()
+                    if out != steps + 1:
+                        wrong.append(out)
+                except Exception as error:  # noqa: BLE001 (any error is the finding)
+                    wrong.append(repr(error))
+
+            threads = [threading.Thread(target=first) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert not wrong, f"{len(wrong)} first runs failed, such as {wrong[0]}"
+
+
 def test_stopping_frees_the_weights():
     plain = _model()
     weight = weakref.ref(plain.model.layers[0].mlp.up_proj)

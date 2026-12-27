@@ -464,7 +464,13 @@ def _replay_backend(gm, example_inputs, state=None):
     result is of use then, which finds the record for a combination of integers.
     """
     import torch
+    from torch.fx._lazy_graph_module import _LazyGraphModule
 
+    # torch.fx writes a graph's code at its first run, and two threads that do so together
+    # mix up its names: an error, or a wrong value. With `in_background` the first
+    # run can be the compiling thread's and a caller's at once. So it is written here, before
+    # Dynamo hands the graph out.
+    _LazyGraphModule.force_recompile(gm)
     C = torch._C
     places = _places(gm)
     # One record per combination of integer graph inputs: `()` for a graph whose
