@@ -23,7 +23,7 @@ import torch
 
 import _skip
 from _memory import charged
-from torchnative.compile import _all_engines, attach_to_module, in_background, replay_stats
+from torchnative.compile import _all_engines, attach_to_module, in_background, replay_stats, static_cache
 from transformers import LlamaConfig, LlamaForCausalLM
 from transformers.cache_utils import DynamicCache, StaticCache
 
@@ -41,7 +41,10 @@ def _model(fmt=None):
 
 
 def _ask(model, ids, new=8, cache=None, **kw):
-    cache = cache if cache is not None else StaticCache(config=model.config, max_cache_len=ids.shape[1] + new)
+    if cache is None:
+        cache = static_cache(model.config, ids.shape[1] + new)
+        for layer in cache.layers:  # `in_background` lets it grow, a plain model does not
+            layer.max_cache_len = max(layer.max_cache_len, ids.shape[1] + new)
     return model.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=new,
                           do_sample=False, eos_token_id=None, pad_token_id=0, **kw)
 
@@ -109,7 +112,24 @@ def _kept_by_the_c_library():
     return f"{(held - charged()) / 2**20:.0f} MB of the process went with malloc_trim"
 
 
+@contextlib.contextmanager
+def _float16(asked):
+    before = os.environ.get("TORCHNATIVE_KV_FLOAT16")
+    os.environ["TORCHNATIVE_KV_FLOAT16"] = asked
+    try:
+        yield
+    finally:
+        os.environ.pop("TORCHNATIVE_KV_FLOAT16")
+        if before is not None:
+            os.environ["TORCHNATIVE_KV_FLOAT16"] = before
+
+
 def test_a_large_room_costs_nothing_and_no_size_is_recorded_for_a_caller():
+    with _float16("0"):  # with the caches of transformers, which have all their room from the start
+        _a_large_room()
+
+
+def _a_large_room():
     # A session without a token limit has room for the whole context. When such a call
     # was recorded, it took a copy of the room for every layer: 18 GB in Qwen3-0.6B (#586).
     if sys.platform not in ("darwin", "linux", "android"):
@@ -257,7 +277,7 @@ def test_models_of_one_class_compiled_after_and_beside_each_other_do_not_disturb
             ready.append((m, fast))
     ids = torch.arange(1, 12)[None]
     for m, fast in ready:
-        room = lambda: StaticCache(config=m.config, max_cache_len=40)  # noqa: E731
+        room = lambda: static_cache(m.config, 40)  # noqa: E731
         torch._C._capture_replay_counters(reset=True)
         assert torch.equal(_ask(fast, ids, cache=room()), _ask(m, ids))
         counts = torch._C._capture_replay_counters()

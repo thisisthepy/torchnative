@@ -1449,7 +1449,12 @@ def _install_static_cache_default(model):
         if _drafting.wanted(model, kwargs):
             return _generate_with_drafts(model, gen, args, kwargs)
         if not _caller_chose_a_cache(model, kwargs):
-            kwargs["cache_implementation"] = "static"
+            if "background" in getattr(model, "torchnative_compile", ()):
+                # Its graphs are for the caches of `static_cache`, which may keep float16 (#638).
+                config = model.config.get_text_config(decoder=True)
+                kwargs["past_key_values"] = static_cache(config, config.max_position_embeddings)
+            else:
+                kwargs["cache_implementation"] = "static"
         return gen(*args, **kwargs)
 
     generate._tn_static_cache = True

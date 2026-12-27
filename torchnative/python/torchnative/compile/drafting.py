@@ -11,6 +11,8 @@ import contextlib
 import functools
 import weakref
 
+from .half import is_static
+
 
 def wanted(model, kwargs):
     """Whether this `generate` call checks drafted tokens."""
@@ -24,7 +26,7 @@ def wanted(model, kwargs):
 def _crop(cache, tokens_to_remove):
     """`Cache.crop`: take back the last `abs(tokens_to_remove)` tokens."""
     for layer in cache.layers:
-        if _is_static(layer) and layer.is_initialized and tokens_to_remove:
+        if is_static(layer) and layer.is_initialized and tokens_to_remove:
             # In place: a graph holds on to this tensor.
             layer.cumulative_length.sub_(min(abs(int(tokens_to_remove)), int(layer.cumulative_length)))
 
@@ -46,19 +48,13 @@ class _CropOf:
         return _CropOf(memo.get(id(cache), cache))
 
 
-def _is_static(layer):
-    from transformers.cache_utils import StaticLayer
-
-    return type(layer) is StaticLayer
-
-
 def let_crop(cache):
     """Give a `StaticCache` whose layers keep all tokens a `crop`; whether it is one.
     On the object: a graph is good for the class it was traced with."""
     from transformers.cache_utils import StaticCache
 
     # A layer without keys of its own, as Gemma 4 has, brings a `crop` that does nothing.
-    if type(cache) is not StaticCache or not all(_is_static(x) or hasattr(x, "crop") for x in cache.layers):
+    if type(cache) is not StaticCache or not all(is_static(x) or hasattr(x, "crop") for x in cache.layers):
         return False
     cache.crop = _CropOf(cache)
     return True
