@@ -19,8 +19,8 @@ Qwen3-0.6B in `q8_0` on the Mac with 4 threads, greedy, a prompt of 512 tokens a
 
 | | 0.1.0b12 | 0.1.0b13 with `in_background` and `static_cache` |
 |---|---|---|
-| prompt, tokens per second | (being measured again) | 636 to 646 |
-| answer, tokens per second | (being measured again) | 29.8 to 32.6 |
+| prompt, tokens per second | 176 to 224 | 636 to 646 |
+| answer, tokens per second | 15.6 to 19.1 | 29.8 to 32.6 |
 
 The answers of the two versions are not the same text: the kernels round differently.
 Within 0.1.0b13 all four runs gave the same tokens.
