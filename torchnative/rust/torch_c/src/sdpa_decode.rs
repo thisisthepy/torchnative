@@ -133,6 +133,8 @@ static THREAD_MADDS: AtomicUsize = AtomicUsize::new(DEFAULT_THREAD_MADDS);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static THREADED_CALLS: AtomicU64 = AtomicU64::new(0);
 static PREFILL_TILES: AtomicU64 = AtomicU64::new(0);
+/// Units of more than one tile.
+static PREFILL_BLOCKS: AtomicU64 = AtomicU64::new(0);
 /// Calls whose products were BLAS's (`blas_block`).
 static BLAS_CALLS: AtomicU64 = AtomicU64::new(0);
 
@@ -161,8 +163,11 @@ const PROMPT_ROWS: usize = 96;
 /// two AVX2 registers per row).
 const CHUNK: usize = 16;
 
-/// Floats of the value rows a tile goes over chunk by chunk before the next
-/// (16 KiB).
+/// Rows of one head that go over the same keys before the next ones are read, at most. More read
+/// the keys less often; fewer leave more units for the threads.
+const BLOCK_ROWS: usize = 64;
+
+/// Floats of the key or value rows a block goes over before the next (16 KiB).
 const VALUE_BLOCK: usize = 1 << 12;
 
 /// Read the switches once, at module initialisation.
@@ -185,6 +190,12 @@ pub fn apply_env() {
 fn group_tiles() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !matches!(std::env::var("TORCHNATIVE_SDPA_DECODE_GROUP_TILES").as_deref(), Ok("0")))
+}
+
+/// `TORCHNATIVE_SDPA_BLOCK_ROWS`: `BLOCK_ROWS` or fewer, 4 for single tiles, for an A/B on the same binary.
+fn block_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| std::env::var("TORCHNATIVE_SDPA_BLOCK_ROWS").ok().and_then(|raw| raw.trim().parse().ok()).unwrap_or(BLOCK_ROWS))
 }
 
 thread_local! {
@@ -286,6 +297,8 @@ struct Problem<'a> {
     /// Rows of a tile, `TILE_ROWS` or 2; 0 for the rows one by one; `BLAS_ROWS`
     /// for `blas_block`.
     tile: usize,
+    /// Rows of a unit, which one thread takes: `tile`, or a block of tiles.
+    unit: usize,
     scale: f32,
     /// `rows * head_dim` floats, row `r` at `r * head_dim`.
     out: usize,
@@ -508,10 +521,7 @@ fn attend_into(
     // (SmolLM2, 3 groups of 2048 keys on an M1: 89 microseconds on 3 threads, 124
     // in pairs of rows on 4). Where the groups are fewer it takes pairs of rows,
     // and else the rows one by one.
-    let tiles_of = |tile: usize| match tile {
-        BLAS_ROWS => b * h * l.div_ceil(BLAS_ROWS),
-        _ => b * hk * (h / hk * l).div_ceil(tile),
-    };
+    let tiles_of = |tile: usize| b * hk * (h / hk * l).div_ceil(tile);
     // BLAS takes the distance between two rows, which is at least their length.
     let tile = if blas && l >= BLAS_ROWS && [qs[2], ks[2], vs_[2]].iter().all(|&row| row >= d) {
         BLAS_ROWS
@@ -521,6 +531,13 @@ fn attend_into(
         0
     } else {
         [TILE_ROWS, 2].into_iter().find(|&tile| !split || 4 * tiles_of(tile) >= 3 * participants).unwrap_or(0)
+    };
+    // A long prompt's tiles in blocks, as large as leaves every thread four or more. A row's bits do
+    // not depend on it.
+    let unit = if tile == TILE_ROWS && l >= PREFILL_ROWS {
+        [64, 32, 16, 8].into_iter().filter(|&unit| unit <= block_rows()).find(|&unit| tiles_of(unit) >= 4 * participants).unwrap_or(tile)
+    } else {
+        tile
     };
     let problem = Problem {
         heads: h,
@@ -534,6 +551,7 @@ fn attend_into(
         mask,
         causal: is_causal,
         tile,
+        unit,
         scale: scale as f32,
         out: out.as_mut_ptr() as usize,
         lse: lse.as_mut_ptr() as usize,
@@ -543,7 +561,11 @@ fn attend_into(
     // The work is split in units: one row each on the decode path, one tile
     // of rows of one (batch, key/value head) else. The threads take them as
     // they get to them: tiles differ in cost (`tile_extent`), cores in speed.
-    let units = if tile > 0 { tiles_of(tile) } else { rows };
+    let units = match tile {
+        0 => rows,
+        BLAS_ROWS => b * h * l.div_ceil(BLAS_ROWS),
+        _ => tiles_of(unit),
+    };
     if split && units >= 2 {
         THREADED_CALLS.fetch_add(1, Ordering::Relaxed);
         // SAFETY of the writes inside: a range of units owns its rows of `out`
@@ -557,7 +579,10 @@ fn attend_into(
     if tile == BLAS_ROWS {
         BLAS_CALLS.fetch_add(1, Ordering::Relaxed);
     } else if tile > 0 {
-        PREFILL_TILES.fetch_add(units as u64, Ordering::Relaxed);
+        PREFILL_TILES.fetch_add(tiles_of(tile) as u64, Ordering::Relaxed);
+        if unit > tile {
+            PREFILL_BLOCKS.fetch_add(units as u64, Ordering::Relaxed);
+        }
     }
     Some(())
 }
@@ -751,81 +776,172 @@ fn tile_extent(p: &Problem<'_>, bi: usize, s: usize, rows: impl Iterator<Item = 
     keep
 }
 
-/// Row tiles `start..end`. The rows of one `(batch, key/value head)` are the
-/// `n_rep * q_len` rows of its query heads, numbered `g = r * q_len + i` for
-/// query head `kh * n_rep + r` and row `i` (contiguous in `out`); tile `u` is
-/// rows `g0..g0 + n` of group `u / per_group`, `g0 = (u % per_group) *
-/// p.tile`. With `n_rep == 1` that is rows `i0..i0 + n` of one head. Each row's scores,
-/// maximum, weights, sum, output and logsumexp are formed by exactly the
-/// operations `rows` performs for that row, in the same order; the tile only
-/// shares the loads of a key or value row between rows and interleaves their
-/// independent chains.
+/// Units `start..end` of `p.unit` rows, each a tile or a block of tiles. The rows of one
+/// `(batch, key/value head)` are the `n_rep * q_len` rows of its query heads, numbered
+/// `g = r * q_len + i` for query head `kh * n_rep + r` and row `i` (contiguous in `out`);
+/// unit `u` is rows `g0..g0 + n` of group `u / per_group`, `g0 = (u % per_group) * p.unit`.
+/// With `n_rep == 1` that is rows `i0..i0 + n` of one head.
 #[inline(always)]
 fn tiles<const FMA: bool>(p: &Problem<'_>, start: usize, end: usize) {
+    thread_local! {
+        static SCORES: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let group = p.n_rep * p.q_len;
-    let per_group = group.div_ceil(p.tile);
-    let mut scores: Vec<f32> = vec![0f32; p.tile * p.kv_len];
-    for u in start..end {
-        let g0 = (u % per_group) * p.tile;
-        match p.tile.min(group - g0) {
-            1 => tile::<FMA, 1>(p, u / per_group, g0, 1, &mut scores),
-            2 => tile::<FMA, 2>(p, u / per_group, g0, 2, &mut scores),
-            3 => tile::<FMA, 3>(p, u / per_group, g0, 3, &mut scores),
-            n => tile::<FMA, TILE_ROWS>(p, u / per_group, g0, n, &mut scores),
+    let per_group = group.div_ceil(p.unit);
+    SCORES.with(|held| {
+        let mut scores = held.borrow_mut();
+        if scores.len() < p.unit * p.kv_len {
+            scores.resize(p.unit * p.kv_len, 0.0);
+        }
+        for u in start..end {
+            let g0 = (u % per_group) * p.unit;
+            block::<FMA>(p, u / per_group, g0, p.unit.min(group - g0), &mut scores);
+        }
+    })
+}
+
+/// Where a tile's rows are: `n` rows from `g0` of group `bk`, and the keys they read.
+#[derive(Clone, Copy)]
+struct Tile {
+    bk: usize,
+    g0: usize,
+    n: usize,
+    s: usize,
+}
+
+impl Tile {
+    /// (query head, row) of the tile's row `t`; past the last one, the last one.
+    #[inline(always)]
+    fn at(&self, p: &Problem<'_>, t: usize) -> (usize, usize) {
+        let g = self.g0 + t.min(self.n - 1);
+        (self.bk % (p.heads / p.n_rep) * p.n_rep + g / p.q_len, g % p.q_len)
+    }
+
+    /// (batch, key/value head).
+    #[inline(always)]
+    fn head(&self, p: &Problem<'_>) -> (usize, usize) {
+        let kv_heads = p.heads / p.n_rep;
+        (self.bk / kv_heads, self.bk % kv_heads)
+    }
+}
+
+/// `$call` with the constant `N` the smallest width that holds `$n` rows.
+macro_rules! by_rows {
+    ($n:expr, $f:ident::<$fma:ident>($($arg:expr),*)) => {
+        match $n {
+            1 => $f::<$fma, 1>($($arg),*),
+            2 => $f::<$fma, 2>($($arg),*),
+            3 => $f::<$fma, 3>($($arg),*),
+            _ => $f::<$fma, TILE_ROWS>($($arg),*),
+        }
+    };
+}
+
+/// The rows `g0..g0 + n` of group `bk` in tiles of `p.tile`, their scores in rows of
+/// `p.kv_len` floats.
+///
+/// All tiles go over one part of the keys, which stays in the first cache, before any goes on to
+/// the next, and over the values likewise: tile by tile, a long prompt reads all its keys and
+/// values again for every four rows (issue #663). Each row's scores, maximum, weights, sum, output
+/// and logsumexp are formed by exactly the operations `rows` performs for that row, in the same
+/// order; which rows go together decides when, not what.
+#[inline(always)]
+fn block<const FMA: bool>(p: &Problem<'_>, bk: usize, g0: usize, n: usize, scores: &mut [f32]) {
+    let width = p.kv_len;
+    let mut tiles = [(Tile { bk, g0, n: 0, s: 0 }, [0f32; TILE_ROWS], [0f32; TILE_ROWS]); BLOCK_ROWS / 2];
+    let count = n.div_ceil(p.tile);
+    let mut longest = 0;
+    for (c, (tile, ..)) in tiles[..count].iter_mut().enumerate() {
+        *tile = Tile { bk, g0: g0 + c * p.tile, n: p.tile.min(n - c * p.tile), s: 0 };
+        tile.s = tile_extent(p, tile.head(p).0, width, (0..tile.n).map(|t| tile.at(p, t)));
+        longest = longest.max(tile.s);
+    }
+    // Both a multiple of four keys, which `dot_keys_neon` takes at a time.
+    let part = (VALUE_BLOCK / p.head_dim).next_multiple_of(4);
+
+    // 1. the dot products.
+    for j0 in (0..longest).step_by(part) {
+        for (c, (tile, ..)) in tiles[..count].iter().enumerate() {
+            let keys = j0..tile.s.min(j0 + part);
+            if !keys.is_empty() {
+                by_rows!(tile.n, tile_scores::<FMA>(p, tile, keys, &mut scores[c * p.tile * width..]));
+            }
+        }
+    }
+    // 2. the weights.
+    for (c, (tile, max, sum)) in tiles[..count].iter_mut().enumerate() {
+        by_rows!(tile.n, tile_weights::<FMA>(p, tile, &mut scores[c * p.tile * width..], max, sum));
+    }
+    // 3. the weighted sums.
+    for j0 in (0..longest).step_by(part) {
+        for (c, (tile, ..)) in tiles[..count].iter().enumerate() {
+            let keys = j0..tile.s.min(j0 + part);
+            if !keys.is_empty() {
+                by_rows!(tile.n, tile_sums::<FMA>(p, tile, keys, &scores[c * p.tile * width..]));
+            }
+        }
+    }
+    for (tile, max, sum) in &tiles[..count] {
+        let (bi, kh) = tile.head(p);
+        let r0 = (bi * p.heads + kh * p.n_rep) * p.q_len + tile.g0;
+        for t in 0..tile.n {
+            // SAFETY: row `r0 + t` belongs to this unit, which only this call writes.
+            unsafe { *(p.lse as *mut f32).add(r0 + t) = sum[t].ln() + max[t] };
         }
     }
 }
 
-/// The tile of rows `g0..g0 + n` of group `bk`, computed `N >= n` rows wide.
+/// The dot products of a tile's rows with `keys`, from a multiple of four on: every row against
+/// four or two key rows at a time.
 #[inline(always)]
-fn tile<const FMA: bool, const N: usize>(p: &Problem<'_>, bk: usize, g0: usize, n: usize, scores: &mut [f32]) {
-    let (l, s, d) = (p.q_len, p.kv_len, p.head_dim);
-    let kv_heads = p.heads / p.n_rep;
-    let out = p.out as *mut f32;
-    let lse = p.lse as *mut f32;
-    let (bi, kh) = (bk / kv_heads, bk % kv_heads);
-    // (query head, row) of tile row `t`.
-    let at = |t: usize| {
-        let g = g0 + t.min(n - 1);
-        (kh * p.n_rep + g / l, g % l)
-    };
+fn tile_scores<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, keys: std::ops::Range<usize>, scores: &mut [f32]) {
+    let (width, d, n) = (p.kv_len, p.head_dim, tile.n);
+    let (bi, kh) = tile.head(p);
     let k_base = bi * p.k.s0 + kh * p.k.s1;
-    let v_base = bi * p.v.s0 + kh * p.v.s1;
     let q_rows: [&[f32]; N] = std::array::from_fn(|t| {
-        let (hi, i) = at(t);
+        let (hi, i) = tile.at(p, t);
         &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i * p.q.s2..][..d]
     });
-
-    let s = tile_extent(p, bi, s, (0..n).map(at));
-
-    // 1. the dot products, every row of the tile against two key rows at
-    // a time, then per row in key order: `* scale + 0.0`, the mask entry
-    // or the causal `-inf`, and the maximum (NaN if any score is NaN).
-    let mut j = 0;
+    let std::ops::Range { start: mut j, end } = keys;
     #[cfg(target_arch = "aarch64")]
     if d % LANES == 0 {
-        j = dot_keys_neon(&q_rows, &p.k, k_base, s, n, scores);
+        j = dot_keys_neon(&q_rows, &p.k, k_base, j..end, width, n, scores);
     }
-    while j + 1 < s {
+    while j + 1 < end {
         let k0 = &p.k.data[k_base + j * p.k.s2..][..d];
         let k1 = &p.k.data[k_base + (j + 1) * p.k.s2..][..d];
         let (d0, d1) = dot_tile2::<FMA, N>(&q_rows, k0, k1);
         for t in 0..n {
-            scores[t * s + j] = d0[t];
-            scores[t * s + j + 1] = d1[t];
+            scores[t * width + j] = d0[t];
+            scores[t * width + j + 1] = d1[t];
         }
         j += 2;
     }
-    if j < s {
+    if j < end {
         let dots = dot_tile::<FMA, N>(&q_rows, &p.k.data[k_base + j * p.k.s2..][..d]);
         for t in 0..n {
-            scores[t * s + j] = dots[t];
+            scores[t * width + j] = dots[t];
         }
     }
-    let mut max = [f32::NEG_INFINITY; N];
+}
+
+/// From the dot products of a tile's rows to their weights: per row in key order `* scale + 0.0`,
+/// the mask entry or the causal `-inf`, and the maximum (NaN if any score is NaN); `exp(score -
+/// max)`, four lanes at a time where the target has NEON (the lanes answer `exp_s`'s bits); each
+/// row's sum in key order, the rows' chains interleaved; and each weight over it.
+#[inline(always)]
+fn tile_weights<const FMA: bool, const N: usize>(
+    p: &Problem<'_>,
+    tile: &Tile,
+    scores: &mut [f32],
+    max: &mut [f32; TILE_ROWS],
+    sum: &mut [f32; TILE_ROWS],
+) {
+    let (width, s, n) = (p.kv_len, tile.s, tile.n);
+    let bi = tile.head(p).0;
     for t in 0..n {
-        let (hi, i) = at(t);
-        let row = &mut scores[t * s..(t + 1) * s];
+        let (hi, i) = tile.at(p, t);
+        let row = &mut scores[t * width..][..s];
         for w in row.iter_mut() {
             *w = *w * p.scale + 0.0;
         }
@@ -847,87 +963,74 @@ fn tile<const FMA: bool, const N: usize>(p: &Problem<'_>, bk: usize, g0: usize, 
             }
         }
         max[t] = row_max(row);
+        exp_shifted(row, max[t]);
     }
-
-    // 2. the weights `exp(score - max)`, four lanes at a time where the
-    // target has NEON (the lanes answer `exp_s`'s bits), then each row's
-    // sum in key order, the rows' chains interleaved.
-    for t in 0..n {
-        exp_shifted(&mut scores[t * s..(t + 1) * s], max[t]);
-    }
-    let mut sum = [0f32; N];
+    let mut total = [0f32; N];
     for j in 0..s {
         for t in 0..n {
-            sum[t] += scores[t * s + j];
+            total[t] += scores[t * width + j];
         }
     }
+    for t in 0..n {
+        sum[t] = total[t];
+        for w in scores[t * width..][..s].iter_mut() {
+            *w /= total[t];
+        }
+    }
+}
 
-    // 3. the weighted sums. `p[j] = w[j] / sum` in place, then the output
-    // in column chunks of `CHUNK` held in registers across every key: each
-    // element is still `sum over j in key order of p[j] * v[j][e]`, one
-    // fused multiply-add per term, from zero.
-    for t in 0..n {
-        for w in scores[t * s..(t + 1) * s].iter_mut() {
-            *w /= sum[t];
+/// The terms of `keys` added to a tile's outputs, in column chunks of `CHUNK` held in registers:
+/// each element is `sum over j in key order of p[j] * v[j][e]`, one fused multiply-add per term,
+/// from the zeros `out` was made with.
+#[inline(always)]
+fn tile_sums<const FMA: bool, const N: usize>(p: &Problem<'_>, tile: &Tile, keys: std::ops::Range<usize>, scores: &[f32]) {
+    let (width, d, n) = (p.kv_len, p.head_dim, tile.n);
+    let (bi, kh) = tile.head(p);
+    let v_base = bi * p.v.s0 + kh * p.v.s1;
+    let r0 = (bi * p.heads + kh * p.n_rep) * p.q_len + tile.g0;
+    // SAFETY: rows `r0 .. r0 + n` of `out` belong to this unit, which only this
+    // call writes (see `try_attend`).
+    let out_rows = unsafe { std::slice::from_raw_parts_mut((p.out as *mut f32).add(r0 * d), n * d) };
+    let p_rows: [&[f32]; N] = std::array::from_fn(|t| &scores[t.min(n - 1) * width..][..tile.s]);
+    let mut e0 = 0;
+    while e0 < d {
+        let w = CHUNK.min(d - e0);
+        let mut acc = [[0f32; CHUNK]; N];
+        for t in 0..n {
+            acc[t][..w].copy_from_slice(&out_rows[t * d + e0..][..w]);
         }
-    }
-    let r0 = (bi * p.heads + kh * p.n_rep) * l + g0;
-    // SAFETY: rows `r0 .. r0 + n` of `out` belong to unit `u`, which only this
-    // call writes (see `try_attend`), and hold the zeros they were made with.
-    let out_rows = unsafe { std::slice::from_raw_parts_mut(out.add(r0 * d), n * d) };
-    // The keys in blocks whose value rows stay in the first cache while every
-    // chunk of columns goes over them: a chunk at a time over all the keys read
-    // a long cache from memory `d / CHUNK` times.
-    let mut j0 = 0;
-    while j0 < s {
-        let j1 = s.min(j0 + (VALUE_BLOCK / d).max(1));
-        let mut e0 = 0;
-        while e0 < d {
-            let w = CHUNK.min(d - e0);
-            let mut acc = [[0f32; CHUNK]; N];
-            for t in 0..n {
-                acc[t][..w].copy_from_slice(&out_rows[t * d + e0..][..w]);
-            }
+        #[cfg(target_arch = "aarch64")]
+        let neon = w == CHUNK;
+        #[cfg(not(target_arch = "aarch64"))]
+        let neon = false;
+        if neon {
             #[cfg(target_arch = "aarch64")]
-            let neon = w == CHUNK;
-            #[cfg(not(target_arch = "aarch64"))]
-            let neon = false;
-            if neon {
-                #[cfg(target_arch = "aarch64")]
-                {
-                    let p_rows: [&[f32]; N] = std::array::from_fn(|t| &scores[t.min(n - 1) * s..][..s]);
-                    chunk_neon(&mut acc, p_rows, &p.v, v_base, e0, j0..j1);
-                }
-            } else if w == CHUNK {
-                for j in j0..j1 {
-                    let v: &[f32; CHUNK] = p.v.data[v_base + j * p.v.s2 + e0..][..CHUNK].try_into().unwrap();
-                    for t in 0..N {
-                        let pj = scores[t.min(n - 1) * s + j];
-                        for e in 0..CHUNK {
-                            acc[t][e] = madd::<FMA>(pj, v[e], acc[t][e]);
-                        }
-                    }
-                }
-            } else {
-                for j in j0..j1 {
-                    let v = &p.v.data[v_base + j * p.v.s2 + e0..][..w];
-                    for t in 0..n {
-                        let pj = scores[t * s + j];
-                        for e in 0..w {
-                            acc[t][e] = madd::<FMA>(pj, v[e], acc[t][e]);
-                        }
+            chunk_neon(&mut acc, p_rows, &p.v, v_base, e0, keys.clone());
+        } else if w == CHUNK {
+            for j in keys.clone() {
+                let v: &[f32; CHUNK] = p.v.data[v_base + j * p.v.s2 + e0..][..CHUNK].try_into().unwrap();
+                for t in 0..N {
+                    let pj = p_rows[t][j];
+                    for e in 0..CHUNK {
+                        acc[t][e] = madd::<FMA>(pj, v[e], acc[t][e]);
                     }
                 }
             }
-            for t in 0..n {
-                out_rows[t * d + e0..][..w].copy_from_slice(&acc[t][..w]);
+        } else {
+            for j in keys.clone() {
+                let v = &p.v.data[v_base + j * p.v.s2 + e0..][..w];
+                for t in 0..n {
+                    let pj = p_rows[t][j];
+                    for e in 0..w {
+                        acc[t][e] = madd::<FMA>(pj, v[e], acc[t][e]);
+                    }
+                }
             }
-            e0 += w;
         }
-        j0 = j1;
-    }
-    for t in 0..n {
-        unsafe { *lse.add(r0 + t) = sum[t].ln() + max[t] };
+        for t in 0..n {
+            out_rows[t * d + e0..][..w].copy_from_slice(&acc[t][..w]);
+        }
+        e0 += w;
     }
 }
 
@@ -1053,31 +1156,30 @@ fn row_max(row: &[f32]) -> f32 {
     if nan { f32::NAN } else { max }
 }
 
-/// The dot products of a tile's first `n` rows with the keys `0..s / 4 * 4`,
-/// four keys at a time, into `scores[t * s + j]`; gives back how many keys that
-/// were. Each is `dot`'s result: the `LANES` partial sums of four products are
+/// The dot products of a tile's first `n` rows with `keys`, four at a time, into
+/// `scores[t * width + j]`; gives back the first key that is left. Each is `dot`'s result: the `LANES` partial sums of four products are
 /// turned round, so that one vector addition adds the next lane to all four.
 /// The head dimension is a multiple of `LANES`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn dot_keys_neon<const N: usize>(q: &[&[f32]; N], k: &Operand<'_>, base: usize, s: usize, n: usize, scores: &mut [f32]) -> usize {
-    let keys = s / 4 * 4;
+fn dot_keys_neon<const N: usize>(q: &[&[f32]; N], k: &Operand<'_>, base: usize, keys: std::ops::Range<usize>, width: usize, n: usize, scores: &mut [f32]) -> usize {
+    let end = keys.start + keys.len() / 4 * 4;
     let d = q[0].len();
-    for j in (0..keys).step_by(4) {
+    for j in (keys.start..end).step_by(4) {
         let rows: [&[f32]; 4] = std::array::from_fn(|c| &k.data[base + (j + c) * k.s2..][..d]);
         let mut t = 0;
         while t < n {
             // As many query rows as the registers hold sums of.
             let m = if n - t == 4 { 2 } else { n - t };
             match m {
-                1 => dot_4keys::<1>([q[t]], &rows, |r, x| scores[(t + r) * s + j..][..4].copy_from_slice(&x)),
-                2 => dot_4keys::<2>([q[t], q[t + 1]], &rows, |r, x| scores[(t + r) * s + j..][..4].copy_from_slice(&x)),
-                _ => dot_4keys::<3>([q[t], q[t + 1], q[t + 2]], &rows, |r, x| scores[(t + r) * s + j..][..4].copy_from_slice(&x)),
+                1 => dot_4keys::<1>([q[t]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
+                2 => dot_4keys::<2>([q[t], q[t + 1]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
+                _ => dot_4keys::<3>([q[t], q[t + 1], q[t + 2]], &rows, |r, x| scores[(t + r) * width + j..][..4].copy_from_slice(&x)),
             }
             t += m;
         }
     }
-    keys
+    end
 }
 
 /// Four key rows with each of `M` query rows, all of one length, a multiple of
@@ -1487,6 +1589,7 @@ fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
     d.set_item("tile_rows", TILE_ROWS)?;
     d.set_item("blas_calls", BLAS_CALLS.load(Ordering::Relaxed))?;
     d.set_item("prefill_tiles", PREFILL_TILES.load(Ordering::Relaxed))?;
+    d.set_item("prefill_blocks", PREFILL_BLOCKS.load(Ordering::Relaxed))?;
     Ok(d.into_any().unbind())
 }
 
