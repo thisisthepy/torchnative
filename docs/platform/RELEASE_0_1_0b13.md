@@ -113,14 +113,38 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 - The limits section 7 of [`RELEASE_0_1_0b12.md`](RELEASE_0_1_0b12.md) carries
   still stand where nothing above names them.
 
-## 7. Wheels
+## 7. Documentation corrected
+
+- Which fusions of a decode step are written and what is left (#536).
+- `bfloat16` subnormals become zero on `mps` in hardware, as in upstream (#549).
+- What the quality of Google's QAT checkpoint was measured with, and why its logits
+  alone do not judge it (#596, #602).
+- How the compile learns which sizes vary, and what a kept graph depends on
+  ([`../SPEC.md`](../SPEC.md) S1.15 and S1.17; #611, #639).
+
+## 8. Measured but not implemented
+
+- **Memory of a drafter.** Of the 0.5 GB that Gemma 4 E4B's drafter adds, 256 MB are
+  its table in `float32`. Leaving it in its file is written and not in this version
+  (#673).
+- Carried over from 0.1.0b12, not measured again for this release:
+  - **`torch.compile` through the stock path.** The structural reason is in
+    [`../graph/COMPILE.md`](../graph/COMPILE.md): PEP 523 frame evaluation is not
+    available to a Limited-API extension. The compile this version uses goes through
+    the engine of SPEC S1.8, which does not need it.
+  - **Architecture coverage.** [`../architectures/ARCH100.md`](../architectures/ARCH100.md)
+    measured 215 of 297 `transformers` architectures forwarding and 82 not. That
+    document is a frozen baseline; `docs/numerics/AGREE2.md` (2026-09-12) measured 297
+    of 297 forwarding and 288 of 290 judgeable ones agreeing numerically.
+
+## 9. Wheels
 
 The same thirteen as 0.1.0b12: nine `cp313-abi3` wheels (macOS arm64, Android
 arm64, iOS device and simulator, manylinux x86_64 and aarch64, Windows amd64 and
 arm64, Pyodide) and four `cp315-cp315t` ones (macOS arm64, manylinux x86_64 and
 aarch64, Android arm64).
 
-## 8. Gate at this head
+## 10. Gate at this head
 
 The batch that made this head passed the full gate (#676). The wheels are checked
 by the release run of `publish-pypi.yml`, first as a dry run.
