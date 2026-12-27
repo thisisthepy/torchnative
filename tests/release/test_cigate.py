@@ -956,6 +956,24 @@ def test_the_linux_job_runs_the_linux_example_on_the_shim_after_the_gate():
     assert "HF_HUB_OFFLINE" not in body, body
 
 
+def test_the_linux_job_runs_the_transformers_suites_with_the_newest_release():
+    """Issue #639: a transformers release broke kept graphs and drafting, and the gate, which pins one version,
+    could not notice. The step runs after the gate, on the shim, in a venv of its own, and its exit code counts.
+    What this cannot see: whether a suite that also hangs on transformers' insides is missing from the list."""
+    steps = _yaml()["jobs"]["linux"]["steps"]
+    runs = [str(s.get("run", "")) for s in steps]
+    found = [i for i, r in enumerate(runs) if "newest-venv" in r]
+    assert len(found) == 1, found
+    step, body = steps[found[0]], runs[found[0]]
+    assert found[0] > [k for k, r in enumerate(runs) if "tests/run.sh" in r][0]
+    assert "always()" in str(step.get("if", "")) and not step.get("continue-on-error"), step
+    assert "install --quiet --upgrade transformers" in body and "transformers==" not in body, body
+    assert "torchnative/python:" in body and "|| true" not in body and "rc=$?" in body and "exit $rc" in body, body
+    suites = re.findall(r"tests/\S+?/test_\w+\.py", body)
+    assert "tests/export/test_kept_graphs.py" in suites and "tests/export/test_compile_drafting.py" in suites, suites
+    assert all((REPO / name).is_file() for name in suites), suites
+
+
 # ---------------------------------------------------------------------------
 # The Android cross-build job (issue #350, step R3)
 # ---------------------------------------------------------------------------
