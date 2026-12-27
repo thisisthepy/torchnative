@@ -470,10 +470,26 @@ entirely. That is the mechanism, and the 0-of-393216 at vocabulary width is the 
 The consequence for §4 is bounded and measured: it moves the SmolLM2 loss by 2.1e-05, i.e.
 1.6e-06 relative.
 
-#### 5.4.1 It is now watched, and the fix is still not attempted
+**Since #675** the last-axis path takes its sum in `f64` and rounds it once. The aim is not
+upstream's bits, for the reason above, but the true value: the serial `f32` sum lost the small terms
+of a vocabulary and gave every entry of a row too high. Against `float64`, 64 rows with one large
+entry each, on an M1:
 
-Everything above stands. The `float32` residual is **not** fixed and should not be, the argument
-in the paragraph above is the whole reason, and it has not weakened.
+```
+entries     before, mean / largest     now, mean / largest       upstream 2.15, mean / largest
+  32000     +6.3e-05 / 1.9e-04         -4.7e-08 / 2.6e-06        +1.6e-05 / 5.1e-05
+ 262144     +5.9e-04 / 1.4e-03         +2.0e-08 / 2.6e-06        +1.4e-04 / 3.6e-04
+```
+
+What still differs from upstream is upstream's own rounding. The strided path is left as it was: there
+upstream adds one term after another in `f32` too, and the two agree bit for bit at these widths
+(`[49152, 24]` and `[262144, 24]` along axis 0). `tests/ops/test_log_softmax_sum.py` holds the
+last-axis result against `float64`.
+
+#### 5.4.1 It is now watched
+
+The `float32` residual against upstream is not closed bit for bit and should not be; #675 took
+away this side's share of it.
 
 What did change is the last clause of the second paragraph: *"no case in this file sees it because
 the widest `float32` case is 6 elements."* That was true, and it meant this number lived only in
@@ -485,14 +501,14 @@ _log_softmax(float32, [1, 49152] -- REAL VOCABULARY WIDTH)
     49152 deterministic LCG values in [-8, 8], with one 15.0 so the row's largest
     log-probability is -1.330504 and the relative error is not divided away
 
-    measured   all 49152 elements differ
-               worst |d| = 4.39e-05      ceiling 9e-05
-               worst rel = 3.29e-05      ceiling 7e-05
+    measured   all 49152 elements differ      since #675    before it
+               worst |d|                      1.53e-05      4.39e-05      ceiling 3.5e-05
+               worst rel                      1.08e-05      3.29e-05      ceiling 2.5e-05
 ```
 
-**3.29e-05 is three times `dtypes.py`'s `float32` rtol of 1e-5**, which is the point: under the
-default pipeline this case is a failure, and it is not one. The ceilings are the measured values
-with roughly 2× headroom, so re-measurement noise does not move them and a real regression does.
+**1.08e-05 is still above `dtypes.py`'s `float32` rtol of 1e-5**: under the default pipeline this
+case is a failure, and it is not one. The ceilings lie between the two columns, so a return to the
+serial `f32` sum fails.
 
 The comparator is `_bounded_divergence(max_abs, max_rel)`, and it is new. Two comparators already
 existed for the two ordinary answers, the default pipeline ("agree within the dtype's tolerance")
