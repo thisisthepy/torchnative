@@ -857,7 +857,9 @@ fn block<const FMA: bool>(p: &Problem<'_>, bk: usize, g0: usize, n: usize, score
         longest = longest.max(tile.s);
     }
     // Both a multiple of four keys, which `dot_keys_neon` takes at a time.
-    let part = (VALUE_BLOCK / p.head_dim).next_multiple_of(4);
+    static FLOATS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let floats = *FLOATS.get_or_init(|| std::env::var("TORCHNATIVE_SDPA_BLOCK_FLOATS").ok().and_then(|raw| raw.trim().parse().ok()).unwrap_or(VALUE_BLOCK));
+    let part = (floats / p.head_dim).max(1).next_multiple_of(4);
 
     // 1. the dot products.
     for j0 in (0..longest).step_by(part) {
