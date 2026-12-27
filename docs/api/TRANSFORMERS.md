@@ -181,6 +181,9 @@ accelerator (cuda, then mps, then npu) in module order up to `max_memory[dev]`
 (default 0.8 of what the device reports; the npu has no probe, so it needs
 `max_memory`) and puts the rest on `cpu`; embedding and head that are one tied
 tensor stay together.
+A mixture of experts does not go to mps by itself, where it is slower than on
+`cpu` (issue #685): name mps in `max_memory`, give a device, or ask for expert
+tiers.
 
 Each placement unit (the shallowest module whose tensors share a device) gets a
 forward pre-hook that moves its tensor arguments to its device, so activations,

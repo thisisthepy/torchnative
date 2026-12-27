@@ -350,7 +350,7 @@ def test_index_put_left_the_readback_list():
     it."""
     refused = set(_C._shim_mps_host_readback_ops())
     assert "aten.index_put_.default" not in refused
-    for op in ("aten.index_add_.default", "aten.index_add.default", "aten.scatter.src",
+    for op in ("aten.scatter.src",
                "aten.masked_scatter.default"):
         assert op in refused, op
     assert set(_C._shim_mps_readback_but_allowed()) == {

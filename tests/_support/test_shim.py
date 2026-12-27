@@ -26824,6 +26824,10 @@ _MPS_READBACK_HELPERS = (
 # Functions that hold a marker but do **not** read a dispatched tensor, each
 # with the reason. Kept as data rather than as a filter in the scan so that the
 # scan cannot quietly grow an excuse: adding a name here is a visible edit.
+_HOST_HALF = ("the CPU half of a kernel, reached only from the router `%s` when the "
+              "operand is on the CPU; test_mpsmoe.py checks the router is its only "
+              "caller and counts an mps call's downloads (#685).")
+
 _MPS_READBACK_EXEMPT = {
     "rms_norm_rows": "the host branch of the replay's fused RMSNorm; its only "
                      "caller, `rms_norm_f32_fused`, returns before it unless "
@@ -26894,6 +26898,15 @@ _MPS_READBACK_EXEMPT = {
         "to `index_put_on_device`. test_mpsindexput.py checks the router is its "
         "only caller and counts an mps call's downloads (1, the validation "
         "vector).",
+    "topk_on_host": _HOST_HALF % "topk_default",
+    "one_hot_on_host": _HOST_HALF % "one_hot_default",
+    "nonzero_on_host": _HOST_HALF % "nonzero_default",
+    "where_on_host": _HOST_HALF % "where_default",
+    "index_add_on_host": _HOST_HALF % "index_add_common",
+    "mask_counts_readback":
+        "reads the hit counts `nonzero_on_device` computed on the device, one per "
+        "64 mask elements: their sum is the length of the result, a shape and "
+        "therefore a host value. test_mpsmoe.py counts the download.",
     "gather_on_host":
         "the CPU half of aten.gather.default, reached only from the router "
         "`gather_default` when `self` is on the CPU; test_mpsindex.py checks "
@@ -27319,8 +27332,9 @@ def test_every_host_readback_in_aten_is_classified():
 def test_an_mps_op_that_would_compute_on_the_cpu_is_refused_and_names_the_op():
     """The gate, from the caller's side.
 
-    `nonzero` is the op docs/devices/VULKAN3.md §3 caught returning a correct value
-    from the CPU under an `mps` label; `scatter.src` is the second name here.
+    `sort` and `scatter.src`. The first name used to be `nonzero`, the op
+    docs/devices/VULKAN3.md §3 caught returning a correct value from the CPU
+    under an `mps` label; it computes on Metal since #685 (test_mpsmoe.py).
     It replaced `gather`, which left the list in issue #32 by moving onto the
     device (test_mpsindex.py pins that); `scatter.src` is still a host
     readback.
@@ -27337,7 +27351,7 @@ def test_an_mps_op_that_would_compute_on_the_cpu_is_refused_and_names_the_op():
     on the CPU is untouched -- the gate is scoped to Metal arguments, so a
     version of it that fired everywhere would pass the first two.
 
-    **Removing the gate puts `nonzero` and `scatter.src` back to answering
+    **Removing the gate puts `sort` and `scatter.src` back to answering
     correctly off the CPU with `mps` on the label**, which is what this test
     fails to notice if the arm in `aten_dispatch` is deleted -- verified by
     deleting it, not by assuming.
@@ -27351,9 +27365,9 @@ def test_an_mps_op_that_would_compute_on_the_cpu_is_refused_and_names_the_op():
     index = d("aten._to_copy.default",
               _C._tensor_from_flat([0.0, 1.0, 1.0, 0.0], [2, 2], _C.int64),
               device=mps)
-    for op in ("aten.nonzero.default", "aten.scatter.src"):
+    for op in ("aten.sort.default", "aten.scatter.src"):
         try:
-            d(op, a) if op == "aten.nonzero.default" else d(op, a, 1, index, a)
+            d(op, a) if op == "aten.sort.default" else d(op, a, 1, index, a)
         except NotImplementedError as e:
             message = str(e)
             assert op in message, message
@@ -27382,12 +27396,13 @@ def test_the_mps_refusal_list_is_not_empty_and_covers_the_named_regressions():
     assert len(ops) > 40, len(ops)
     assert len(set(ops)) == len(ops), "duplicate entries"
     assert ops == sorted(ops), "kept sorted so a diff is readable"
-    for named in ("aten.nonzero.default", "aten.scatter.src",
-                  "aten.where.default", "aten.sort.default"):
+    for named in ("aten.masked_select.default", "aten.scatter.src", "aten.sort.default"):
         assert named in ops, named
     # `gather` and `index.Tensor` left in issue #32 by moving onto the device
     # (test_mpsindex.py); named for the reason the softmax pair is below.
-    for moved in ("aten.gather.default", "aten.index.Tensor"):
+    # The router and expert loop of a mixture of experts left in #685 (test_mpsmoe.py).
+    for moved in ("aten.gather.default", "aten.index.Tensor", "aten.topk.default", "aten.nonzero.default",
+                  "aten.where.default", "aten.one_hot.default", "aten.index_add_.default"):
         assert moved not in ops, moved
     # `_softmax` and `_safe_softmax` were on this list and are not any more:
     # they were rewritten onto the device (docs/devices/MPSATTN.md), which is the only
