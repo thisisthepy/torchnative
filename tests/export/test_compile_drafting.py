@@ -129,6 +129,51 @@ def test_every_check_runs_from_the_graphs_and_the_tokens_are_the_same():
     _check_from_the_graphs(model, _llama(1, layers=1), (1, 2, 3))
 
 
+def test_the_drafter_itself_runs_from_two_graphs():
+    """Gemma 4's drafter: one graph up to the sliding window and one past it, for any number of tokens
+    held in a cache of any size, and the numbers of the uncompiled drafter."""
+    pair = _gemma()
+    if pair is None:
+        return
+    model, drafter = pair
+    before, inside = dict(vars(drafter.model)), drafter.model
+    fast = in_background(model, assistant_model=_drafting(drafter, 3))
+    background = fast.torchnative_compile["background"]
+    assert background.wait(300), background.error
+    compiled = background.compiled_drafter
+    engine = compiled.engine
+    assert engine.stats["translate"] == 2 and engine.stats["fail"] == 0, engine.stats
+    replay_stats(reset=True)
+    made = 0
+    for n in (2, 9, 15, 16, 17, 40):  # the window is 16
+        for room in (256, 512, 1024):
+            hit, missed = engine.stats["hit"], engine.stats.get("missed", 0)
+            got = _ask(fast, _ids(n), assistant_model=drafter, past_key_values=static_cache(model.config, room))
+            assert torch.equal(got, _ask(model, _ids(n))), (n, room)
+            assert engine.stats["hit"] > hit and engine.stats.get("missed", 0) == missed, (n, room, engine.stats)
+            made += 1
+    # No size is recorded for a caller. The model's own checks may record one, once for each call.
+    stats, own = replay_stats(), engine.stats["hit"]
+    assert stats["eager"] == 0 and stats["integer_records"] <= made and own > 4 * made, stats
+    replay_stats(reset=True)
+    states = {kind: tuple(torch.randn(1, 1, 64, width) for _ in range(2)) for kind, width in
+              (("sliding_attention", 16), ("full_attention", 32))}
+    for held in (3, 16, 17, 50):
+        call = dict(inputs_embeds=torch.randn(1, 1, 64), position_ids=torch.tensor([[held]]), use_cache=False,
+                    shared_kv_states={kind: tuple(x[:, :, :held] for x in pair) for kind, pair in states.items()})
+        hit = engine.stats["hit"]
+        with torch.no_grad():
+            got, want = compiled.view()(**call), drafter(**call)
+        assert got.logits.equal(want.logits) and got.last_hidden_state.equal(want.last_hidden_state), held
+        assert engine.stats["hit"] == hit + 1
+    assert replay_stats()["integer_records"] == 0, replay_stats()
+    assert drafter.model is inside and vars(inside).keys() == before.keys() and "forward" not in vars(inside)
+    background.stop()
+    assert not engine.entries
+    got = _ask(fast, _ids(), assistant_model=drafter)
+    assert torch.equal(got, _ask(model, _ids())), "after stop"
+
+
 def test_a_drafter_that_is_always_right_needs_fewer_calls():
     model = _llama(0)
     ids, calls = _ids(), []
