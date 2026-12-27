@@ -67,6 +67,7 @@ mod half_linear;
 mod tanh_lanes;
 mod host_rows;
 mod decoder_layer;
+mod float_run;
 mod skinny_gemm;
 mod extremum_index;
 mod storage;
