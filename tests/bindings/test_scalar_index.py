@@ -4,6 +4,15 @@ Upstream's index walk reads such a tensor and calls `select`. The expected value
 PyTorch 2.13.0 gives for the same lines, on the CPU and on mps.
 """
 
+import os
+import pathlib
+import sys
+
+os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
+_REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+sys.path.insert(0, str(_REPO / "torchnative" / "python"))
+
+import test_shim  # noqa: F401  (installs the shim under test)
 import torch
 
 import _skip
