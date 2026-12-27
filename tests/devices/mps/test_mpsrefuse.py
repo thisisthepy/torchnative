@@ -52,7 +52,8 @@ import dtypes as dt_utils  # noqa: E402
 REPO = os.path.join(os.path.join(str(next(p for p in __import__("pathlib").Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())), "tests"),
                     "..")
 
-# The ten, as data. Grown only by a visible edit here, and asserted in both
+# The ten, as data, less `topk`, which computes on Metal since #685
+# (test_mpsmoe.py). Grown only by a visible edit here, and asserted in both
 # directions against the artefact's own table.
 NEWLY_REFUSED = (
     "aten.argsort.default",
@@ -64,7 +65,6 @@ NEWLY_REFUSED = (
     "aten.scatter_.src",
     "aten.scatter_.value",
     "aten.sort.default",
-    "aten.topk.default",
 )
 
 # §6's column order, and the note cross-check below depends on it.
@@ -130,8 +130,6 @@ def _call(op, dtype, device=None):
         return (0,), {}
     if op == "aten.argsort.stable":
         return (True, 0), {}
-    if op == "aten.topk.default":
-        return (2,), {}
     if op == "aten.floor_divide.default":
         return (_tensor(_other_for(dtype), dtype, device),), {}
     if op == "aten.floor_divide.Scalar":
@@ -176,9 +174,6 @@ for key, case in req.items():
             v = flat(torch.ops.aten.argsort(t, 0))
         elif op == "aten.argsort.stable":
             v = flat(torch.ops.aten.argsort(t, stable=True, dim=0))
-        elif op == "aten.topk.default":
-            r = torch.ops.aten.topk(t, 2)
-            v = flat(r[0]) + flat(r[1])
         elif op == "aten.floor_divide.default":
             v = flat(torch.ops.aten.floor_divide(t, other))
         elif op == "aten.floor_divide.Scalar":
@@ -222,7 +217,7 @@ def _shim_values(op, dtype):
     args, kwargs = _call(op, dtype)
     t = _tensor(_values_for(dtype), dtype)
     r = _C._aten_dispatch(op, t, *args, **kwargs)
-    if op in ("aten.sort.default", "aten.topk.default"):
+    if op == "aten.sort.default":
         return _flat(r[0]) + _flat(r[1])
     if op in ("aten.scatter_.src", "aten.scatter_.value"):
         return _flat(t)

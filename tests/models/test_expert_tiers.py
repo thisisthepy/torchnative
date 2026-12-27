@@ -260,17 +260,6 @@ def test_mps_hot_and_cpu_cold_tokens_equal_cpu_reference():
     if not torch.backends.mps.is_available():
         _skip.skip("no mps on this host")
         return
-    try:
-        _mps_hot_and_cpu_cold()
-    except NotImplementedError as error:
-        # Only this refusal is known. Anything else on the way to it fails the test.
-        if not str(error).startswith(tuple(
-                f"aten.{op}.default: not implemented for the mps device" for op in ("topk", "one_hot"))):
-            raise
-        _skip.skip(f"no MoE model runs on mps yet: {str(error).split(':')[0]} is refused there (issue #685)")
-
-
-def _mps_hot_and_cpu_cold():
     _ckpt()
     from torch import nn  # noqa: F401
     for kw in ({"hot_experts": 3}, {"hot_experts": 0}, {"hot_experts": 8}, {"hot_experts": 3, "overlap": True},
@@ -300,6 +289,35 @@ def _mps_hot_and_cpu_cold():
                                                 max_memory={"mps": 400_000}, hot_experts=2).eval()
     assert m.torchnative_expert_map, m.torchnative_device_map
     assert torch.equal(_gen(m), _state["ref"])
+
+
+def test_a_small_mixtral_and_a_small_qwen3_moe_generate_on_mps():
+    """Whole models on mps (#685), with transformers' eager expert loop: the
+    tokens of the cpu, and its logits up to the last bits of float32."""
+    if not torch.backends.mps.is_available():
+        _skip.skip("no mps on this host")
+        return
+    from transformers import AutoModelForCausalLM, MixtralConfig, Qwen3MoeConfig
+    shared = {k: v for k, v in _CFG.items() if k in (
+        "vocab_size", "hidden_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads",
+        "max_position_embeddings", "tie_word_embeddings", "num_experts_per_tok")}
+    ids = torch.tensor(_IDS)
+    for config in (Qwen3MoeConfig(**_CFG), MixtralConfig(num_local_experts=8, intermediate_size=48, **shared)):
+        torch.manual_seed(0)
+        config._experts_implementation = "eager"
+        model = AutoModelForCausalLM.from_config(config).eval()
+        with torch.no_grad():
+            for p in model.parameters():
+                p.normal_(0.0, 0.3)
+            logits, tokens = model(ids).logits, _gen(model)
+            model.to("mps")
+            there = model(ids.to("mps")).logits
+            answer = model.generate(ids.to("mps"), attention_mask=torch.ones_like(ids).to("mps"),
+                                    max_new_tokens=_NEW, min_new_tokens=_NEW, do_sample=False)
+        assert there.device.type == answer.device.type == "mps"
+        gap = (there.cpu() - logits).abs().max().item()
+        assert gap < 1e-4 * logits.abs().max().item(), (config.model_type, gap)
+        assert torch.equal(answer.cpu(), tokens), (config.model_type, answer, tokens)
 
 
 # ---- disk tier: cold experts read from the checkpoint on demand (issue #531, stage 2b) ----

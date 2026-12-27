@@ -293,3 +293,28 @@ bfloat16 의 비정규수는 float32 로도 비정규수라서, 넓혀서 계산
 
 NaN 끼리는 같은 것으로 셌다. 그래서 고치지 않는다. CPU 와 맞추려면 GPU 에서 정수 연산으로 부동소수점
 곱셈을 흉내 내야 하고, 그러면 upstream 의 `mps` 와는 달라진다.
+
+## 9. MoE 라우터와 전문가 반복문이 GPU 에서 돈다 (이슈 #685)
+
+`topk`, `one_hot`, `nonzero`, 인자 하나짜리 `where`, `index_add(_)` 는 거절 목록에서 빠졌습니다.
+transformers 의 Mixtral 과 Qwen3-MoE 가 라우터와 전문가 반복문에서 부르는 연산입니다.
+
+- **`topk`, `nonzero`**: 자체 Metal 커널입니다(`select_metal.rs`). `topk` 는 64개 묶음 안에서 순위를
+  센 뒤 묶음을 둘씩 합치고, 순위가 `k` 이상인 항목은 바로 버립니다.
+- **`one_hot`, `index_add`**: candle 의 장치 연산입니다.
+- **호스트로 읽는 것**: `topk` 는 없습니다. 나머지는 호출마다 한 번이며, 인덱스의 최솟값과 최댓값(범위
+  검사) 또는 0이 아닌 원소의 개수(결과의 길이)입니다.
+
+**Apple 의 MPSGraph 를 쓰지 않은 이유.** `topK` 는 macOS 12, `bottomK` 는 macOS 14 부터 있지만 SDK
+헤더는 동점의 순서와 NaN 의 자리를 약속하지 않습니다. 그래프는 자기 명령 인코더에 기록하는데 candle 의
+버퍼는 candle 의 펜스로만 순서가 지켜지므로, 호출할 때마다 큐를 비우고 기다려야 합니다. PyTorch 의
+`Sort.mm` 도 자체 Metal 커널을 씁니다.
+
+**동점의 순서.** 앞 위치가 먼저입니다. 공식 문서는 순서를 약속하지 않지만 upstream 의 `mps` 가 잰 모든
+경우에 이렇게 답했습니다. upstream 의 CPU 는 다른 순서로 답하므로(docs/models/SAMPLING.md §4.2), 동점이
+있으면 CPU 와 `mps` 의 인덱스가 다를 수 있습니다. `sorted=False` 도 정렬된 답입니다.
+
+`cuda` 에서는 `topk`, `nonzero`, `where` 가 여전히 이름을 대고 거절합니다.
+
+<!-- DOCWATCH: symbol-in-file torchnative/rust/torch_c/src/aten.rs topk_on_device present -->
+<!-- DOCWATCH: symbol-in-file torchnative/rust/torch_c/src/aten.rs nonzero_on_device present -->
