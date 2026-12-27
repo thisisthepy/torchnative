@@ -172,10 +172,16 @@ class _OnThisThread:
 def _compiling_for_itself():
     """Let `torch.compiler.is_compiling()` be true for a compiling thread only. Dynamo sets it for the whole
     process, and what a caller runs meanwhile would take the ways of a trace: `kernels`, which transformers'
-    layers are wrapped in since 5.24, then writes into a variable that the trace has just read."""
+    layers are wrapped in since 5.24, then writes into a variable that the trace has just read.
+
+    The name is private to torch: without it the compile goes on as torch has it, with one line in the log."""
     import torch
 
-    session = torch.compiler._compile_session_context
+    session = getattr(torch.compiler, "_compile_session_context", None)
+    if session is None:
+        logger.warning("this torch marks a compile in a way that is not known here; "
+                       "a caller during the compile may spoil it, and the model then runs uncompiled")
+        return
 
     @contextlib.contextmanager
     @functools.wraps(session)

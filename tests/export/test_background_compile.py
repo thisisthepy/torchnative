@@ -10,6 +10,7 @@ import ctypes
 import gc
 import os
 import pathlib
+import subprocess
 import sys
 import threading
 import time
@@ -96,6 +97,34 @@ def test_only_the_compiling_thread_is_compiling():
     assert seen == {True: {False}, False: {True}}, seen
     assert not torch.compiler.is_compiling()
     background.stop()
+
+
+def test_a_torch_without_the_private_name_still_compiles():
+    """The mark of the compiling thread hangs on a private name of torch. This fails when the name disappears,
+    and shows that a model is then compiled as before, with a line in the log."""
+    assert hasattr(torch.compiler, "_compile_session_context"), "torch renamed it: mark the thread another way"
+    source = "\n".join((
+        "import torch",
+        "from test_background_compile import _ask, _model, _state",
+        "from torchnative.compile import background, in_background",
+        "session = torch.compiler._compile_session_context",
+        "del torch.compiler._compile_session_context",
+        "background._compiling_for_itself()",
+        "torch.compiler._compile_session_context = session  # Dynamo's own calls need it",
+        "plain = _model()",
+        "fast = in_background(plain)",
+        "work, engine = _state(fast)",
+        "assert work.wait(300), work.error",
+        "assert torch.compiler._compile_session_context is session",
+        "assert engine.stats['translate'] == 3, engine.stats",
+        "ids = torch.arange(3, 12)[None]",
+        "assert torch.equal(_ask(fast, ids), _ask(plain, ids))",
+        "work.stop()",
+    ))
+    done = subprocess.run([sys.executable, "-c", source], capture_output=True, text=True, timeout=400,
+                          cwd=pathlib.Path(__file__).parent)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "not known here" in done.stderr, done.stderr[-2000:]
 
 
 def test_each_graph_is_compiled_once():
