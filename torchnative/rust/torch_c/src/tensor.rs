@@ -4105,6 +4105,11 @@ impl PyTensorBase {
         PyTensorBase::elem_count(self)
     }
 
+    /// Upstream's other name for `numel`; transformers asks by it when it saves tied weights.
+    fn nelement(&self) -> usize {
+        PyTensorBase::elem_count(self)
+    }
+
     #[pyo3(signature = (dim = None))]
     fn size<'py>(&self, py: Python<'py>, dim: Option<isize>) -> PyResult<Bound<'py, PyAny>> {
         match dim {
