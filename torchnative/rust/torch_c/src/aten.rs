@@ -25077,10 +25077,7 @@ fn topk_on_device(
         #[cfg(target_vendor = "apple")]
         let positions = crate::select_metal::topk_positions(&lanes, k, largest).map_err(e)?;
         #[cfg(not(target_vendor = "apple"))]
-        let positions: Tensor = {
-            let _ = largest;
-            return Err(refuse_metal_only(OP, source.device()));
-        };
+        let positions = no_metal(largest).map_err(e)?;
         let last = lanes.rank() - 1;
         let place = |t: Tensor| if shape.is_empty() { t.reshape(()) } else { t.transpose(dim, last)?.contiguous() };
         (
@@ -25096,13 +25093,21 @@ fn topk_on_device(
     Ok(values_indices_type(py, &TOPK_RESULT, "topk")?.bind(py).call1(pair)?.unbind())
 }
 
-/// Refuse an operator whose device half exists for Metal only.
+/// Stands where a kernel of `select_metal` would: a build without Metal has no
+/// tensor on Metal, so nothing gets here.
+#[cfg(not(target_vendor = "apple"))]
+fn no_metal(_largest: bool) -> candle_core::Result<Tensor> {
+    candle_core::bail!("this build has no Metal")
+}
+
+/// Refuse an operator whose device half exists for Metal only, or has run on
+/// no other device yet.
 fn refuse_metal_only(op: &str, device: &Device) -> PyErr {
     let label = accelerator_label(device);
     not_implemented(format!(
-        "{op}: not implemented for the {label} device. The kernels that compute it on a device are \
-         Metal's; on {label} it would have to read the tensor back to host memory and compute there, \
-         which this build refuses rather than doing silently. Move the tensor with .cpu()."
+        "{op}: not implemented for the {label} device. Its device half is written for Metal and has \
+         run on no other device; the host half reads the tensor back to host memory, which this build \
+         refuses rather than doing silently. Move the tensor with .cpu()."
     ))
 }
 
@@ -29631,7 +29636,7 @@ fn index_add_common(
     index_add_on_host(py, OP, &receiver, dim, &index, &source, alpha, in_place)
 }
 
-/// `index_add` on a device (issue #685): candle's `index_add`, which adds the
+/// `index_add` on Metal (issue #685): candle's `index_add`, which adds the
 /// rows in index order in the storage dtype, as the host loop does. The
 /// integers add in `int64` and wrap when narrowed; `bool` is a logical or.
 /// The index's least and greatest entry are reduced on the device and read
@@ -29653,6 +29658,9 @@ fn index_add_on_device(
         let borrowed = receiver.borrow();
         (borrowed.tag(), borrowed.tensor()?.clone())
     };
+    if !crate::device::is_metal(base.device()) {
+        return Err(refuse_metal_only(op, base.device()));
+    }
     let (dims, storage) = (base.dims().to_vec(), base.dtype());
     let rows = source.tensor()?;
     let picks = index
@@ -33628,7 +33636,7 @@ fn one_hot_default(
     one_hot_on_host(py, t, num_classes as i64)
 }
 
-/// `one_hot` on a device (issue #685): the classes compared with
+/// `one_hot` on Metal (issue #685): the classes compared with
 /// `0..num_classes`. The least and greatest class are reduced on the device
 /// and read once, for the checks and for `num_classes=-1`: a class out of
 /// range would be a row of zeros, not an error. Upstream's mps raises there
@@ -33638,6 +33646,9 @@ fn one_hot_on_device(t: &Tensor, num_classes: i64) -> PyResult<Tensor> {
     const OP: &str = "aten.one_hot.default";
     let e = |e| candle_err(OP, e);
     let refuse = |text: &'static str| Err(pyo3::exceptions::PyRuntimeError::new_err(text));
+    if !crate::device::is_metal(t.device()) {
+        return Err(refuse_metal_only(OP, t.device()));
+    }
     let mut classes = num_classes;
     if t.elem_count() == 0 {
         if classes == -1 {

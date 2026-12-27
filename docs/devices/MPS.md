@@ -314,7 +314,10 @@ transformers 의 Mixtral 과 Qwen3-MoE 가 라우터와 전문가 반복문에�
 경우에 이렇게 답했습니다. upstream 의 CPU 는 다른 순서로 답하므로(docs/models/SAMPLING.md §4.2), 동점이
 있으면 CPU 와 `mps` 의 인덱스가 다를 수 있습니다. `sorted=False` 도 정렬된 답입니다.
 
-`cuda` 에서는 `topk`, `nonzero`, `where` 가 여전히 이름을 대고 거절합니다.
+`cuda` 에서는 다섯 연산 모두 여전히 이름을 대고 거절합니다. 아직 아무도 거기서 돌려 보지 않았습니다.
+
+**빠르지는 않습니다.** MoE 모델 전체는 M1 에서 `mps` 가 CPU 보다 느립니다. 8층짜리 임의 가중치
+Qwen3-MoE 가 `mps` 에서 초당 2.6토큰, CPU 에서 12.4토큰입니다(한 번씩 잼).
 
 <!-- DOCWATCH: symbol-in-file torchnative/rust/torch_c/src/aten.rs topk_on_device present -->
 <!-- DOCWATCH: symbol-in-file torchnative/rust/torch_c/src/aten.rs nonzero_on_device present -->
