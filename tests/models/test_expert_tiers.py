@@ -260,10 +260,17 @@ def test_mps_hot_and_cpu_cold_tokens_equal_cpu_reference():
     if not torch.backends.mps.is_available():
         _skip.skip("no mps on this host")
         return
-    refused = set(torch._C._shim_mps_host_readback_ops()) & {"aten.topk.default", "aten.one_hot.default"}
-    if refused:
-        _skip.skip(f"no MoE model runs on mps yet: {sorted(refused)} are refused there (issue #685)")
-        return
+    try:
+        _mps_hot_and_cpu_cold()
+    except NotImplementedError as error:
+        # Only this refusal is known. Anything else on the way to it fails the test.
+        if not str(error).startswith(tuple(
+                f"aten.{op}.default: not implemented for the mps device" for op in ("topk", "one_hot"))):
+            raise
+        _skip.skip(f"no MoE model runs on mps yet: {str(error).split(':')[0]} is refused there (issue #685)")
+
+
+def _mps_hot_and_cpu_cold():
     _ckpt()
     from torch import nn  # noqa: F401
     for kw in ({"hot_experts": 3}, {"hot_experts": 0}, {"hot_experts": 8}, {"hot_experts": 3, "overlap": True},

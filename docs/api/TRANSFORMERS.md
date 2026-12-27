@@ -200,7 +200,7 @@ split whose greedy tokens equal the all-cpu run (skipped without mps).
 
 ### 8.1 MoE expert tiers (issue #531, stage 2)
 
-**Not on MPS yet (issue #685).** No MoE model runs there: the router's `topk`, and `one_hot`
+**Not on MPS yet (issue #685).** A small Mixtral and a small Qwen3-MoE do not generate there: the router's `topk`, and `one_hot`
 after it, have no GPU kernel here and are refused, with tiers or without. What this section
 says about MPS was measured on upstream's torch only. The CPU, with the disk tier, works.
 
