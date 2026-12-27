@@ -6,16 +6,19 @@ multiplied from the file they lie in, and Gemma 4 runs, its QAT checkpoints from
 their packed integers.** The range is `git log --merges v0.1.0b12..origin/develop`
 at `bba08f7b`, and #683 and #684.
 
-The numbers are single measurements on one Mac (M1) and one phone (Galaxy Z Flip4,
+The numbers are from one Mac (M1) and one phone (Galaxy Z Flip4,
 Snapdragon 8+ Gen 1), not promises for other devices.
 
 - **Mac:** measured on this version's own `cp313-abi3` wheel, from the dry run
-  52102697085 of `publish-pypi.yml` at `22de7f2c`, with Python 3.13 and transformers
-  5.23.0. What came after that commit (#674 and #677 to #684) was checked by tests; the
-  speeds were not measured again.
-- **Phone:** measured on `c2d83a96`, a branch whose code differs from this version only
-  in `torch.set_num_threads` and in `round`, `floor` and `ceil` of a symbolic size; no
-  kernel differs. Python 3.15 without the GIL, 4 threads, Gemma 4 E4B QAT, a prompt of
+  52170185674 of `publish-pypi.yml` at `6b6978c5`, with Python 3.13 and transformers
+  5.23.0, other programs open. Five rounds, each a new process with kept graphs. The
+  number of a round is the median of its runs, the first one left out, and the lowest and
+  the highest round are given. The wheel of `22de7f2c`, from before #674, #677 to #684 and
+  #689, was measured in turn with it: no answer was slower by more than 3 % (median of
+  the pairs).
+- **Phone:** measured on `c2d83a96`, an earlier commit, and not measured again. Kernels that
+  changed after it: the attention of long prompts goes over its keys and values in blocks
+  (#663) and `log_softmax` (#675). Python 3.15 without the GIL, 4 threads, Gemma 4 E4B QAT, a prompt of
   128 tokens and 64 new ones, the phone cooled before each answer. Where a number is
   from an older build, its commit stands beside it.
 
@@ -24,26 +27,32 @@ Snapdragon 8+ Gen 1), not promises for other devices.
 ## 1. What a user gets
 
 Qwen3-0.6B in `q8_0` on the Mac with 4 threads, greedy, a prompt of 512 tokens and
-128 new ones, the slowest and the fastest of four runs of 0.1.0b12 and eight of 0.1.0b13:
+128 new ones. The numbers of 0.1.0b12 are older: the slowest and the fastest of four runs
+on the same Mac, not measured beside those of 0.1.0b13. So the two columns show the size
+of the change, they are not one comparison:
 
 | | 0.1.0b12 | 0.1.0b13 with `in_background` and `static_cache` |
 |---|---|---|
-| prompt, tokens per second | 176 to 224 | 591 to 689 |
-| answer, tokens per second | 15.6 to 19.1 | 28.7 to 33.8 |
+| prompt, tokens per second | 176 to 224 | 667 to 697 |
+| answer, tokens per second | 15.6 to 19.1 | 33.7 to 34.9 |
 
 The answers of the two versions are not the same text: the kernels round differently.
-Within 0.1.0b13 all eight runs, in two processes, gave the same tokens.
+Within 0.1.0b13 eight runs, in two processes, gave the same tokens (at `22de7f2c`).
+
+The wheel for Python 3.15 without the GIL (`cp315t`), medians of 3 rounds: Qwen3-0.6B reads
+at 668 tok/s and answers with 33.7; Gemma 4 E4B reads 512 tokens at 149 tok/s and 2,048 at
+141 and answers with 17.7 and 17.1. E4B's answers scattered (15.0 to 17.8).
 
 - **Gemma 4 E4B, Google's QAT checkpoint for mobile.** On the Mac with 4 threads a
-  prompt of 512 tokens is read at 114 to 150 tok/s and one of 2,048 at 127 to 135, the
-  first answer after a compile left out (50 tok/s, then 3.7 tokens a second). The answer
-  after 512 tokens comes at 15.9 to 17.7 tokens a second when the kept graphs are used, on a
-  Mac with other programs open. On a cool phone (Galaxy Z Flip4, 4 threads) it answers with 12.2 to 12.5 tokens a
-  second over 64 tokens when the graphs are kept from an earlier start. The phone lowers
+  prompt of 512 tokens is read at 131 to 150 tok/s and one of 2,048 at 138 to 142, the
+  first answer after a start left out. The answer comes at 15.9 to 18.5 tokens a second after
+  512 tokens and at 15.9 to 17.5 after 2,048, from the kept graphs. Right after a compile the
+  first answer is slower (seen at `22de7f2c`: 50 tok/s, then 3.7 tokens a second).
+  On a cool phone (Galaxy Z Flip4, 4 threads) it answers with 12.2 to 12.5 tokens a second over 64 tokens when the graphs are kept from an earlier start. The phone lowers
   its clocks as it warms: in one answer without a pause the speed went from 10.4 tokens a
   second to 6.0 after a minute. In 0.1.0b12 this checkpoint had no kernels of its own.
 - **A restart does not compile again.** With `cache_dir` the graphs are read in 1.6 to
-  1.7 s for E4B with its drafter, where a first start with the compile took 83 s. For
+  2.2 s for E4B with its drafter, where a first start with the compile took 83 s. For
   Qwen3-0.6B it is 0.3 s against 13 s (Mac, single starts).
 
 How to use it:
@@ -59,7 +68,9 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 
 - **`torchnative.compile.in_background` (#583).** A model that answers at once,
   uncompiled, and gets faster when its graphs are there. The compile rests while
-  a call runs. Answers are the same before, during and after.
+  a call runs. Answers are the same before, during and after. It runs the model and its
+  drafter in a thread of its own, their hooks included: a hook that is meant for one
+  request has to look at the thread it is in.
 - **Compiled graphs are kept between starts (#649, #651, #657).** `cache_dir=`.
   A file that does not fit the model, the code or the settings is not used.
 - **`torchnative.compile.static_cache` (#597, #626).** A cache that grows with the
