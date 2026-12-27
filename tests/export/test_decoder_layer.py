@@ -1,6 +1,6 @@
 """A whole decoder layer replayed as one kernel (`decoder_layer.rs`, #505, #572).
 
-Every comparison but one (a long prompt on Apple, below) is `torch.equal` against the same model replayed with
+Every comparison is `torch.equal` against the same model replayed with
 `TORCHNATIVE_REPLAY_LAYERS=0`, which issues the layer's parts as separate
 kernels: the logits of a prompt and of every later step, and the key/value
 caches with their lengths.
@@ -195,7 +195,7 @@ def _blas_calls(torch):
     return torch._C._sdpa_decode_counters()["blas_calls"]
 
 
-def test_only_a_long_prompt_of_one_sequence_may_differ_from_its_parts():
+def test_only_a_long_prompt_of_one_sequence_is_a_float_gemm():
     """The longest prompt below the limit, two sequences of more rows than that, drafted steps of five tokens
     and the single tokens after each: every bit is the parts', and no attention was a float GEMM."""
     torch = _torch()
@@ -215,9 +215,7 @@ def test_only_a_long_prompt_of_one_sequence_may_differ_from_its_parts():
 
 
 def _long(torch, seed, kv_heads):
-    """A layer's operands for 150 new rows behind 20 kept ones: two whole blocks of 64 rows and a part of one.
-    The projections keep the size of their input, so the attention's scores are about 5, as the tolerance's origin
-    has them: at 300 float32 itself is 2e-5 from float64, the separate operators as much as the layer."""
+    """A layer's operands for 150 new rows behind 20 kept ones: two whole blocks of 64 rows and a part of one."""
     torch.manual_seed(seed)
     dim, d, hidden, rows, kept, room = 64, 16, 128, 150, 20, 192
     shapes = [(dim, dim), (kv_heads * d, dim), (kv_heads * d, dim), (dim, dim), (hidden, dim), (hidden, dim), (dim, hidden)]
@@ -248,35 +246,18 @@ def _long_layers(torch):
         yield kv_heads, mine, have, calls
 
 
-def test_a_long_prompt_is_within_the_attention_bound_of_its_parts():
-    """The tolerance is the golden suite's for `scaled_dot_product_attention` in float32, 1e-5
-    (`tests/golden/cases.py::_sdpa_pair_check`), carried through the rest of the layer: how far the parts' own
-    answer moves when every element of their attention is moved by that much."""
+def test_a_long_prompt_equals_its_parts_bit_for_bit():
+    """From 96 rows on the attention is a float GEMM on Apple, for the layer and for the separate operator."""
     torch = _torch()
     if torch is None:
         return
-    real = torch.nn.functional.scaled_dot_product_attention
-
-    def moved(*args, **kwargs):
-        out = real(*args, **kwargs)
-        return out + 1e-5 * (torch.randint(0, 2, out.shape) * 2 - 1)
-
-    apple = sys.platform in ("darwin", "ios")
     with torch.no_grad():
         for kv_heads, mine, have, calls in _long_layers(torch):
-            assert calls == int(apple), (kv_heads, calls)
+            assert calls == int(sys.platform in ("darwin", "ios")), (kv_heads, calls)
             eager = _long(torch, 6, kv_heads)
             want = _layer(torch, **eager)[0]
-            torch.nn.functional.scaled_dot_product_attention = moved
-            try:
-                tolerance = (_layer(torch, **_long(torch, 6, kv_heads))[0] - want).abs().max()
-            finally:
-                torch.nn.functional.scaled_dot_product_attention = real
-            worst = (have - want).abs().max()
-            print(f"  {kv_heads} key/value heads: {float(worst):.2e} from the parts, tolerance {float(tolerance):.2e}")
-            assert worst <= tolerance if apple else worst == 0, (kv_heads, float(worst), float(tolerance))
-            # The cache is written before the attention: it keeps the parts' bits.
-            _same(torch, [mine[k] for k in ("key", "value", "length")], [eager[k] for k in ("key", "value", "length")], "the cache")
+            _same(torch, [have] + [mine[k] for k in ("key", "value", "length")],
+                  [want] + [eager[k] for k in ("key", "value", "length")], f"{kv_heads} key/value heads, 150 rows")
 
 
 def _digest():
@@ -382,8 +363,8 @@ def _main():
         test_the_layer_of_every_supported_architecture_runs_whole,
         test_a_layer_the_kernel_does_not_know_runs_as_its_parts,
         test_a_declined_layer_writes_its_cache_once_and_a_leaking_one_is_not_taken,
-        test_only_a_long_prompt_of_one_sequence_may_differ_from_its_parts,
-        test_a_long_prompt_is_within_the_attention_bound_of_its_parts,
+        test_only_a_long_prompt_of_one_sequence_is_a_float_gemm,
+        test_a_long_prompt_equals_its_parts_bit_for_bit,
         test_a_long_prompt_has_the_same_bits_on_one_thread_and_on_four,
     ]
     return _skip.run_tests([(t.__name__, t) for t in tests], suite="test_decoder_layer")

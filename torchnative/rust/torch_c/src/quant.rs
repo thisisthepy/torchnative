@@ -450,8 +450,7 @@ fn interleaved_dense_rows() -> Option<usize> {
     })
 }
 
-/// Whether `multiply` takes the dense route for `rows` rows of an input.
-pub(crate) fn prefill_dense(rows: usize, q: &QTensor) -> bool {
+fn prefill_dense(rows: usize, q: &QTensor) -> bool {
     let threshold = if q.is_interleaved() { interleaved_dense_rows().unwrap_or(0) } else { prefill_rows(32) };
     threshold != 0
         && rows >= threshold
