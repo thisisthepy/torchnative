@@ -78,6 +78,26 @@ def test_answers_before_during_and_after_are_those_of_the_plain_model():
         background.stop()
 
 
+def test_each_graph_is_compiled_once():
+    """One graph for a prompt of any length that starts a cache, which transformers calls without a mask, one for a
+    prompt that goes on in it, and one for a single token, each for a cache of any room. Dynamo made each for the
+    first sizes only, and all three again when it saw them change (#611)."""
+    plain = _model()
+    fast = in_background(plain)
+    background, engine = _state(fast)
+    assert background.wait(300), background.error
+    assert engine.stats["translate"] == 3 and not engine.dynamic_refusals, (engine.stats, engine.dynamic_refusals)
+    before = dict(engine.stats)
+    for length in (2, 5, 9, 31, 70):  # 5 and 9 are the compile's own
+        ids = torch.arange(3, 3 + length)[None]
+        assert torch.equal(_ask(fast, ids), _ask(plain, ids)), length
+    assert engine.stats["translate"] == 3 and engine.stats.get("missed", 0) == before.get("missed", 0), engine.stats
+    # Two sequences at once are no call of these: uncompiled, and not begun with the shapes of one.
+    ids = torch.arange(3, 13).view(2, 5)
+    assert torch.equal(_ask(fast, ids), _ask(plain, ids)) and engine.stats["missed"] > before.get("missed", 0)
+    background.stop()
+
+
 def _kept_by_the_c_library():
     """How much of the memory is freed blocks that glibc has not given back."""
     try:

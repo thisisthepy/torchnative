@@ -5613,6 +5613,151 @@ pub fn capture_end(py: Python<'_>, outputs: &Bound<'_, PyAny>) -> PyResult<PyCap
 }
 
 // ---------------------------------------------------------------------------
+// A trace from data (issue #639)
+// ---------------------------------------------------------------------------
+
+/// Reads what `CaptureTrace.graph()` gives back into a trace. The data comes from a file, so
+/// nothing in it is believed: every reference must name a value that exists by then, every
+/// operator must be one this build answers, and every constant must look as it did. What does
+/// not hold is a sentence, never a panic.
+struct Restore {
+    inputs: Vec<TensorMeta>,
+    consts: Vec<TensorMeta>,
+    nodes: Vec<Node>,
+}
+
+impl Restore {
+    fn item<'py>(dict: &Bound<'py, PyDict>, key: &str) -> Result<Bound<'py, PyAny>, String> {
+        dict.get_item(key).ok().flatten().ok_or_else(|| format!("no {key:?}"))
+    }
+
+    fn list<'py>(dict: &Bound<'py, PyDict>, key: &str) -> Result<Vec<Bound<'py, PyAny>>, String> {
+        let value = Self::item(dict, key)?;
+        let list = value.cast::<PyList>().map_err(|_| format!("{key:?} is not a list"))?;
+        Ok(list.iter().collect())
+    }
+
+    fn meta(value: &Bound<'_, PyAny>) -> Result<TensorMeta, String> {
+        let dict = value.cast::<PyDict>().map_err(|_| "a tensor's description is not a dict".to_owned())?;
+        let shape: Vec<usize> = Self::item(dict, "shape")?.extract().map_err(|_| "a shape is not a list of sizes".to_owned())?;
+        // No tensor of any type can be larger than this many bytes.
+        if shape.iter().try_fold(16usize, |n, d| n.checked_mul((*d).max(1))).is_none_or(|n| n > isize::MAX as usize) {
+            return Err(format!("no tensor has the shape {shape:?}"));
+        }
+        let name: String = Self::item(dict, "dtype")?.extract().map_err(|_| "a dtype is not a string".to_owned())?;
+        let dtype = name.strip_prefix("torch.").and_then(crate::dtype::by_name).ok_or_else(|| format!("no dtype {name:?}"))?;
+        let device = Self::item(dict, "device")?.extract().map_err(|_| "a device is not a string".to_owned())?;
+        Ok(TensorMeta { shape, dtype, device })
+    }
+
+    fn reference(&self, value: &PyCaptureValue) -> Result<Ref, String> {
+        let PyCaptureValue { kind, index, output } = value;
+        match kind.as_str() {
+            "input" if *index < self.inputs.len() && *output == 0 => Ok(Ref::Input(*index)),
+            "const" if *index < self.consts.len() && *output == 0 => Ok(Ref::Const(*index)),
+            // Only results that are there already: a node reads what ran before it.
+            "node" if matches!(self.nodes.get(*index).and_then(|n| n.outputs.get(*output)), Some(Slot::Tensor(_))) => {
+                Ok(Ref::Node { node: *index, output: *output })
+            }
+            _ => Err(format!("{} names no value", value.__repr__())),
+        }
+    }
+
+    fn arg(&self, value: &Bound<'_, PyAny>, depth: usize) -> Result<Arg, String> {
+        if depth > 8 {
+            return Err("an argument is nested too deeply".to_owned());
+        }
+        if let Ok(reference) = value.cast::<PyCaptureValue>() {
+            return Ok(Arg::Value(self.reference(reference.get())?));
+        }
+        if let Ok(list) = value.cast::<PyList>() {
+            return Ok(Arg::List(list.iter().map(|v| self.arg(&v, depth + 1)).collect::<Result<_, _>>()?));
+        }
+        if let Ok(tuple) = value.cast::<PyTuple>() {
+            return Ok(Arg::Tuple(tuple.iter().map(|v| self.arg(&v, depth + 1)).collect::<Result<_, _>>()?));
+        }
+        if value.cast::<PyTensorBase>().is_ok() || value.cast::<PyDict>().is_ok() || value.cast::<PySet>().is_ok() {
+            return Err("an argument is a tensor, a dict or a set, which a record has no literal for".to_owned());
+        }
+        Ok(Arg::Literal(value.clone().unbind()))
+    }
+
+    fn node(&self, value: &Bound<'_, PyAny>, known: &std::collections::HashSet<&'static str>) -> Result<Node, String> {
+        let dict = value.cast::<PyDict>().map_err(|_| "not a dict".to_owned())?;
+        let op: String = Self::item(dict, "op")?.extract().map_err(|_| "the operator is not a string".to_owned())?;
+        if !known.contains(op.as_str()) {
+            return Err(format!("this build has no operator {op:?}"));
+        }
+        let args = Self::list(dict, "args")?.iter().map(|v| self.arg(v, 0)).collect::<Result<_, _>>()?;
+        let named = Self::item(dict, "kwargs")?;
+        let mut kwargs = Vec::new();
+        for (name, v) in named.cast::<PyDict>().map_err(|_| "\"kwargs\" is not a dict".to_owned())?.iter() {
+            kwargs.push((name.extract().map_err(|_| "a keyword is not a string".to_owned())?, self.arg(&v, 0)?));
+        }
+        let outputs: Vec<Slot> = Self::list(dict, "outputs")?
+            .iter()
+            .map(|v| if v.is_none() { Ok(Slot::Other) } else { Self::meta(v).map(Slot::Tensor) })
+            .collect::<Result<_, _>>()?;
+        let sequence: bool = Self::item(dict, "sequence")?.extract().map_err(|_| "\"sequence\" is not a bool".to_owned())?;
+        if !sequence && outputs.len() != 1 {
+            return Err(format!("{op} returns one value and {} are recorded", outputs.len()));
+        }
+        Ok(Node { op, args, kwargs, outputs, sequence })
+    }
+
+    fn trace(graph: &Bound<'_, PyDict>, constants: Vec<Bound<'_, PyAny>>, in_place: bool) -> Result<PyCaptureTrace, String> {
+        let metas = |key: &str| -> Result<Vec<TensorMeta>, String> {
+            Self::list(graph, key)?.iter().enumerate().map(|(i, v)| Self::meta(v).map_err(|e| format!("{key} {i}: {e}"))).collect()
+        };
+        let mut found = Restore { inputs: metas("placeholders")?, consts: metas("constants")?, nodes: Vec::new() };
+        if constants.len() != found.consts.len() {
+            return Err(format!("{} constants for a record of {}", constants.len(), found.consts.len()));
+        }
+        let mut const_stamps = Vec::with_capacity(constants.len());
+        for (i, (object, meta)) in constants.iter().zip(&found.consts).enumerate() {
+            let tensor = object.cast::<PyTensorBase>().map_err(|_| format!("constant {i} is not a tensor"))?;
+            if TensorMeta::of(tensor) != *meta {
+                return Err(format!("constant {i} has another shape, dtype or device than the recorded one"));
+            }
+            const_stamps.push(stamp_of(tensor));
+        }
+        let known = crate::aten::all_implemented()
+            .into_iter()
+            .chain([crate::quant::QUANTIZED_LINEAR_OP, crate::quant::QUANTIZED_LINEAR_SRQ_OP, crate::quant::QUANTIZED_EMBEDDING_OP])
+            .collect();
+        for (i, value) in Self::list(graph, "nodes")?.iter().enumerate() {
+            let node = found.node(value, &known).map_err(|e| format!("node {i}: {e}"))?;
+            found.nodes.push(node);
+        }
+        let outputs = Self::list(graph, "outputs")?
+            .iter()
+            .map(|v| v.cast::<PyCaptureValue>().map_err(|_| "an output is no value".to_owned()).and_then(|r| found.reference(r.get())))
+            .collect::<Result<_, _>>()?;
+        Ok(PyCaptureTrace {
+            nodes: found.nodes,
+            inputs: found.inputs,
+            consts: found.consts,
+            const_objects: constants.into_iter().map(Bound::unbind).collect(),
+            const_stamps,
+            unattributed_at: unattributed_writes(),
+            outputs,
+            in_place,
+            release_after: std::sync::OnceLock::new(),
+            plan: std::sync::OnceLock::new(),
+        })
+    }
+}
+
+/// The trace `graph` describes, in the form of `CaptureTrace.graph()`, on the tensors
+/// `constants`. `ValueError` with the first thing that does not hold.
+#[pyfunction]
+#[pyo3(name = "_capture_restore", signature = (graph, constants, in_place = false))]
+pub fn capture_restore(graph: &Bound<'_, PyDict>, constants: Vec<Bound<'_, PyAny>>, in_place: bool) -> PyResult<PyCaptureTrace> {
+    Restore::trace(graph, constants, in_place)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("torch._C capture: not a record of this build: {e}")))
+}
+
+// ---------------------------------------------------------------------------
 // W8 / W9: the eager tape, its lifetime, and its backward
 // ---------------------------------------------------------------------------
 
@@ -6154,6 +6299,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(capture_abandon, m)?)?;
     m.add_function(wrap_pyfunction!(capture_end, m)?)?;
     m.add_function(wrap_pyfunction!(capture_value, m)?)?;
+    m.add_function(wrap_pyfunction!(capture_restore, m)?)?;
     m.add_function(wrap_pyfunction!(eager_backward, m)?)?;
     m.add_function(wrap_pyfunction!(eager_record_function, m)?)?;
     m.add_function(wrap_pyfunction!(eager_reset, m)?)?;
