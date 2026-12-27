@@ -87,6 +87,7 @@ def test_a_list_index_on_mps_is_upstreams():
     probe = "import torch; raise SystemExit(not torch.backends.mps.is_available())"
     if sys.platform != "darwin" or subprocess.run([sys.executable, "-c", probe], check=False).returncode:
         _skip.skip("no mps on this host")
+        return
     _compare("mps")
 
 
