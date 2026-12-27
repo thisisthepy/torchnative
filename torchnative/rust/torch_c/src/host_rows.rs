@@ -99,6 +99,17 @@ pub(crate) fn split_out<F: Fn(usize, &mut [f32]) + Sync>(out: &mut [f32], unit: 
     });
 }
 
+/// `f(unit, part)` for each unit of `size` values of `out`, over the pool.
+pub(crate) fn split_out_of<T: Send, F: Fn(usize, &mut [T]) + Sync>(out: &mut [T], size: usize, f: F) {
+    let (units, base) = (out.len() / size, out.as_mut_ptr() as usize);
+    for_units(units, |start, end| {
+        for unit in start..end {
+            // SAFETY: as in `split_out`: `unit * size + size <= out.len()`, and each unit is handed out once.
+            f(unit, unsafe { std::slice::from_raw_parts_mut((base as *mut T).add(unit * size), size) });
+        }
+    });
+}
+
 /// `_C._row_threads_counters()`: how many of the calls above were split, for a
 /// test to bracket. Process-wide, never reset.
 #[pyfunction]

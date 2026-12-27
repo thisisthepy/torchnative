@@ -2,7 +2,8 @@
 
 The products are held to integers multiplied by numpy, exactly. How many rows of
 the input there are decides which way through the kernel they take: one, two or
-four side by side, and with `smmla` two rows of the weight by up to four. Needs no torch,
+four side by side, and with `smmla` two rows of the weight by up to four, or from
+eight on four rows of the weight, taken apart once for all of the input. Needs no torch,
 as test_qgemm.py: the only CI machine with `smmla` runs both.
 """
 
@@ -16,8 +17,8 @@ import _C
 import _skip
 
 # bits, columns, rows: with and without a rest after the kernel's 16 bytes, its 64, and its rows
-SHAPES = ((4, 32, 5), (4, 160, 37), (4, 2560, 600), (2, 256, 37), (2, 768, 33), (8, 32, 18), (8, 96, 37), (8, 2560, 40), (8, 5, 3))
-ROWS = (1, 2, 3, 4, 5, 6, 7, 8, 17)
+SHAPES = ((4, 32, 5), (4, 160, 37), (4, 2560, 600), (2, 256, 37), (2, 768, 33), (8, 32, 18), (8, 96, 37), (8, 2560, 40), (8, 5, 3), (4, 5152, 22))
+ROWS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 33)
 
 
 def _tensor(values, dtype=None):
@@ -81,6 +82,26 @@ def test_products_are_those_of_the_integers():
             assert np.array_equal(_product(integers * step, packed, step, scale), wanted), (bits, values.shape, count)
             if count > 1 and values.shape[1] * bits // 8 % 16 == 0:
                 assert _C._PackedIntegers.ran() == _C._PackedIntegers.kernel(), (bits, values.shape, count)
+
+
+def test_a_row_has_one_answer_alone_and_among_others():
+    """With a bias and an output that is rounded to 8 bits."""
+    for generator, bits, values, packed in _weights():
+        rows, columns = values.shape
+        scale, bias = (_tensor(generator.random(shape).astype(np.float32)) for shape in ((rows, 1), (rows,)))
+        x = generator.standard_normal((33, columns)).astype(np.float32)
+        limit = float(np.sqrt(columns)) * 2 ** (bits - 2) / 100
+
+        def run(x):
+            out = _C._quantized_linear_srq(_tensor(x), packed, _tensor(0.03), scale, _tensor(limit), bias)
+            return np.array(out.tolist(), np.float32)
+
+        together = run(x)
+        assert len(np.unique(together)) > 3 or rows < 5
+        for count in (1, 3, 8):
+            for first in range(0, len(x), count):
+                part = slice(first, first + count)
+                assert np.array_equal(run(x[part]), together[part]), (bits, values.shape, count, first)
 
 
 def test_an_input_without_a_range_is_not_rounded_to_8_bits():
