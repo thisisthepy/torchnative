@@ -189,6 +189,22 @@ def test_policies_pick_hot_sets_by_count_budget_and_explicit_ids():
     assert et._choose(found, "auto", 2, None, None, {n: cpu for n in found}, cpu) == {}
 
 
+def test_auto_leaves_a_mixture_of_experts_on_the_cpu_unless_mps_is_named():
+    _ckpt()
+    m, dense = _model(), torch.nn.Sequential(torch.nn.Linear(4, 4))
+    real = dm._accelerators
+    try:
+        dm._accelerators = lambda mm: [(torch.device("mps"), 1 << 30)]
+        assert set(dm.infer_device_map(m).values()) == {"cpu"}
+        assert "mps" in dm.infer_device_map(m, {"mps": 1 << 30}).values()
+        assert "mps" in dm.infer_device_map(dense).values()
+        # the experts are what turns it away, and only from mps
+        dm._accelerators = lambda mm: [(torch.device("meta"), 1 << 30)]
+        assert "meta" in dm.infer_device_map(m).values()
+    finally:
+        dm._accelerators = real
+
+
 def test_auto_counts_only_hot_experts_in_the_budget():
     _ckpt()
     m = _model()
