@@ -359,6 +359,7 @@ SUITES = {
     "ops/test_tail2.py": BOTH,
     "ops/test_tail3.py": BOTH,
     "ops/test_nanreduce_tri.py": BOTH,
+    "ops/test_num_threads.py": BOTH,
     "ops/test_tail4.py": BOTH,
     "ops/test_asstrided_inplace.py": BOTH,
     "ops/test_meta_index_put.py": BOTH,

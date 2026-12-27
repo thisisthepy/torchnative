@@ -119,19 +119,42 @@ def install(C, put=None) -> None:
     def get_num_threads():
         return count
 
-    get_num_threads.__name__ = get_num_threads.__qualname__ = "get_num_threads"
-    _set(C, "get_num_threads", get_num_threads, "get_num_threads")
+    def set_num_threads(threads):
+        """Before the first computation: the pools read their size once, when they start (SPEC S1.18)."""
+        nonlocal count
+        if type(threads) is not int:
+            raise TypeError(f"set_num_threads expects an int, but got {type(threads).__name__}")
+        if threads < 1:
+            raise RuntimeError("set_num_threads expects a positive integer")
+        names = ("RAYON_NUM_THREADS", "CANDLE_NUM_THREADS")
+        before = {name: os.environ.get(name) for name in names}
+        os.environ.update(dict.fromkeys(names, str(threads)))
+        started = C._started_threads()
+        if set(started) != {threads}:
+            for name, value in before.items():
+                if value is None:
+                    del os.environ[name]
+                else:
+                    os.environ[name] = value
+            raise RuntimeError(
+                f"torch.set_num_threads({threads}): torchnative's threads run already ({max(started)} of them) and "
+                "keep their number. Call it before the first computation.")
+        count = threads
 
+    if hasattr(C, "_started_threads"):
+        found = {"get_num_threads": get_num_threads, "set_num_threads": set_num_threads}
+    else:  # an older extension
+        found = {"get_num_threads": get_num_threads}
     varfns = getattr(C, "_VariableFunctions", None)
-    if varfns is not None:
-        _set(varfns, "get_num_threads", get_num_threads, "_VariableFunctions.get_num_threads")
-
-    if hasattr(C, "__all__") and isinstance(C.__all__, list):
-        if "get_num_threads" not in C.__all__:
-            C.__all__.append("get_num_threads")
-
-    if "torch" in sys.modules:
-        setattr(sys.modules["torch"], "get_num_threads", get_num_threads)
+    for name, function in found.items():
+        function.__name__ = function.__qualname__ = name
+        _set(C, name, function, name)
+        if varfns is not None:
+            _set(varfns, name, function, f"_VariableFunctions.{name}")
+        if isinstance(getattr(C, "__all__", None), list) and name not in C.__all__:
+            C.__all__.append(name)
+        if "torch" in sys.modules:
+            setattr(sys.modules["torch"], name, function)
 
     # 7. DisableTorchFunction
     dtf = getattr(C, "DisableTorchFunctionSubclass", None)

@@ -302,6 +302,22 @@ def test_unpacking_integers_compiles_once_across_lengths():
     assert c.graphs == 2, f"one length as it is, then one graph for all, got {c.graphs}"
 
 
+def test_rounding_compiles_once_across_lengths():
+    """transformers' `apply_srq` rounds the input of a layer from a Gemma QAT checkpoint in bfloat16."""
+    for op in (torch.round, torch.floor, torch.ceil):
+        c = _Counter()
+        eng = Engine(c)
+
+        def grid(x):
+            return op(x / 0.05) * 0.05
+
+        for n in (3, 5, 7, 9):
+            x = torch.randn(n, 4, dtype=torch.bfloat16)
+            assert torch.equal(eng.run(grid, (x,), {}), grid(x)), n
+        assert eng.dynamic_refusals == []
+        assert c.graphs == 2, f"{op.__name__}: one length as it is, then one graph for all, got {c.graphs}"
+
+
 def test_a_wrong_rule_is_caught_by_the_hint_check():
     from torchnative import _dynamo_symbolic as sy
 
