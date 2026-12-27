@@ -316,6 +316,55 @@ def test_a_resting_compile_does_not_hold_up_a_compile_in_the_foreground():
     background.stop()
 
 
+def test_the_first_prompt_has_a_mask_where_layers_borrow_their_keys():
+    """Gemma 4's last layers take only the last row of a prompt, which transformers does where there is a mask;
+    on an empty static cache it leaves the mask out. The mask we add is the causal one, the first and a later
+    prompt have the same rows in every layer, and the answers are those of the model on its own cache."""
+    from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+    from torchnative.compile import static_cache
+
+    torch.manual_seed(0)
+    config = Gemma4TextConfig(
+        vocab_size=96, vocab_size_per_layer_input=96, hidden_size=64, intermediate_size=128, num_hidden_layers=6,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=32, global_head_dim=32, hidden_size_per_layer_input=16,
+        num_kv_shared_layers=2, sliding_window=32, layer_types=["sliding_attention", "full_attention"] * 3,
+        eos_token_id=None)
+    config._attn_implementation = "sdpa"
+    plain = Gemma4ForCausalLM(config).eval()
+    slices = hasattr(type(plain.model), "_maybe_slice_kv_shared_inputs")  # transformers 5.23 has it, 5.15 has not
+    prompt = torch.randint(1, 96, (1, 50))
+    still = in_background(plain)  # stopped, so that every call runs the layers' own code
+    _state(still)[0].stop()
+    _state(still)[0]._thread.join(120)
+    given = still.prepare_inputs_for_generation(
+        prompt, past_key_values=static_cache(config, 256), attention_mask=torch.ones_like(prompt), use_cache=True,
+        is_first_iteration=True)["attention_mask"]
+    mask = given["full_attention"]
+    assert mask.shape[:3] == (1, 1, 50) and mask.shape[3] > 50, mask.shape
+    seen = mask if mask.dtype == torch.bool else mask == 0
+    assert torch.equal(seen[0, 0], torch.arange(mask.shape[3]) <= torch.arange(50)[:, None]), "not the causal mask"
+
+    rows = []
+    hooks = [layer.register_forward_pre_hook(lambda _, args: rows.append(args[0].shape[1])) for layer in plain.model.layers]
+    cache = static_cache(config, 256)
+    first = _ask(still, prompt, new=1, cache=cache)
+    _ask(still, torch.cat([first, prompt[:, :9]], dim=-1), new=1, cache=cache)
+    for hook in hooks:
+        hook.remove()
+    assert rows == [50] * 4 + [1 if slices else 50] * 2 + [10] * 4 + [1 if slices else 10] * 2, rows
+
+    fast = in_background(plain)
+    background, engine = _state(fast)
+    assert background.wait(240), background.error
+    missed = engine.stats.get("missed", 0)
+    for n in (7, 50):
+        want = plain.generate(prompt[:, :n], attention_mask=torch.ones(1, n, dtype=torch.long), max_new_tokens=12,
+                              do_sample=False, pad_token_id=0)
+        assert torch.equal(_ask(fast, prompt[:, :n], new=12, cache=static_cache(config, 256)), want), n
+    assert engine.stats.get("missed", 0) == missed, engine.stats
+    background.stop()
+
+
 def test_stopping_frees_the_weights():
     plain = _model()
     weight = weakref.ref(plain.model.layers[0].mlp.up_proj)
