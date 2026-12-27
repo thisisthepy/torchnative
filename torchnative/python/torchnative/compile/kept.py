@@ -375,7 +375,7 @@ def _read_answer(data):
 _LAYER = r"L\['kwargs'\]\['past_key_values'\]\.layers\[(\d+)\]"
 #: The parts of a call that are read for every token, with where they are.
 _WEIGHT = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.(_parameters|_buffers)\['([^']+)'\]")
-_ATTRIBUTE = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.([A-Za-z]\w*) (==|is) ([^\[\]()]+)")
+_ATTRIBUTE = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.((?!__)[A-Za-z_]\w*) (==|is) ([^\[\]()]+)")
 _NO_WEIGHT = re.compile(_WEIGHT.pattern + " is None")
 _ONE_OBJECT = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.(\w+) is L\['self'\]((?:\._modules\['[^']+'\])*)\.(\w+)")
 _IN_LAYER = re.compile(_LAYER + r"\.(\w+)(?:\.size\(\)\[(\d+)\])?")

@@ -13,6 +13,7 @@ layer the kernel does not know (a bias on the output projection) taken anyway.
 
 import os
 import pathlib
+import platform
 import sys
 
 _TESTS_DIR = pathlib.Path(__file__).resolve().parents[1]
@@ -100,6 +101,13 @@ def _same(torch, have, want, what):
         assert torch.equal(h, w), f"{what}: value {k} of {len(have)} differs"
 
 
+def _one_token(counters, steps):
+    """The calls of one token went through the layer's kept memory (#609) where weights are interleaved, which
+    is on 64-bit Arm only: without this check a kernel that always took the general steps would pass here."""
+    want = steps * LAYERS if platform.machine() in ("arm64", "aarch64") else 0
+    assert counters["one_token_layers"] == want, counters
+
+
 def test_a_layer_run_whole_equals_its_parts_bit_for_bit():
     """Grouped and ungrouped heads, q4_0 and q8_0, a short prompt, a prompt long enough for the attention's
     row tiles, and six decode steps: seven calls of two layers each run as `decoder_layers`, and the
@@ -112,6 +120,7 @@ def test_a_layer_run_whole_equals_its_parts_bit_for_bit():
         have, whole = _run(torch, True, fmt, prompt, kv_heads)
         assert apart["decoder_layers"] == 0, apart
         assert whole["decoder_layers"] == 7 * LAYERS and whole["fused_fallbacks"] == 0, whole
+        _one_token(whole, 6 + (prompt == 1))
         for part in ("fused_rms_norm", "fused_rope", "fused_silu_mul", "fused_kv_append", "quantized_linear", "gqa_sdpa"):
             assert whole[part] == apart[part], (part, whole, apart)
         _same(torch, have, want, f"{fmt}, {kv_heads} key/value heads, prompt {prompt}")
@@ -130,6 +139,7 @@ def test_the_layer_of_every_supported_architecture_runs_whole():
             have, whole = _run(torch, True, fmt, prompt, family=family)
             assert apart["decoder_layers"] == 0, (family, apart)
             assert whole["decoder_layers"] == 7 * LAYERS and whole["fused_fallbacks"] == 0, (family, whole)
+            _one_token(whole, 6)
             for part in ("fused_rms_norm", "fused_rope", "fused_silu_mul", "fused_kv_append", "quantized_linear", "gqa_sdpa"):
                 assert whole[part] == apart[part], (family, part, whole, apart)
             _same(torch, have, want, f"{family}, {fmt}, prompt {prompt}")

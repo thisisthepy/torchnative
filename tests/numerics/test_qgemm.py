@@ -192,6 +192,13 @@ def test_q4_k_batched_rows_equal_one_row_calls_bit_for_bit():
     _check_rows("q4_k")
 
 
+def test_one_row_over_many_groups_equals_four_rows_bit_for_bit():
+    """One row takes a run of 4-column groups in one call (#609), four rows go through another kernel. Columns: more groups than
+    threads times their shares, so that a run has several, with and without a tail."""
+    for fmt in ("q4_0", "q8_0"):
+        _check_rows(fmt, rows=(4,), cols=(256, 303))
+
+
 def test_f16_rows_equal_one_row_calls_bit_for_bit_below_32():
     if platform.machine().lower() not in ("arm64", "aarch64"):
         return _skip.skip("only the aarch64 kernel reads an f16 weight where it lies")
