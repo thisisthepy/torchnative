@@ -102,6 +102,45 @@ def test_packed_weights_are_found_by_name():
     _second_start(model)
 
 
+def test_no_module_is_looked_up_by_its_path_for_every_token():
+    """A quantised weight has a condition on its number. Read as an expression, it went from the model down to
+    the module again for each token and each weight: half of the time that a kept graph took to say yes."""
+    from torchnative.quant import quantize_
+
+    model = _llama(0)
+    quantize_(model, "q4_0")
+    with _place(model) as (_, graphs):
+        _start(model, graphs)[1].stop()
+        read, texts = kept._Reader.read, []
+        kept._Reader.read = lambda self, text: texts.append(text) or read(self, text)
+        try:
+            fast, background = _start(model, graphs)
+        finally:
+            kept._Reader.read = read
+        assert background.kept and texts
+        assert not [text for text in texts if text.count("._modules[") > 2], "a condition walks down to a module"
+        numbers = [name for graph in background.engine.kept.graphs for _, name, _ in graph.equal if name == "_handle"]
+        assert numbers, "no condition on the number of a weight: this test sees nothing"
+
+        # And it still holds the graph back.
+        layer = fast.model.layers[1].mlp.up_proj
+        seen, fits = [], kept.KeptGraph.look
+        kept.KeptGraph.look = lambda self, loc: seen.append(fits(self, loc)) or seen[-1]
+        try:
+            _ask(fast, 5)
+            assert any(type(found) is tuple for found in seen), seen
+            seen.clear()
+            number, layer._handle = layer._handle, model.model.layers[0].mlp.up_proj._handle
+            try:
+                _ask(fast, 5)
+            finally:
+                layer._handle = number
+            assert seen and all(type(found) is str for found in seen), "a graph answered for another weight"
+        finally:
+            kept.KeptGraph.look = fits
+        background.stop()
+
+
 def test_a_drafters_checks_and_windows_are_kept_too():
     pair = _gemma()
     if pair is not None:

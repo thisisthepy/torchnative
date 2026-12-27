@@ -19,13 +19,19 @@
 //! row loops and the attention so, and they split work that is too small to
 //! wake a sleeping worker for.
 //!
+//! A decode step, one token of one sequence, goes through `one_token`: the same
+//! functions on plain slices of memory that the thread keeps from layer to
+//! layer (issue #609). The other calls make a tensor of every step's result.
+//!
 //! The kernel declines (`Ok(Err(reason))`) only before the cache is written,
 //! and the caller then runs the recorded nodes.
 
+use crate::aten::Rows;
 use crate::tensor::PyTensorBase;
 use candle_core::quantized::QTensor;
-use candle_core::{DType, Tensor};
+use candle_core::{CpuStorage, DType, Device, Storage, Tensor};
 use pyo3::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// The operands of one layer. `heads` and `head_dim` are the attention's.
@@ -139,6 +145,27 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
     let err = |e| crate::err::candle_err(OP, e);
 
     let _hot = crate::host_rows::Hot::begin();
+    if b * l == 1 && weights.iter().all(|w| crate::quant::row_goes_in_group(w)) {
+        let layer = Layer {
+            a,
+            x,
+            norms: [w1, w2],
+            weights: &weights,
+            cos,
+            sin,
+            key,
+            value,
+            mask,
+            head_norms: [&q_norm, &k_norm],
+            biases: [&q_bias, &k_bias, &v_bias],
+            scale,
+            heads: [h, hk, hk],
+            hidden,
+        };
+        if let Some(done) = BUFFERS.with(|buffers| one_token(py, &layer, &mut buffers.borrow_mut()))? {
+            return Ok(done);
+        }
+    }
     let mut laps = crate::capture::Laps::begin();
     let Some(normed) = crate::aten::rms_norm_rows(x, w1, a.norms[0].1, a.norms[0].2).map_err(err)? else {
         return no("the first norm is not one the row kernel takes");
@@ -180,7 +207,7 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
         return no("the attention is not one the decode kernel takes");
     }
     let (k, v) = (PyTensorBase::new(k)?, PyTensorBase::new(v)?);
-    if let Err(why) = crate::aten::kv_append_f32(a.length, a.step, l, [(a.key, &k), (a.value, &v)])? {
+    if let Err(why) = crate::aten::kv_append_f32(a.length, a.step, l, [(a.key, Rows::Of(&k)), (a.value, Rows::Of(&v))])? {
         return Ok(Err(why));
     }
 
@@ -215,4 +242,164 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
     let out = crate::tensor::promote(py, out)?;
     laps.lap("layer: sum 2, result");
     Ok(Ok(out))
+}
+
+/// What `decoder_layer_f32` has checked, for `one_token`.
+struct Layer<'a> {
+    a: &'a Operands<'a>,
+    x: &'a Tensor,
+    norms: [&'a Tensor; 2],
+    /// q, k, v, o, gate, up, down.
+    weights: &'a [&'a Arc<QTensor>],
+    cos: &'a Tensor,
+    sin: &'a Tensor,
+    key: &'a Tensor,
+    value: &'a Tensor,
+    mask: Option<&'a Tensor>,
+    head_norms: [&'a Option<Tensor>; 2],
+    biases: [&'a Option<Tensor>; 3],
+    scale: f64,
+    /// Of q, k and v.
+    heads: [usize; 3],
+    hidden: usize,
+}
+
+/// Layers that `one_token` ran to the end.
+pub(crate) static ONE_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+/// The memory of `one_token`: a few rows of the widest layer that ran.
+#[derive(Default)]
+struct Buffers {
+    floats: Vec<f32>,
+    roots: Vec<f32>,
+}
+
+thread_local! {
+    static BUFFERS: std::cell::RefCell<Buffers> = std::cell::RefCell::default();
+}
+
+/// `f` of the floats of contiguous `float32` host tensors, read-locked meanwhile.
+fn floats<const N: usize, T>(tensors: [&Tensor; N], f: impl FnOnce([&[f32]; N]) -> T) -> Option<T> {
+    let held = tensors.map(|t| t.storage_and_layout());
+    let mut slices: [&[f32]; N] = [&[]; N];
+    for (slice, (guard, layout)) in slices.iter_mut().zip(&held) {
+        let (Storage::Cpu(CpuStorage::F32(data)), Some((from, to))) = (&**guard, layout.contiguous_offsets()) else {
+            return None;
+        };
+        *slice = &data[from..to];
+    }
+    Some(f(slices))
+}
+
+/// The layer for one token of one sequence, where every weight's product goes
+/// to `matmul_group`; `None`, with nothing written to the cache, for operands
+/// that are left to the general steps.
+fn one_token(
+    py: Python<'_>,
+    layer: &Layer<'_>,
+    buffers: &mut Buffers,
+) -> PyResult<Option<Result<Py<PyAny>, String>>> {
+    let a = layer.a;
+    let (dim, d, [h, hk, _]) = (layer.x.elem_count(), a.head_dim, layer.heads);
+    let (wide, narrow) = (h * d, hk * d);
+    if [layer.cos, layer.sin].iter().any(|t| t.dims() != [1, 1, 1, d] || !t.is_contiguous())
+        || d % 2 != 0
+        || !crate::sdpa_decode::claims_row(h, layer.key, layer.value, layer.mask, layer.scale, a.is_causal)
+    {
+        return Ok(None);
+    }
+    let err = |e| crate::err::candle_err(OP, e);
+    let broken = |what: &str| pyo3::exceptions::PyRuntimeError::new_err(format!("{OP}: {what} after the cache was written"));
+    // Every part is written whole before it is read, so what an earlier layer
+    // left in it does not matter.
+    let sizes = [dim, dim, wide, narrow, narrow, wide.max(narrow), h, layer.hidden, layer.hidden, layer.hidden];
+    let need = sizes.iter().sum();
+    let Buffers { floats: memory, roots } = buffers;
+    if memory.len() < need {
+        memory.resize(need, 0.0);
+    }
+    let mut rest = &mut memory[..need];
+    let [normed, mid, q, k, v, spare, lse, gate, up, gated] = sizes.map(|size| {
+        let (part, tail) = std::mem::take(&mut rest).split_at_mut(size);
+        rest = tail;
+        part
+    });
+    let product = |weights: &[&Arc<QTensor>], x: &[f32], out: &mut [&mut [f32]]| match weights {
+        [w] => QTensor::matmul_group_into(&[w.as_ref()], x, out),
+        [w0, w1] => QTensor::matmul_group_into(&[w0.as_ref(), w1.as_ref()], x, out),
+        [w0, w1, w2] => QTensor::matmul_group_into(&[w0.as_ref(), w1.as_ref(), w2.as_ref()], x, out),
+        _ => Ok(false),
+    };
+
+    let mut laps = crate::capture::Laps::begin();
+    let ((eps1, power1), (eps2, power2)) = ((a.norms[0].1, a.norms[0].2), (a.norms[1].1, a.norms[1].2));
+    let Some(()) = floats([layer.x, layer.norms[0]], |[x, w]| {
+        crate::aten::rms_norm_into(x, w, eps1, power1, roots, normed);
+    }) else {
+        return Ok(None);
+    };
+    laps.lap("layer: norm 1");
+    if !product(&layer.weights[..3], normed, &mut [&mut *q, &mut *k, &mut *v]).map_err(err)? {
+        return Ok(None);
+    }
+    for (row, bias) in [&mut *q, &mut *k, &mut *v].into_iter().zip(layer.biases) {
+        if let Some(bias) = bias {
+            let Some(()) = floats([bias], |[bias]| row.iter_mut().zip(bias).for_each(|(x, b)| *x += b)) else {
+                return Ok(None);
+            };
+        }
+    }
+    for ((row, weight), norm) in [&mut *q, &mut *k].into_iter().zip(layer.head_norms).zip(a.head_norms) {
+        if let (Some(weight), Some((_, eps, power))) = (weight, norm) {
+            let out = &mut spare[..row.len()];
+            let Some(()) = floats([weight], |[w]| crate::aten::rms_norm_into(row, w, eps, power, roots, out)) else {
+                return Ok(None);
+            };
+            row.copy_from_slice(out);
+        }
+    }
+    laps.lap("layer: q k v");
+    let Some(()) = floats([layer.cos, layer.sin], |[cos, sin]| {
+        for row in [&mut *q, &mut *k] {
+            let out = &mut spare[..row.len()];
+            for (head, out) in row.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+                crate::aten::rope_row(head, cos, sin, out);
+            }
+            row.copy_from_slice(out);
+        }
+    }) else {
+        return Ok(None);
+    };
+    laps.lap("layer: rope");
+    if let Err(why) = crate::aten::kv_append_f32(a.length, a.step, 1, [(a.key, Rows::One(k)), (a.value, Rows::One(v))])? {
+        return Ok(Some(Err(why)));
+    }
+    laps.lap("layer: cache append");
+    let attended = &mut spare[..wide];
+    crate::sdpa_decode::attend_row(q, layer.key, layer.value, layer.mask, layer.scale, a.is_causal, attended, lse)
+        .ok_or_else(|| broken("the attention declined"))?;
+    laps.lap("layer: attention");
+    let multiplied = |done: bool| if done { Ok(()) } else { Err(broken("a product declined")) };
+    multiplied(product(&layer.weights[3..4], attended, &mut [&mut *mid]).map_err(err)?)?;
+    laps.lap("layer: o");
+    floats([layer.x, layer.norms[1]], |[x, w]| {
+        mid.iter_mut().zip(x).for_each(|(m, x)| *m += x);
+        crate::aten::rms_norm_into(mid, w, eps2, power2, roots, normed);
+    })
+    .ok_or_else(|| broken("the second norm declined"))?;
+    laps.lap("layer: sum 1, norm 2");
+    multiplied(product(&layer.weights[4..6], normed, &mut [&mut *gate, &mut *up]).map_err(err)?)?;
+    laps.lap("layer: gate up");
+    crate::aten::silu_mul_into(gate, up, gated);
+    laps.lap("layer: silu mul");
+    let mut out = vec![0f32; dim];
+    multiplied(product(&layer.weights[6..7], gated, &mut [&mut out[..]]).map_err(err)?)?;
+    laps.lap("layer: down");
+    out.iter_mut().zip(&*mid).for_each(|(o, m)| *o += m);
+    let out = Tensor::from_vec(out, layer.x.dims(), &Device::Cpu).map_err(err)?;
+    let out = PyTensorBase::new(out)?.into_pyobject(py)?.into_any().unbind();
+    let out = crate::tensor::promote(py, out)?;
+    ONE_TOKEN.fetch_add(1, Ordering::Relaxed);
+    laps.lap("layer: sum 2, result");
+    Ok(Some(Ok(out)))
 }
