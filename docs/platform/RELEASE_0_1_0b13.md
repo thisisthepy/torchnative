@@ -128,6 +128,13 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
   this version, and 0.1.0b12 could not do it; load it with `dtype=torch.float32`. The
   packed weights are not affected.
 - The first answer after a load without kept graphs is uncompiled.
+- **MoE models with experts on two devices.** Loading with `hot_experts`,
+  `expert_budget` or `expert_map` so that some experts stay on the accelerator and the
+  others on the CPU fails on MPS with `RuntimeError: Expected all tensors to be on the
+  same device`; CUDA has not been tried. It also fails with an `IndexError` when a block
+  keeps none or all of its experts on the accelerator, and `expert_hotness` fails because
+  `torch.bincount` is missing. The same model without these arguments is not affected.
+  It was so in 0.1.0b12 and comes first in the next version (#683).
 - The compile path is measured on arm64 (Apple and Snapdragon). On x86 the tests
   pass; its speed was not measured for these notes.
 - The limits section 7 of [`RELEASE_0_1_0b12.md`](RELEASE_0_1_0b12.md) carries
