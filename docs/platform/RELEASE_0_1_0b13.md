@@ -36,17 +36,14 @@ Within 0.1.0b13 all eight runs, in two processes, gave the same tokens.
 - **Gemma 4 E4B, Google's QAT checkpoint for mobile.** On the Mac with 4 threads a
   prompt of 512 tokens is read at 114 to 150 tok/s and one of 2,048 at 127 to 135, the
   first answer after a compile left out (50 tok/s, then 3.7 tokens a second). The answer
-  after 512 tokens comes at 15.9 to 17.7 tokens a second in some starts and at 11.0 to
-  13.2 in others, on a Mac with other programs open, after 2,048 tokens at 10.8 to 16.3.
-  A development build measured in turns with this one, eight starts each, falls into the
-  same two groups; why is not known. On the phone it answers with 12.2 to 12.5 tokens a
-  second when the graphs are kept from an earlier start. A longer answer is slower as
-  the phone warms: 10.8 to 11.2 over 255 tokens (`ad73d533`, an older build). In
-  0.1.0b12 this checkpoint had no kernels of its own.
+  after 512 tokens comes at 15.9 to 17.7 tokens a second when the kept graphs are used, on a
+  Mac with other programs open. On a cool phone (Galaxy Z Flip4, 4 threads) it answers with 12.2 to 12.5 tokens a
+  second over 64 tokens when the graphs are kept from an earlier start. The phone lowers
+  its clocks as it warms: in one answer without a pause the speed went from 10.4 tokens a
+  second to 6.0 after a minute. In 0.1.0b12 this checkpoint had no kernels of its own.
 - **A restart does not compile again.** With `cache_dir` the graphs are read in 1.6 to
-  1.7 s for E4B with its drafter in some starts and 5 to 15 s in others, where a first
-  start with the compile took 83 s. For Qwen3-0.6B it is 0.3 s against 13 s (Mac, single
-  starts).
+  1.7 s for E4B with its drafter, where a first start with the compile took 83 s. For
+  Qwen3-0.6B it is 0.3 s against 13 s (Mac, single starts).
 
 How to use it:
 
@@ -80,7 +77,8 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 
 - **Prompts.** Integer kernels for block weights (#547, #550, #560, #561, #567,
   #575, #621, #653), Apple's matrix unit for long prompts and their attention
-  (#618, #658, #664, #665), work split by core speed (#576). Gemma's last layers
+  (#618, #658, #664, #665, #674: 8 % less time for a prompt of 2,048 tokens on the
+  phone, Qwen3-0.6B, little at 1,024), work split by core speed (#576). Gemma's last layers
   read only the last row of a prompt (#662).
 - **Decode.** A decoder layer over a static cache is one kernel (#578, #625, #656,
   #660). Fewer nodes, checks and Python calls for each token (#514, #517, #543,
@@ -111,6 +109,9 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 - `torch.set_num_threads(n)` works before the first computation; in 0.1.0b12 it raised
   `NotImplementedError` at any time (#670).
 - `round`, `floor` and `ceil` no longer make a new graph for every length (#670).
+- Kept graphs of a model with more than one attention mask, as Gemma 4, were refused in
+  most starts: their order followed Python's hash seed. A file none of whose graphs takes
+  a prompt now leads to one warning and a compile (#677).
 - A static cache's mask is as wide as the cache is filled (#592).
 - Android and arm64 Linux take the interleaved kernels, chosen at run time (#566).
 
