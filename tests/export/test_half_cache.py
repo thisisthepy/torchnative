@@ -216,9 +216,9 @@ def test_the_fused_append_has_the_same_ends():
 
 
 def test_who_decides_the_type():
-    config, arm = _qwen(False).config, platform.machine() in ("arm64", "aarch64")
+    config, fast = _qwen(False).config, torch._C._sdpa_decode_counters()["multiplies_float16"]
     with _set(TORCHNATIVE_KV_FLOAT16=None):
-        assert kept_type(config) == (torch.float16 if arm else torch.float32)
+        assert kept_type(config) == (torch.float16 if fast else torch.float32)
         config.model_type = "gemma4_text"
         assert kept_type(config) == torch.float32
         config.model_type = "qwen3"

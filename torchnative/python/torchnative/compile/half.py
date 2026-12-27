@@ -11,7 +11,6 @@ turn the answer into NaN. NaN stays NaN.
 
 import functools
 import os
-import platform
 
 #: The largest float16. `capture.rs` looks for this clamp.
 MOST = 65504.0
@@ -23,8 +22,8 @@ def kept_type(config, dtype=None):
     """The type a `static_cache` keeps float32 keys and values in.
 
     `dtype`, if given. Then `TORCHNATIVE_KV_FLOAT16`: 0 is float32, 1 is float16. Then float16 on
-    a processor whose float16 conversion was measured (64-bit ARM), but float32 for a model of
-    `_NOT_COMPARED`."""
+    a processor that multiplies float16 numbers without widening them first (64-bit ARM with FEAT_FHM;
+    elsewhere it is slower than float32 once a phone is hot), but float32 for a model of `_NOT_COMPARED`."""
     import torch
 
     if dtype is not None:
@@ -34,7 +33,7 @@ def kept_type(config, dtype=None):
     asked = os.environ.get("TORCHNATIVE_KV_FLOAT16", "").strip()
     if asked in ("0", "1"):
         return torch.float16 if asked == "1" else torch.float32
-    half = platform.machine().lower() in ("arm64", "aarch64") and getattr(config, "model_type", None) not in _NOT_COMPARED
+    half = torch._C._sdpa_decode_counters()["multiplies_float16"] and getattr(config, "model_type", None) not in _NOT_COMPARED
     return torch.float16 if half else torch.float32
 
 
