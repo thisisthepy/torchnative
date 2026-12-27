@@ -11682,7 +11682,6 @@ fn tanh_whole(x: &Tensor) -> candle_core::Result<Option<Tensor>> {
 
 /// `each` of `tanh_lanes` over an `f32` host tensor (issue #643), in parts over the
 /// pool from `SILU_MIN` floats on; `None` for any other tensor.
-#[cfg(target_arch = "aarch64")]
 fn in_lanes(x: &Tensor, each: fn(&[f32], &mut [f32])) -> candle_core::Result<Option<Tensor>> {
     use candle_core::{CpuStorage, Storage};
     const UNIT: usize = 512;
@@ -17013,11 +17012,7 @@ fn gelu_default(
             let inner = x.add(&cube.affine(KAPPA, 0.0)?)?.affine(BETA, 0.0)?;
             x.affine(0.5, 0.0)?.mul(&inner.tanh()?.affine(1.0, 1.0)?)
         };
-        #[cfg(target_arch = "aarch64")]
-        let whole = in_lanes(&x, crate::tanh_lanes::gelu);
-        #[cfg(not(target_arch = "aarch64"))]
-        let whole = in_parts(&x, gelu);
-        match whole.map_err(|e| candle_err(OP, e))? {
+        match in_lanes(&x, crate::tanh_lanes::gelu).map_err(|e| candle_err(OP, e))? {
             Some(out) => out,
             None => gelu(&x).map_err(|e| candle_err(OP, e))?,
         }
