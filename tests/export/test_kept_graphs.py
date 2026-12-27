@@ -151,6 +151,13 @@ def test_a_kept_drafter_takes_slices_of_a_cache_and_nothing_else():
             return which(inputs_embeds=torch.ones(1, 1, 64), position_ids=torch.tensor([[9]]), use_cache=False,
                          shared_kv_states={kind: tuple(map(cut, pair)) for kind, pair in states.items()})
 
+    # Lengths and rooms of the cache that were never seen, on both sides of the window of 16.
+    for room in (64, 200, 512):
+        states = {kind: tuple(torch.randn(1, 1, room, x.shape[3]) for x in pair) for kind, pair in states.items()}
+        for held in (2, 7, 14, 17, 60):
+            hit = own.engine.stats["hit"]
+            got, want = ask(own.view(), lambda x: x[:, :, :held]), ask(drafter, lambda x: x[:, :, :held])
+            assert got.logits.equal(want.logits) and own.engine.stats["hit"] == hit + 1, (held, room)
     contiguous = torch.contiguous_format
     for cut, taken in (
             (lambda x: x[:, :, :9], True),

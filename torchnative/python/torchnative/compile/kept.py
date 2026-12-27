@@ -748,7 +748,7 @@ class Keeping:
             records = [record((), parts(state["plain"]))]
         elif state["blend"] is not None:
             where, (corners, x, y) = state["blend"]
-            if y is None and "L['kwargs']['input_ids'].size()[1]" in places:
+            if y is None and (cache is None or "L['kwargs']['input_ids'].size()[1]" in places):
                 raise NotKept("records of one length only, which hold for no other")
             blend = [list(where), x, y]
             records = [record(tuple(zip(where, vals)), parts(held)) for vals, held in corners]

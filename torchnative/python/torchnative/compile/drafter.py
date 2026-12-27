@@ -10,8 +10,9 @@ import copy
 import inspect
 
 # Tokens held and the room they are cut from. As `background._PROMPTS`: two that differ show what
-# varies, four corners make all others, and what is left checks them.
-_HELD = ((5, 64), (9, 96), (13, 96), (9, 128), (13, 128), (20, 160))
+# varies, four corners make all others, and the last one checks them: it lies on no line through two others,
+# which would hold for that line alone.
+_HELD = ((5, 64), (9, 96), (13, 96), (9, 128), (13, 128), (11, 192))
 
 
 class CompiledDrafter:
