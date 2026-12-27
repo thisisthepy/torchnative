@@ -179,7 +179,8 @@ def static_cache(config, max_cache_len):
 
     A model whose last layers share keys and values (Gemma 4) computes those layers for
     the last token of a prompt only, but not in a prompt that starts an empty static
-    cache. Feed the first token of such a prompt in a call of its own."""
+    cache. `generate` of a model from `in_background` does it there too (`_spell_out`); for
+    another model, feed the first token of such a prompt in a call of its own."""
     from transformers.cache_utils import StaticCache, StaticLayer, StaticSlidingWindowLayer
 
     limit = max(max_cache_len, _longest_window(config))
@@ -269,9 +270,27 @@ def _start(cache, layers):
         layer.lazy_initialization(*(torch.zeros(shape, dtype=dtype, device=device) for *shape, dtype, device in layers[i]))
 
 
-def _with_room(prepare, layers=None):
+def _spell_out(masks, rows, room):
+    """The masks of `generate` with the ones transformers left out. For a prompt on an empty cache it may give
+    None and rely on SDPA's `is_causal`. But Gemma 4 then runs all prompt rows through the layers that
+    borrow their keys and values (18 of E4B's 42), where the last row is enough: it takes that row only
+    where there is a mask to take it from. The answer of a layer is the same bits with either."""
+    import torch
+
+    given = next((mask for mask in masks.values() if mask is not None), None)
+    batch, device, dtype = (given.shape[0], given.device, given.dtype) if given is not None else (1, None, torch.bool)
+    seen = torch.arange(room, device=device) <= torch.arange(rows, device=device)[:, None]
+    if dtype != torch.bool:
+        seen = torch.zeros(seen.shape, dtype=dtype, device=device).masked_fill(~seen, torch.finfo(dtype).min)
+    # Of its own, as transformers' masks are: for a view Dynamo makes a graph that no later prompt takes.
+    whole = seen.new_empty((batch, 1, rows, room)).copy_(seen)
+    return {kind: whole if mask is None else mask for kind, mask in masks.items()}
+
+
+def _with_room(prepare, layers=None, borrows=False):
     """`prepare_inputs_for_generation`, which makes the mask, after the cache has room for the coming tokens
-    and, once `layers` says how they look, its keys and values.
+    and, once `layers` says how they look, its keys and values. `borrows`: the model has layers without keys
+    and values of their own (`_spell_out`).
     Not in the cache's class: a graph is good for the classes it was traced with, and a plain
     `StaticCache` is to find the same graphs."""
     @functools.wraps(prepare)
@@ -286,7 +305,13 @@ def _with_room(prepare, layers=None):
                 _start(cache, layers)
             if (new := unread(input_ids, kwargs)) is not None:
                 kwargs["next_sequence_length"] = new
-        return prepare(input_ids, *args, **kwargs)
+        inputs = prepare(input_ids, *args, **kwargs)
+        masks = inputs.get("attention_mask")
+        if borrows and getattr(cache, "is_compileable", False) and isinstance(masks, dict) and None in masks.values():
+            rows = next((inputs[name].shape[1] for name in ("input_ids", "inputs_embeds") if inputs.get(name) is not None), 1)
+            if rows > 1:
+                inputs["attention_mask"] = _spell_out(masks, rows, cache.get_max_length())
+        return inputs
 
     return prepare_inputs_for_generation
 
@@ -519,7 +544,10 @@ def in_background(model, *, assistant_model=None, backend="replay", cache_dir=No
     engine = twin.torchnative_compile["engine"]
     engine.translator = -1
     background = BackgroundCompile(twin, engine, assistant_model, cache_dir)
-    twin.prepare_inputs_for_generation = _with_room(twin.prepare_inputs_for_generation, background.layers)
+    twin.prepare_inputs_for_generation = _with_room(
+        twin.prepare_inputs_for_generation, background.layers,
+        borrows=bool(getattr(model.config.get_text_config(), "num_kv_shared_layers", 0)),
+    )
     twin.torchnative_compile["background"] = background
     background._thread.start()
     return twin

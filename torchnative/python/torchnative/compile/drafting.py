@@ -107,12 +107,46 @@ def _keep_as_shape(_, args, kwargs):
     return args, {**kwargs, "logits_to_keep": places}
 
 
+def _prompt_first(model, args, kwargs):
+    """Where a model's last layers have no keys of their own (18 of Gemma 4 E4B's 42), transformers runs them
+    for the last row of a prompt only, but not with `output_hidden_states`, which Gemma's drafter asks for, nor
+    with places for `logits_to_keep` (`_keep_as_shape`). Both want the last rows alone. So the rows before them
+    are read first, by a call as in a plain `generate`, and this call has the last ones."""
+    import torch
+
+    ids, keep, masks = (kwargs.get(name) for name in ("input_ids", "logits_to_keep", "attention_mask"))
+    if ids is None or not isinstance(keep, int) or not 0 < keep < ids.shape[-1] or not isinstance(masks, dict):
+        return None
+    hidden = kwargs.get("output_hidden_states")
+    if (keep == 1 and not hidden) or (hidden and not kwargs.get("return_shared_kv_states")):
+        return None  # already so, or another drafter, which reads all rows
+    rows = ids.shape[-1]
+    if any(getattr(mask, "ndim", 0) != 4 or mask.shape[2] != rows for mask in masks.values()):
+        return None
+
+    def part(which):  # copies: a compile takes no view whose base it cannot see
+        own = functools.partial(torch.clone, memory_format=torch.contiguous_format)
+        out = dict(kwargs, attention_mask={kind: own(mask[:, :, which]) for kind, mask in masks.items()})
+        for name in ("input_ids", "position_ids", "token_type_ids", "mm_token_type_ids", "cache_position"):
+            if getattr(kwargs.get(name), "ndim", 0) and kwargs[name].shape[-1] == rows:
+                out[name] = own(kwargs[name][..., which])
+        return out
+
+    first = part(slice(None, -keep))
+    for name in ("output_hidden_states", "return_shared_kv_states"):
+        first.pop(name, None)
+    model(*args, **{**first, "logits_to_keep": 1})
+    return args, part(slice(-keep, None))
+
+
 @contextlib.contextmanager
 def drafting(model, cache, assistant_model):
     """Around a `generate` call with drafted tokens on `cache`, which `let_crop` accepted."""
     from transformers.cache_utils import StaticCache
 
     hooks = [model.register_forward_pre_hook(_keep_as_shape, with_kwargs=True)]
+    if getattr(model.config.get_text_config(), "num_kv_shared_layers", 0):
+        hooks.insert(0, model.register_forward_pre_hook(_prompt_first, with_kwargs=True, prepend=True))
     if hasattr(assistant_model, "register_forward_pre_hook"):
         hooks.append(assistant_model.register_forward_pre_hook(_only_accepted, with_kwargs=True))
     cache.__class__ = _entering()
