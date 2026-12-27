@@ -179,7 +179,8 @@ def static_cache(config, max_cache_len):
 
     A model whose last layers share keys and values (Gemma 4) computes those layers for
     the last token of a prompt only, but not in a prompt that starts an empty static
-    cache. Feed the first token of such a prompt in a call of its own."""
+    cache. `generate` of a model from `in_background` does it there too (`_spell_out`); for
+    another model, feed the first token of such a prompt in a call of its own."""
     from transformers.cache_utils import StaticCache, StaticLayer, StaticSlidingWindowLayer
 
     limit = max(max_cache_len, _longest_window(config))
