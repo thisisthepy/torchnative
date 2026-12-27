@@ -65,13 +65,29 @@ def let_crop(cache):
 
 
 @functools.cache
+def cache_argument():
+    """What transformers calls the cache in `generate` and `forward`: `cache` since 5.24, before `past_key_values`."""
+    import inspect
+
+    from transformers import GenerationMixin
+
+    named = inspect.signature(GenerationMixin.prepare_inputs_for_generation).parameters
+    return "cache" if "cache" in named else "past_key_values"
+
+
+def cache_name(kwargs):
+    """The name under which these arguments hold the cache: a caller may still use the old one."""
+    return "cache" if kwargs.get("cache") is not None else "past_key_values"
+
+
+@functools.cache
 def _entering():
     from transformers.cache_utils import StaticCache
 
     class DraftingStaticCache(StaticCache):
         """What a `StaticCache` is while `generate` asks for its class, until it starts to draft."""
 
-        def activate_past_recording(self):
+        def activate_past_recording(self, **_):  # since 5.25 with how many states a recurrent layer keeps
             self.__class__ = StaticCache
 
     return DraftingStaticCache
@@ -162,7 +178,7 @@ def unread(input_ids, kwargs):
     """`next_sequence_length` for the first call of a `generate` whose cache holds a part of
     the prompt already. With drafted tokens transformers (5.15 to 5.27) leaves it out and
     the model would read that part twice. `None` where nothing is to be put right."""
-    cache = kwargs.get("past_key_values")
+    cache = kwargs.get(cache_name(kwargs))
     if cache is None or not kwargs.get("is_first_iteration") or kwargs.get("inputs_embeds") is not None:
         return None
     if kwargs.get("next_sequence_length") is not None:

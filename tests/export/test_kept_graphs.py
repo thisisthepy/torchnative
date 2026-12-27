@@ -7,10 +7,12 @@ call that it was not made for.
 """
 
 import contextlib
+import functools
 import json
 import logging
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -97,17 +99,21 @@ def test_a_second_start_compiles_nothing_and_gives_the_same_tokens():
     _second_start(_llama(0))
 
 
-def test_layers_that_borrow_their_keys_make_no_graph_that_is_not_met_again():
-    """Gemma 4: a prompt that starts a cache has a mask from us, one that goes on in it transformers' own. Both
-    take one graph. With a graph for the first alone nothing was kept, and each start compiled again."""
+def _two_kinds_of_masks():
     from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
     torch.manual_seed(0)
-    model = Gemma4ForCausalLM(Gemma4TextConfig(
+    return Gemma4ForCausalLM(Gemma4TextConfig(
         vocab_size=96, vocab_size_per_layer_input=96, hidden_size=32, intermediate_size=64, num_hidden_layers=6,
         num_attention_heads=2, num_key_value_heads=1, head_dim=16, global_head_dim=16, hidden_size_per_layer_input=8,
         num_kv_shared_layers=2, sliding_window=16, layer_types=["sliding_attention", "full_attention"] * 3,
         pad_token_id=0, bos_token_id=2, eos_token_id=None)).eval()
+
+
+def test_layers_that_borrow_their_keys_make_no_graph_that_is_not_met_again():
+    """Gemma 4: a prompt that starts a cache has a mask from us, one that goes on in it transformers' own. Both
+    take one graph. With a graph for the first alone nothing was kept, and each start compiled again."""
+    model = _two_kinds_of_masks()
     _second_start(model)
     fast, background = _start(model, None)
     assert background.engine.stats["translate"] == 2, background.engine.stats  # a prompt and one token
@@ -159,6 +165,103 @@ def test_no_module_is_looked_up_by_its_path_for_every_token():
         finally:
             kept.KeptGraph.look = fits
         background.stop()
+
+
+def test_graphs_are_met_in_a_process_that_orders_a_set_another_way():
+    """transformers gives the masks as a dict made from a set of names, so their order is another one in about
+    every second process. The graphs were then read, and none of them ever ran."""
+    order = "print(*{'sliding_attention', 'full_attention'})"
+    code = ("import sys, pathlib, torch, test_kept_graphs as T; pair = T._gemma() if sys.argv[3] == 'drafter' else None; "
+            "model, own = (pair[0], T._drafting(pair[1], 2)) if pair else (T._two_kinds_of_masks(), None); files, graphs = sys.argv[1:3]; "
+            "model.config._name_or_path = files; fast, b = T._start(model, graphs, own); missed = b.engine.stats.get('missed', 0); "
+            "T._check(model, fast); plain = b.engine.stats.get('missed', 0) - missed; "
+            "own is None or T._check(model, fast, assistant_model=own); engine = own and b.compiled_drafter.engine; "
+            "print('RAN', b.kept, plain, b.engine.stats.get('missed', 0) - missed, len(b.engine.entries), "
+            "engine is None or engine.stats['hit'] > 0 and engine.stats['translate'] == (0 if b.kept else 2))")
+
+    def run(seed, *args):
+        done = subprocess.run([sys.executable, *args], capture_output=True, text=True, cwd=str(_REPO_ROOT / "tests" / "export"),
+                              env={**os.environ, "PYTHONHASHSEED": str(seed), "PYTHONPATH": os.pathsep.join(sys.path[:3])})
+        assert done.returncode == 0, done.stderr[-2000:]
+        return done.stdout.strip().splitlines()[-1]
+
+    seeds = {}
+    for seed in range(20):
+        seeds.setdefault(run(seed, "-c", order), seed)
+        if len(seeds) == 2:
+            break
+    assert len(seeds) == 2, seeds
+    for kind in ("plain", "drafter"):
+        with tempfile.TemporaryDirectory() as folder:
+            files = pathlib.Path(folder) / "model"
+            files.mkdir()
+            (files / "model.safetensors").write_bytes(b"the weights")
+            said = [run(seed, "-c", code, str(files), str(pathlib.Path(folder) / "graphs"), kind) for seed in seeds.values()]
+        # After RAN: kept, calls without a graph, those and the ones with a drafter, graphs compiled, the drafter's graphs ran.
+        first, second = (line.split() for line in said)
+        assert first[1:3] == ["False", "0"] and first[5] == "True", (kind, said)
+        # With a drafter a call may be without a graph, but in the second process no more than after a compile.
+        assert second == ["RAN", "True", "0", first[3], "0", "True"], (kind, said)
+
+
+def test_a_forward_in_a_wrapper_of_any_arguments_is_kept():
+    """transformers' outermost wrapper of `forward` has taken `*args, **kwargs` since 5.24, without a `self`."""
+    from transformers import LlamaForCausalLM
+
+    def wrapped(func):  # the name in transformers
+        @functools.wraps(func)
+        def any_arguments(*args, **kwargs):
+            return func(*args, **kwargs)
+        return any_arguments
+
+    model = _llama(0)
+    model.__class__ = type("Wrapped", (LlamaForCausalLM,), {"forward": wrapped(LlamaForCausalLM.forward), "__module__": __name__})
+    _second_start(model)
+
+
+def test_a_replaced_kernel_is_not_answered_by_a_kept_graph():
+    """`kernels` puts another `forward` on a wrapper that a layer holds. Built by hand, so without that package too."""
+    model = _llama(0)
+    layer = model.model.layers[0].self_attn
+    if "_kernel_funcs" not in vars(layer):
+        vars(layer)["_kernel_funcs"] = {"rotary": torch.nn.Identity()}
+    with _place(model) as (_, graphs), _log() as said:
+        _start(model, graphs)[1].stop()
+        fast, background = _start(model, graphs)
+        assert background.kept and not said, said
+        engine, missed = background.engine, background.engine.stats.get("missed", 0)
+        _check(model, fast)
+        assert engine.stats.get("missed", 0) == missed
+        kernel = next(iter(vars(fast.model.layers[0].self_attn)["_kernel_funcs"].values()))
+        kernel.forward = kernel.forward
+        _check(model, fast)
+        assert engine.stats["missed"] > missed, "a kept graph answered for another kernel"
+        background.stop()
+
+
+def test_graphs_that_take_no_call_end_in_a_compile():
+    """`refused`: the model or its drafter, of which all graphs are refused. Never a session without graphs."""
+    pair, fits = _gemma(), kept.KeptGraph.fits
+    cases = [(_llama(0), None, "a prompt")]
+    if pair is not None:
+        drafter = _drafting(pair[1], 2)
+        cases += [(pair[0], drafter, "a prompt"), (pair[0], drafter, "a call of the drafter")]
+    for model, drafter, what in cases:
+        with _place(model) as (_, graphs), _log() as said:
+            _start(model, graphs, drafter)[1].stop()
+            kind = type(model) if what == "a prompt" else type(drafter.model)
+            kept.KeptGraph.fits = lambda self, loc: None if isinstance(self.model, kind) else fits(self, loc)
+            try:
+                fast, background = _start(model, graphs, drafter)
+            finally:
+                kept.KeptGraph.fits = fits
+            assert not background.kept and background.engine.stats["translate"] > 0 and any(f"takes {what}" in line for line in said), said
+            assert sum("takes" in line for line in said) == 1, said
+            _check(model, fast)
+            if drafter is not None:
+                _check(model, fast, assistant_model=drafter)
+                assert background.compiled_drafter.engine.stats["hit"] > 0, "the drafter ran uncompiled"
+            background.stop()
 
 
 def test_a_drafters_checks_and_windows_are_kept_too():

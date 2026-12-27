@@ -39,6 +39,8 @@ _PREFIX = "torchnative-graphs-"
 #: What a file may hold at most, packed and unpacked. Gemma 4 E4B with a drafter is far below both.
 _MOST_PACKED, _MOST = 64 << 20, 1 << 30
 
+from .drafting import cache_name
+
 
 class NotKept(Exception):
     """Why a graph cannot be kept, or a file not used."""
@@ -132,6 +134,7 @@ class _Reader:
         return lambda loc: value
 
 
+_CLASS = r"(type\(L\['self'\]\S*\)|L\['self'\]\S*\.__class__)"
 #: Conditions that are not kept because something else answers them: the key of the file (code, types,
 #: modules, globals and defaults are those of the same versions), `KeptGraph.fits` (tensors, the cache,
 #: the global state), or because they are Dynamo's notes to itself on tensors.
@@ -139,10 +142,10 @@ _ANSWERED = re.compile(
     r"___check_(type|obj)_id\(|check_tensor\(|check_no_aliasing\(|not ___dict_contains\(|___dict_contains\("
     r"|hasattr\(.*, '_dynamo_\w+'\) == False$|___check_torch_function_mode_stack\(\)|___check_global_state\(\)"
     r"|utils_device\.CURRENT_DEVICE == None|torch\._functorch\.aot_autograd\.utils\.top_saved_tensors_hooks ids == None"
-    r"|(not |len\()?(G\[|L\['func'\]|dict\(type\()|not L\['args'\]$"
-    r"|L\['kwargs'\]\['past_key_values'\]\.layers\[\d+\]\.device == device\(type='cpu'\)$"
+    r"|(not |len\()?(hasattr\()?(G\[|L\['func'\]|dict\(type\()|not L\['args'\]$|len\(L\['args'\]\) == 1$"
+    r"|L\['kwargs'\]\['(?:cache|past_key_values)'\]\.layers\[\d+\]\.device == device\(type='cpu'\)$"
     # Classes of modules are in the key.
-    r"|type\(L\['self'\]\S*\) is type\(L\['self'\]\S*\)$"
+    rf"|{_CLASS} is {_CLASS}$|{_CLASS}\.__name__ == '\w+'$"
     # Names of modules and of the config are in the key, those of the arguments in `KeptGraph.call`.
     r"|list\(dict\.keys\("
     # What names no argument at all: the modules of the same versions.
@@ -171,7 +174,7 @@ def _conditions(manager):
         parts.extend(guard.verbose_code_parts())
     read, kept = _Reader(), {}
     for part in parts:
-        text = part.split("  #")[0].strip()
+        text = _as_method(part.split("  #")[0].strip())
         if text in kept or _ANSWERED.match(text):
             continue
         read.read(text)
@@ -372,7 +375,21 @@ def _read_answer(data):
 # A graph
 # ---------------------------------------------------------------------------
 
-_LAYER = r"L\['kwargs'\]\['past_key_values'\]\.layers\[(\d+)\]"
+def _as_method(text):
+    """What Dynamo writes of a `forward` in a wrapper that takes `*args` alone, as of one that takes `self`.
+    transformers has had both since 5.24, whose outermost wrapper renames an argument."""
+    return text.replace("L['args'][0]", "L['self']")
+
+
+def _own(loc):
+    """The locals of a call, in the same way."""
+    if "self" in loc or not loc.get("args"):
+        return loc
+    first, *more = loc["args"]
+    return {**loc, "self": first, "args": tuple(more)}
+
+
+_LAYER = r"L\['kwargs'\]\['(?:cache|past_key_values)'\]\.layers\[(\d+)\]"
 #: The parts of a call that are read for every token, with where they are.
 _WEIGHT = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.(_parameters|_buffers)\['([^']+)'\]")
 _ATTRIBUTE = re.compile(r"L\['self'\]((?:\._modules\['[^']+'\])*)\.((?!__)[A-Za-z_]\w*) (==|is) ([^\[\]()]+)")
@@ -383,13 +400,14 @@ _IN_LAYER = re.compile(_LAYER + r"\.(\w+)(?:\.size\(\)\[(\d+)\])?")
 _OF_SIZES = re.compile(r"L\['kwargs'\].*\.(size|stride)\(\)")
 
 
-def _flat(kwargs, cache_name="past_key_values"):
-    """The arguments of a call apart from the cache; masks may come as one for each kind of layer."""
+def _flat(kwargs):
+    """The arguments of a call apart from the cache; masks may come as one for each kind of layer. Those are in the
+    order of their names: transformers makes that dict from a set, whose order differs from one process to the next."""
     for name, value in kwargs.items():
-        if name == cache_name:
+        if name in ("cache", "past_key_values"):
             continue
         if type(value) is dict:
-            for key, item in value.items():
+            for key, item in sorted(value.items(), key=lambda held: str(held[0])):
                 if type(item) is tuple:  # the keys and values of a kind of layer, for a drafter
                     for i, one in enumerate(item):
                         yield (name, key, i), one
@@ -518,6 +536,8 @@ class KeptGraph:
             state["blend"] = tuple(where), (corners, x, y)
         self.held = _replay_backend(None, (), state).held
         self.modules, self.process, self.training = list(model.modules()), _process(), data["training"]
+        # `kernels` puts another `forward` on these when a user takes one from the Hub.
+        self.kernels = [vars(f) for m in self.modules for f in (vars(m).get("_kernel_funcs") or {}).values()]
         self.tree = [(m._modules, dict(m._modules)) for m in self.modules if m._modules]
         self.inside = self.modules[1:]  # the model's own hooks run around its forward, and with it
         if self.process[0] or self.process[1] or self.process[3]:
@@ -537,7 +557,7 @@ class KeptGraph:
         from . import _REPLAY_BLENDED
 
         kwargs = loc["kwargs"]
-        cache = kwargs.get("past_key_values")
+        cache = kwargs.get(cache_name(kwargs))
         if loc["args"] or loc["self"] is not self.model or (cache is None) != (not self.layers) or cache is not None and (
                 type(cache) is not StaticCache or cache.offloading or vars(cache).keys() & _METHODS):
             return "another cache"
@@ -568,6 +588,8 @@ class KeptGraph:
             return "the mode of the thread"
         if [m.training for m in self.modules] != self.training or not self._only_capturing() or _process() != self.process:
             return "training, or hooks"
+        if any(["forward" in held for held in self.kernels]):
+            return "a kernel of another kind"
         try:
             if any(now != then for now, then in self.tree):
                 return "other modules"
@@ -649,17 +671,20 @@ class KeptGraphs:
 
     def __init__(self, graphs, forward):
         self.graphs, self.forward = graphs, forward
+        self.met = False  # whether one of them was for a call
 
     def __call__(self, fn, loc):
         """`(answer,)`, or None when no graph is for this call."""
         if fn is not self.forward:
             return None
+        loc = _own(loc)
         for at, graph in enumerate(self.graphs):
             found = graph.fits(loc)
             if found is not None:
+                self.met = True
                 if at:  # the next token asks for the same one
                     self.graphs = [graph, *(g for g in self.graphs if g is not graph)]
-                return (graph.run(found, loc["kwargs"].get("past_key_values")),)
+                return (graph.run(found, loc["kwargs"].get(cache_name(loc["kwargs"]))),)
         return None
 
 
@@ -700,11 +725,12 @@ class Keeping:
 
         if id(manager) in self.graphs or threading.get_ident() != self.thread:
             return newfn(*args, **kwargs)
-        cache = loc["kwargs"].get("past_key_values")
+        cache = loc["kwargs"].get(cache_name(loc["kwargs"]))
         if cache is None and loc["kwargs"].get("shared_kv_states") is None:
             raise NotKept("a graph for a call without a cache")
         if None in _kinds(cache):
             raise NotKept("a layer of the cache is of no known kind")
+        loc = _own(loc)
         beside = copy.deepcopy(cache)
         parts = (cache, *cache.layers) if cache is not None else ()
         before = [dict(vars(x)) for x in parts]
@@ -721,7 +747,7 @@ class Keeping:
         (state, places, inputs, outs), = runs
         data = json.loads(json.dumps(self._data(manager, state, places, loc["kwargs"], cache, inputs, outs, answer), allow_nan=False))
         again = KeptGraph(data, self.model)
-        call = loc if cache is None else dict(loc, kwargs=dict(loc["kwargs"], past_key_values=beside))
+        call = loc if cache is None else dict(loc, kwargs={**loc["kwargs"], cache_name(loc["kwargs"]): beside})
         found = again.look(call)
         if type(found) is str:
             raise NotKept(f"a graph read back does not take the call it was made from: {found}")
@@ -757,7 +783,7 @@ class Keeping:
                 raise NotKept("records of the drafter that hold for no other sizes")
             records = [record(key, parts(held)) for key, held in state["records"].items()]
         return {
-            "places": places, "conditions": _conditions(manager), "call": _call_of(kwargs), "layers": _kinds(cache),
+            "places": [_as_method(p) for p in places], "conditions": _conditions(manager), "call": _call_of(kwargs), "layers": _kinds(cache),
             "training": [m.training for m in self.model.modules()],
             "blend": blend, "records": records, "answer": _pack_answer(answer, cache, inputs, outs),
         }
@@ -811,7 +837,8 @@ def _shape_of(model):
                 held.append([key, list(value.shape), str(value.dtype), str(value.device), repr(small)])
             elif _is_packed(value):  # its place in the file follows from the file and the config
                 held.append([key, "packed"])
-        found.append([name, type(module).__module__, type(module).__qualname__, held])
+        # By name: a module may register its buffers in the order of a set, as Gemma 4's rotary embedding does.
+        found.append([name, type(module).__module__, type(module).__qualname__, sorted(held, key=lambda one: one[0])])
     return found
 
 

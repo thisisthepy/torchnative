@@ -231,7 +231,7 @@ _SHAPES = (
 def test_counters_name_the_build():
     c = _counters()
     for key in ("built", "routed", "enabled", "calls", "threaded_calls", "threads",
-                "thread_madds", "lanes", "simd", "prefill_rows", "tile_rows", "prefill_tiles", "exp"):
+                "thread_madds", "lanes", "simd", "prefill_rows", "tile_rows", "prefill_tiles", "prefill_blocks", "exp"):
         assert key in c, (key, c)
     assert c["built"] is True
     assert c["routed"] is True, "routed on every build (#466)"
@@ -512,7 +512,7 @@ def test_a_row_is_the_same_alone_and_in_a_tile_for_every_key_count_and_head_size
 # head), Gemma 4 E4B (4), SmolLM2-135M (3) and a model that shares no heads.
 _WORKER_SHAPES = ((4, 9, 3, 1, 74, 64), (1, 9, 3, 4, 300, 64), (2, 4, 2, 8, 33, 80), (1, 2, 2, 3, 7, 13),
                   (1, 16, 8, 1, 61, 128), (1, 8, 2, 1, 61, 256), (1, 9, 3, 1, 61, 64), (1, 8, 8, 1, 61, 64),
-                  (1, 4, 2, 100, 100, 16))
+                  (1, 4, 2, 100, 100, 16), (2, 4, 4, 130, 139, 64))
 
 
 def _worker():
@@ -568,6 +568,8 @@ def test_thread_count_cannot_move_a_bit_and_the_switch_falls_back():
     splits = {n: _run_worker({"TORCHNATIVE_SDPA_DECODE_THREAD_MADDS": "0", "CANDLE_NUM_THREADS": str(n)})
               for n in (2, 3, 5, 9)}
     by_row = _run_worker({"TORCHNATIVE_SDPA_DECODE_GROUP_TILES": "0"})
+    by_tile = _run_worker({"TORCHNATIVE_SDPA_BLOCK_ROWS": "4"})
+    assert by_tile["counters"]["prefill_blocks"] == 0 < default["counters"]["prefill_blocks"], default["counters"]
     switched_off = _run_worker({"TORCHNATIVE_SDPA_DECODE": "0"})
 
     n_shapes = len(_WORKER_SHAPES)
@@ -586,6 +588,7 @@ def test_thread_count_cannot_move_a_bit_and_the_switch_falls_back():
         assert default["digests"][key] == one_thread["digests"][key], f"{key}: one thread moved a bit"
         assert default["digests"][key] == split_all["digests"][key], f"{key}: a forced split moved a bit"
         assert default["digests"][key] == by_row["digests"][key], f"{key}: heads computed together moved a bit"
+        assert default["digests"][key] == by_tile["digests"][key], f"{key}: a block of tiles moved a bit"
         for n, split in splits.items():
             assert split["counters"]["threads"] == n and split["threaded_calls"] == n_shapes, split["counters"]
             assert default["digests"][key] == split["digests"][key], f"{key}: {n} threads moved a bit"
@@ -748,6 +751,19 @@ def test_a_prefill_takes_row_tiles_and_each_row_equals_its_one_row_call():
     tiles = _prefill_rows_equal_one_row_calls((1, 9, 3, 1, 144, 64), "11ls", False, 73)
     assert tiles == 3 * -(-3 // c["tile_rows"]), tiles
     print(f"    sdpa_decode: 37-row prefills and grouped-query decode took {c['tile_rows']}-row tiles, every row == its one-row call bit for bit; 31 rows of an ungrouped head took none")
+
+
+def test_a_long_prompt_goes_over_its_keys_in_blocks_and_each_row_equals_its_one_row_call():
+    """#663: the tiles of up to 64 rows go over one part of the keys and values before any goes on to the next, here
+    3 parts of 64 keys, or of 68 for a head size that is no multiple of eight. Two sequences, so that Apple takes
+    this way too."""
+    blocks = lambda: _counters()["prefill_blocks"]
+    for n, (shape, mask_kind, causal) in enumerate((((2, 4, 4, 130, 139, 64), None, True), ((2, 8, 4, 70, 139, 60), "11ls", False))):
+        before = blocks()
+        tiles = _prefill_rows_equal_one_row_calls(shape, mask_kind, causal, 80 + n)
+        b, h, hk, l, _, _ = shape
+        assert tiles == b * hk * -(-(h // hk) * l // 4), (shape, tiles)
+        assert 0 < blocks() - before < tiles, (shape, blocks() - before)
 
 
 def test_only_a_long_prompt_of_one_sequence_on_apple_is_not_its_rows_bit_for_bit():
