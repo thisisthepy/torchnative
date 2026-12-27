@@ -10,6 +10,7 @@ import os
 import pathlib
 import platform
 import sys
+from unittest import mock
 
 os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
 _REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
@@ -69,6 +70,16 @@ def _talk(model, dtype, prompt=9, steps=5):
     return got, cache
 
 
+@contextlib.contextmanager
+def _queries_in_float16():
+    """What a replay does on a cache in float16, for an uncompiled model: it rounds the query as the keys are."""
+    functional = torch.nn.functional
+    attend = functional.scaled_dot_product_attention
+    rounded = lambda query, *a, **k: attend(query.clamp(-MOST, MOST).to(torch.float16).to(query.dtype), *a, **k)
+    with mock.patch.object(functional, "scaled_dot_product_attention", rounded):
+        yield
+
+
 def _equal(have, want):
     return len(have) == len(want) and all(torch.equal(h, w) for h, w in zip(have, want))
 
@@ -76,7 +87,8 @@ def _equal(have, want):
 def test_a_compiled_answer_has_the_bits_of_the_uncompiled_one():
     for quantised, whole in ((True, "1"), (True, "0"), (False, "0")):
         with _set(TORCHNATIVE_REPLAY_LAYERS=whole):
-            want, plain = _talk(_qwen(quantised), torch.float16)
+            with _queries_in_float16():
+                want, plain = _talk(_qwen(quantised), torch.float16)
             model = C.attach_to_module(_qwen(quantised), backend="replay")
             _talk(model, torch.float16)  # records
             torch._C._capture_replay_counters(True)
@@ -94,10 +106,13 @@ def test_a_compiled_answer_has_the_bits_of_the_uncompiled_one():
 
 
 def test_a_graph_for_one_type_is_not_run_on_a_cache_of_the_other():
-    want = {dtype: _talk(_qwen(), dtype)[0] for dtype in (torch.float16, torch.float32)}
+    with _queries_in_float16():
+        want = {torch.float16: _talk(_qwen(), torch.float16)[0]}
+    want[torch.float32] = _talk(_qwen(), torch.float32)[0]
     assert not _equal(*want.values()), "the types cannot be told apart here"
     model = C.attach_to_module(_qwen(), backend="replay")
-    for dtype in (torch.float16, torch.float32, torch.float16, torch.float32):
+    _talk(model, torch.float16)  # records, which rounds no query
+    for dtype in (torch.float32, torch.float16, torch.float32, torch.float16):
         got, cache = _talk(model, dtype)
         assert _equal(got, want[dtype]) and cache.layers[0].keys.dtype == dtype, dtype
 
@@ -205,7 +220,8 @@ def test_the_fused_append_has_the_same_ends():
         quantize_(model, "q8_0")
         return model
 
-    want, _ = _talk(big(), torch.float16)
+    with _queries_in_float16():
+        want, _ = _talk(big(), torch.float16)
     for whole in ("1", "0"):
         with _set(TORCHNATIVE_REPLAY_LAYERS=whole):
             model = C.attach_to_module(big(), backend="replay")
@@ -231,6 +247,16 @@ def test_who_decides_the_type():
         raise AssertionError("bfloat16 was taken")
     except ValueError as error:
         assert "float16 or torch.float32" in str(error)
+
+
+def test_a_processor_without_the_instruction_keeps_float32():
+    """There `float16` numbers are widened first, which is slower than `float32` where the clock is low."""
+    model = _qwen(False)
+    for fast, dtype in ((False, torch.float32), (True, torch.float16)):
+        with _set(TORCHNATIVE_KV_FLOAT16=None), mock.patch.object(torch._C, "_sdpa_decode_counters", lambda: {"multiplies_float16": fast}):
+            assert kept_type(model.config) == dtype
+            cache = static_cache(model.config, 32)
+            assert (type(cache.layers[0]) is half_layer()) == fast
 
 
 def test_a_cache_the_caller_chose_keeps_its_type():
