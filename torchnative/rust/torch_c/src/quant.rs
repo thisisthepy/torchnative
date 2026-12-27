@@ -440,16 +440,21 @@ pub(crate) fn multiply_tiles(
 /// from 32 rows. The default is `int`, but on Apple, whose float GEMM runs on the
 /// AMX unit, `dense` from `INTERLEAVED_ROWS`. `None` where it is `int` for any
 /// number of rows, else the rows from which it is `dense`.
-pub(crate) fn interleaved_dense_rows() -> Option<usize> {
+fn interleaved_dense_rows() -> Option<usize> {
     /// Issue #610, whole prompts on an M1: the two take the same time at about 80
     /// tokens with Gemma 4 E4B (q4_0) and 130 to 190 with Qwen3-0.6B (q4_0, q8_0).
     const INTERLEAVED_ROWS: usize = 96;
-    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| match std::env::var("TORCHNATIVE_QPREFILL_KERNEL").as_deref() {
-        Ok("dense") => Some(prefill_rows(32)),
-        Ok("int") => None,
-        _ => cfg!(target_vendor = "apple").then(|| prefill_rows(INTERLEAVED_ROWS)),
-    })
+    dense_rows(INTERLEAVED_ROWS)
+}
+
+/// `interleaved_dense_rows` with another number of rows for Apple.
+pub(crate) fn dense_rows(apple: usize) -> Option<usize> {
+    static KERNEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match KERNEL.get_or_init(|| std::env::var("TORCHNATIVE_QPREFILL_KERNEL").ok()).as_deref() {
+        Some("dense") => Some(prefill_rows(32)),
+        Some("int") => None,
+        _ => cfg!(target_vendor = "apple").then(|| prefill_rows(apple)),
+    }
 }
 
 fn prefill_dense(rows: usize, q: &QTensor) -> bool {
@@ -727,6 +732,9 @@ fn floats(op: &str, name: &str, t: &PyTensorBase, len: Option<usize>) -> PyResul
     v.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(|e| candle_err(op, e))
 }
 
+/// Values from which the roundings of a layer are split over the threads.
+const ROUND_ON_ALL: usize = 1 << 16;
+
 /// A recorded [`QUANTIZED_LINEAR_SRQ_OP`] node run again from its arguments.
 pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<Py<PyAny>> {
     const OP: &str = "torch._C._quantized_linear_srq";
@@ -765,8 +773,20 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
         };
         (product, 1.0)
     } else {
+        let floats = x;
+        let mut x = vec![0i8; floats.len()];
+        let base = x.as_mut_ptr() as usize;
         // `as i8` clamps to -128..=127.
-        let x: Vec<i8> = x.iter().map(|&x| (x / input_scale).round_ties_even() as i8).collect();
+        let round = |from: usize, to: usize| {
+            // SAFETY: the ranges do not overlap and lie inside `x`, which waits for all of them.
+            let x = unsafe { std::slice::from_raw_parts_mut((base as *mut i8).add(from), to - from) };
+            x.iter_mut().zip(&floats[from..to]).for_each(|(to, x)| *to = (x / input_scale).round_ties_even() as i8);
+        };
+        if floats.len() < ROUND_ON_ALL {
+            round(0, floats.len());
+        } else {
+            crate::host_rows::for_units(floats.len().div_ceil(4096), |a, b| round(a * 4096, floats.len().min(b * 4096)));
+        }
         let product = match (packed, q) {
             (None, Some(q)) => multiply_integers(q, &x, &dims),
             (packed, _) => {
@@ -782,7 +802,7 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
     let shape = product.dims().to_vec();
     let scales: Vec<f32> = weight_scale.iter().map(|weight| scale * weight).collect();
     let mut out = product.flatten_all().and_then(|v| v.to_vec1::<f32>()).map_err(|e| candle_err(OP, e))?;
-    for row in out.chunks_exact_mut(out_features.max(1)) {
+    let finish = |row: &mut [f32]| {
         row.iter_mut().zip(&scales).for_each(|(out, scale)| *out *= scale);
         if let Some(bias) = &bias {
             row.iter_mut().zip(bias).for_each(|(out, bias)| *out += bias);
@@ -792,7 +812,9 @@ pub(crate) fn quantized_linear_srq_call(py: Python<'_>, args: &Bound<'_, pyo3::t
                 *out = (*out / output_scale).round_ties_even().clamp(-128.0, 127.0) * output_scale;
             }
         }
-    }
+    };
+    let width = out_features.max(1);
+    crate::host_rows::split_out(&mut out, width, ROUND_ON_ALL, |_, rows| rows.chunks_exact_mut(width).for_each(&finish));
     let out = candle_core::Tensor::from_vec(out, shape, &Device::Cpu).map_err(|e| candle_err(OP, e))?;
     let wrapped = PyTensorBase::new(out)?;
     crate::tensor::promote(py, wrapped.into_pyobject(py)?.into_any().unbind())

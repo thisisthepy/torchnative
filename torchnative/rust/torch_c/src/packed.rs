@@ -104,7 +104,7 @@ impl PackedIntegers {
         let (parts, width) = (8 / self.bits, self.cols * self.bits / 8);
         let count = x.len() / self.cols;
         #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
-        if crate::quant::interleaved_dense_rows().is_some_and(|rows| count >= rows) && self.exact_in_floats(x) {
+        if crate::quant::dense_rows(GEMM_FROM).is_some_and(|rows| rows != 0 && count >= rows) && self.exact_in_floats(x) {
             RAN.store(4, Ordering::Relaxed);
             return self.multiply_as_floats(x);
         }
@@ -322,6 +322,11 @@ static RAN: AtomicU8 = AtomicU8::new(0);
 
 /// Rows of the table that a thread takes together: the outputs of a cache line.
 const UNIT: usize = 16;
+
+/// Rows of `x` from which Apple's float GEMM is the faster one, on an M1 with 4 threads; with 1 it is
+/// at 32 already. The bits are the same, so nothing but time depends on it.
+#[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
+const GEMM_FROM: usize = 64;
 
 /// Bytes read from which a product is split over the threads.
 const SPLIT_FROM: usize = 1 << 16;
