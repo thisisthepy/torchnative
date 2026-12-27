@@ -57,6 +57,14 @@ impl PackedIntegers {
     }
 
     /// What multiplies several rows here: `smmla`, `sdot`, or `plain` code, which is slow.
+    /// Measuring only: how far ahead the weights are asked for, into the first and into
+    /// the second cache; 0 is not at all.
+    #[staticmethod]
+    fn _ahead(first: usize, second: usize) {
+        AHEAD.store(first, Ordering::Relaxed);
+        AHEAD2.store(second, Ordering::Relaxed);
+    }
+
     #[staticmethod]
     fn kernel() -> &'static str {
         match (matrix_product(), dot_product()) {
@@ -419,9 +427,31 @@ fn tail(bits: usize, row: &[u8], x: &[i8], from: usize) -> i32 {
     sum
 }
 
+static AHEAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static AHEAD2: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{tail, AT_ONCE, PANEL};
+    use super::{tail, AHEAD, AHEAD2, AT_ONCE, PANEL};
+    use std::sync::atomic::Ordering;
+
+    /// Asks for the line `ahead` bytes on. An address past the weights is not an error.
+    #[inline(always)]
+    fn ask(x: *const u8, (first, second): (usize, usize)) {
+        // SAFETY: a hint reads nothing.
+        unsafe {
+            if first > 0 {
+                std::arch::asm!("prfm pldl1keep, [{x}]", x = in(reg) x.wrapping_add(first), options(nostack, readonly, preserves_flags));
+            }
+            if second > 0 {
+                std::arch::asm!("prfm pldl2keep, [{x}]", x = in(reg) x.wrapping_add(second), options(nostack, readonly, preserves_flags));
+            }
+        }
+    }
+
+    fn ahead() -> (usize, usize) {
+        (AHEAD.load(Ordering::Relaxed), AHEAD2.load(Ordering::Relaxed))
+    }
     use std::arch::aarch64::*;
 
     /// `acc` plus the products of four neighbours each: SDOT.
@@ -473,7 +503,11 @@ mod neon {
             }
         };
         let turns = whole / (16 * SETS) * (16 * SETS);
+        let far = ahead();
         for at in (0..turns).step_by(16 * SETS) {
+            if at % 64 == 0 {
+                ask(row.as_ptr().wrapping_add(at), far);
+            }
             for (set, acc) in sets.iter_mut().enumerate() {
                 step(acc, at + 16 * set);
             }
@@ -508,7 +542,12 @@ mod neon {
         let width = rows.len() / 2;
         assert!(width.is_multiple_of(16) && x.len() == 2 * PAIRS * PARTS * width && 2 * PAIRS <= AT_ONCE);
         let mut sets = [[[vdupq_n_s32(0); 2]; PAIRS]; PARTS];
+        let far = ahead();
         for at in (0..width).step_by(16) {
+            if at % 64 == 0 {
+                ask(rows.as_ptr().wrapping_add(at), far);
+                ask(rows.as_ptr().wrapping_add(width + at), far);
+            }
             // SAFETY: 16 bytes from `at + 16 <= width` on of both rows, and twice as many of each woven part.
             unsafe {
                 let one = vreinterpretq_u64_u8(vld1q_u8(rows.as_ptr().add(at)));
