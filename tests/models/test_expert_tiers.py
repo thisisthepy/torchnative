@@ -260,6 +260,10 @@ def test_mps_hot_and_cpu_cold_tokens_equal_cpu_reference():
     if not torch.backends.mps.is_available():
         _skip.skip("no mps on this host")
         return
+    refused = set(torch._C._shim_mps_host_readback_ops()) & {"aten.topk.default", "aten.one_hot.default"}
+    if refused:
+        _skip.skip(f"no MoE model runs on mps yet: {sorted(refused)} are refused there (issue #685)")
+        return
     _ckpt()
     from torch import nn  # noqa: F401
     for kw in ({"hot_experts": 3}, {"hot_experts": 0}, {"hot_experts": 8}, {"hot_experts": 3, "overlap": True},

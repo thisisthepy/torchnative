@@ -8033,10 +8033,10 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                     "does not reproduce that composition yet"
                 )
             indices = [
-                _lift_sequence_index(item, self)
+                _lift_sequence_index(item, self, at)
                 if _is_sequence_index(item)
                 else (item if isinstance(item, tensorbase) else None)
-                for item in index
+                for at, item in enumerate(index)
             ]
             # Issue #99: a bool mask the receiver's shape with a scalar value
             # writes exactly what `masked_fill_` writes. `index_put_` reads

@@ -1,7 +1,9 @@
 """A tensor indexed with a Python list, read and written, on the CPU and on MPS (issue #683).
 
 Every answer is upstream's: the same probe runs on torchnative's torch and on upstream's, each in a
-process of its own, and the rows must be equal, the exception's type included.
+process of its own, and the rows must be equal, the exception's type included. One type differs on
+purpose: for a position past the end upstream raises AcceleratorError on MPS, from the GPU, and
+torchnative IndexError, as on the CPU.
 
 What this cannot see: CUDA, which shares the path with MPS.
 """
@@ -26,6 +28,7 @@ _READS = (
 )
 _WRITES = (
     "x[[0, 2]] = 5", "x[[-1]] = 7", "x[[]] = 1", "x[:, [1, 3]] = 0", "x[[True, False, True]] = 9",
+    "x[:, [True, False, False, True]] = 9", "x[[False] * 3] = 9", "x[[True, False]] = 9", "x[[3]] = 9", "i[[True, False, True]] = 9",
 )
 _PROBE = """
 import json, sys, torch
@@ -47,7 +50,7 @@ for text in writes:
     names = fresh()
     try:
         exec(text, names)
-        rows[text] = show(names["x"])
+        rows[text] = show(names[text[0]])
     except Exception as error:
         rows[text] = type(error).__name__
 print("ROWS " + json.dumps(rows))
@@ -69,6 +72,8 @@ def _rows(device, shim, writes):
 def _compare(device, writes=_WRITES):
     ours, upstream = _rows(device, True, writes), _rows(device, False, writes)
     assert len(ours) == len(_READS) + len(writes)
+    if device == "mps":
+        assert (ours.pop("x[[3]]"), upstream.pop("x[[3]]")) == ("IndexError", "AcceleratorError")
     wrong = {text: (ours[text], upstream[text]) for text in upstream if ours[text] != upstream[text]}
     assert not wrong, "\n".join(f"{text}: ours {a}, upstream {b}" for text, (a, b) in wrong.items())
 
