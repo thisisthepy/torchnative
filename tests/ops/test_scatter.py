@@ -156,6 +156,23 @@ def masked_scatter_too_few():
 record("masked_scatter_too_few", masked_scatter_too_few)
 
 
+def masked_scatter_in_place():
+    # As transformers' continuous batching writes a sliding-window layer: a mask along the first
+    # axis, into the tensor itself. Through a view here, so that a rebind would show.
+    base = torch.zeros(2, 3)
+    view = base.t()
+    same = view.masked_scatter_(torch.tensor([[True], [False], [True]]), torch.arange(1.0, 9.0))
+    return {"base": base.tolist(), "same": same is view}
+
+
+def masked_scatter_in_place_does_not_grow():
+    return torch.zeros(3).masked_scatter_(torch.ones(2, 3).bool(), torch.arange(6.0)).tolist()
+
+
+record("masked_scatter_in_place", masked_scatter_in_place)
+record("masked_scatter_in_place_does_not_grow", masked_scatter_in_place_does_not_grow)
+
+
 # --- `idefics3_vision` / `smolvlm_vision`'s bucketize ------------------------
 def bucketize_on_the_boundaries():
     boundaries = torch.tensor([1.0, 3.0, 5.0, 7.0])
@@ -478,6 +495,20 @@ def test_masked_scatter_consumes_the_source_in_its_logical_order():
 
 def test_masked_scatter_refuses_a_source_shorter_than_the_mask():
     got = _agree("masked_scatter_too_few")
+    if got is None:
+        return
+    assert got == {"err": "RuntimeError"}, got
+
+
+def test_masked_scatter_in_place_writes_through_a_view():
+    got = _agree("masked_scatter_in_place")
+    if got is None:
+        return
+    assert got["ok"] == {"base": [[1.0, 0.0, 3.0], [2.0, 0.0, 4.0]], "same": True}
+
+
+def test_masked_scatter_in_place_does_not_grow_its_receiver():
+    got = _agree("masked_scatter_in_place_does_not_grow")
     if got is None:
         return
     assert got == {"err": "RuntimeError"}, got

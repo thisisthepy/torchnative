@@ -11543,7 +11543,8 @@ def test_schema_text_survives_the_round_trip_through_the_transcribed_tables():
     # 409 with `__rshift__.Scalar` and `.Tensor` (#596), +2, in `methods.json`
     # only; both declared in the yaml. 409 measured on the shim with them.
     # 410 with `bincount` (#683), +1, in both tables; declared in the yaml.
-    assert len(keys) == 410, len(keys)
+    # 411 with `masked_scatter_`, +1, in `methods.json` only; declared in the yaml.
+    assert len(keys) == 411, len(keys)
     from_tables = sorted(
         k for k in keys
         if report["table"][f"{k[0]}|{k[1]}"]["from"] == "tables"
