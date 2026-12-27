@@ -4,14 +4,15 @@
 from the first token, the compiled graphs are kept between starts, weights are
 multiplied from the file they lie in, and Gemma 4 runs, its QAT checkpoints from
 their packed integers.** The range is `git log --merges v0.1.0b12..origin/develop`
-at `cb4b95ee`.
+at `bba08f7b`, and #683 and #684.
 
 The numbers are single measurements on one Mac (M1) and one phone (Galaxy Z Flip4,
 Snapdragon 8+ Gen 1), not promises for other devices.
 
 - **Mac:** measured on this version's own `cp313-abi3` wheel, from the dry run
   52102697085 of `publish-pypi.yml` at `22de7f2c`, with Python 3.13 and transformers
-  5.23.0.
+  5.23.0. What came after that commit (#674 and #677 to #684) was checked by tests; the
+  speeds were not measured again.
 - **Phone:** measured on `c2d83a96`, a branch whose code differs from this version only
   in `torch.set_num_threads` and in `round`, `floor` and `ceil` of a symbolic size; no
   kernel differs. Python 3.15 without the GIL, 4 threads, Gemma 4 E4B QAT, a prompt of
@@ -112,6 +113,9 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 - transformers 5.24 to 5.27 changed what a compile relies on; 0.1.0b13 works with 5.15 to
   5.27 (#681; 5.24 itself was not run).
 - `Tensor.nelement()` was missing, and with it saving a model whose embeddings are tied (#682).
+- `log_softmax` over the last axis was too high by the same amount for every entry, up to
+  1.4e-3 with 262,144 entries. Chosen tokens do not change; losses and perplexities were
+  slightly too low (#678).
 - A tensor indexed with a list: an empty list raised `IndexError`, and on MPS any list was
   refused, because its index was made on the CPU. `torch.bincount` was missing (#683).
 - `torch.set_num_threads(n)` works before the first computation; in 0.1.0b12 it raised
@@ -119,7 +123,8 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 - `round`, `floor` and `ceil` no longer make a new graph for every length (#670).
 - Kept graphs of a model with more than one attention mask, as Gemma 4, were refused in
   most starts: their order followed Python's hash seed. A file none of whose graphs takes
-  a prompt now leads to one warning and a compile (#677).
+  a prompt now leads to one warning and a compile (#677), and so does one whose drafter
+  graphs take no call (#679).
 - A static cache's mask is as wide as the cache is filled (#592).
 - Android and arm64 Linux take the interleaved kernels, chosen at run time (#566).
 
@@ -136,10 +141,12 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
   this version, and 0.1.0b12 could not do it; load it with `dtype=torch.float32`. The
   packed weights are not affected.
 - The first answer after a load without kept graphs is uncompiled.
-- **MoE models on MPS.** A small Mixtral and a small Qwen3-MoE, both with random weights,
+- **MoE models do not run on MPS, and there are no expert tiers on a GPU.** A small Mixtral and a small Qwen3-MoE, both with random weights,
   do not generate there: `generate()` stops with `NotImplementedError` at `topk` (#685).
-  0.1.0b12 stops at the same place. On the CPU a small Qwen3-MoE runs, also with
-  experts left on disk. Experts split between a CUDA device and the CPU were not tried.
+  0.1.0b12 stops at the same place. So `hot_experts` with the hot ones on `mps` does not work
+  either. Run on an M1 with transformers 5.15.1: on the CPU a small Qwen3-MoE answers with
+  the same tokens whether its experts are in memory or on disk. No MoE model of a real size
+  was run, and experts split between a CUDA device and the CPU were not tried.
 - The compile path is measured on arm64 (Apple and Snapdragon). On x86 the tests
   pass; its speed was not measured for these notes.
 - The limits section 7 of [`RELEASE_0_1_0b12.md`](RELEASE_0_1_0b12.md) carries
@@ -176,7 +183,9 @@ arm64, iOS device and simulator, manylinux x86_64 and aarch64, Windows amd64 and
 arm64, Pyodide) and four `cp315-cp315t` ones (macOS arm64, manylinux x86_64 and
 aarch64, Android arm64).
 
-## 10. Gate at this head
+## 10. Gate
 
-The batch that made this head passed the full gate (#676). The wheels are checked
-by the release run of `publish-pypi.yml`, first as a dry run.
+Everything up to `bba08f7b` passed the full gate in run 52146703335 (#687). The list
+index of #683, the gate's run with the newest transformers (#684) and these notes go
+through one more full gate, and the wheels through a dry run of `publish-pypi.yml`,
+before the tag is set.
