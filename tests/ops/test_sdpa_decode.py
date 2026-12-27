@@ -221,6 +221,7 @@ _SHAPES = (
     (1, 1, 1, 1, 1, 5),
     (1, 2, 2, 3, 7, 13),
     (2, 3, 1, 2, 9, 8),
+    (1, 4, 2, 100, 110, 16),  # a long prompt: BLAS's products on Apple
 )
 
 
@@ -366,7 +367,8 @@ def test_is_causal_equals_the_explicit_causal_mask_bit_for_bit():
         _skip.skip("the decode kernel is not routed on this build (BLAS matmul)")
         return
     n = 0
-    for shape in ((1, 4, 2, 6, 6, 16), (1, 2, 2, 8, 8, 32), (2, 3, 1, 3, 9, 8), (1, 1, 1, 1, 1, 5), (1, 2, 1, 5, 12, 13)):
+    for shape in ((1, 4, 2, 6, 6, 16), (1, 2, 2, 8, 8, 32), (2, 3, 1, 3, 9, 8), (1, 1, 1, 1, 1, 5), (1, 2, 1, 5, 12, 13),
+                  (1, 2, 1, 130, 140, 16)):
         b, h, hk, l, s, d = shape
         cc = _case(shape, seed=500 + n)
         mask, mshape = _tril_mask(l, s)
@@ -509,7 +511,8 @@ def test_a_row_is_the_same_alone_and_in_a_tile_for_every_key_count_and_head_size
 # The one-row shapes are a decode step of Qwen3-0.6B (2 query heads to a key/value
 # head), Gemma 4 E4B (4), SmolLM2-135M (3) and a model that shares no heads.
 _WORKER_SHAPES = ((4, 9, 3, 1, 74, 64), (1, 9, 3, 4, 300, 64), (2, 4, 2, 8, 33, 80), (1, 2, 2, 3, 7, 13),
-                  (1, 16, 8, 1, 61, 128), (1, 8, 2, 1, 61, 256), (1, 9, 3, 1, 61, 64), (1, 8, 8, 1, 61, 64))
+                  (1, 16, 8, 1, 61, 128), (1, 8, 2, 1, 61, 256), (1, 9, 3, 1, 61, 64), (1, 8, 8, 1, 61, 64),
+                  (1, 4, 2, 100, 100, 16))
 
 
 def _worker():
@@ -747,6 +750,28 @@ def test_a_prefill_takes_row_tiles_and_each_row_equals_its_one_row_call():
     print(f"    sdpa_decode: 37-row prefills and grouped-query decode took {c['tile_rows']}-row tiles, every row == its one-row call bit for bit; 31 rows of an ungrouped head took none")
 
 
+def test_only_a_long_prompt_of_one_sequence_on_apple_is_not_its_rows_bit_for_bit():
+    """95 rows, and two sequences of 96, equal their one-row calls; 96 rows of one sequence are BLAS's products on
+    Apple, within the float32 bound of `_bound` against float64 as every other shape, and the rows' bits elsewhere.
+    A row that masks every key answers NaN there too, and the rows beside it do not."""
+    apple = sys.platform in ("darwin", "ios")
+    calls = lambda: _counters()["blas_calls"]
+    before = calls()
+    _prefill_rows_equal_one_row_calls((1, 2, 1, 95, 99, 16), None, True, 74)
+    _prefill_rows_equal_one_row_calls((2, 2, 1, 96, 99, 16), None, True, 75)
+    assert calls() == before, "BLAS took a call whose rows are to keep their bits"
+    if apple:
+        _check_case(_case((1, 2, 1, 96, 99, 16), seed=76, mask_kind="11ls"))
+        assert calls() == before + 1
+    else:
+        _prefill_rows_equal_one_row_calls((1, 2, 1, 96, 99, 16), None, True, 76)
+        assert calls() == before
+    out = _flat(_run_case(_case((1, 2, 1, 96, 99, 16), seed=77, mask_kind="row_masked"))[0])
+    for head in range(2):
+        rows = out[head * 96 * 16:(head + 1) * 96 * 16]
+        assert all(math.isnan(x) for x in rows[:16]) and not any(math.isnan(x) for x in rows[16:])
+
+
 def test_one_vector_exp_serves_rows_and_tiles_and_a_masked_key_weighs_zero():
     """#467: both paths take the kernel's own polynomial exp (vector lanes and
     the scalar twin answer the same bits), so the row and tile paths still
@@ -808,21 +833,27 @@ def test_keys_past_a_minus_inf_mask_tail_are_skipped_bit_for_bit():
 
 def test_keys_a_sliding_window_left_behind_are_skipped_bit_for_bit():
     """In front of the first key some row keeps. -1e30 skips nothing and weighs 0 too; a NaN
-    in a skipped value shows that it is not read."""
+    in a skipped value shows that it is not read. For a long prompt on Apple the two are near."""
     s, d = 144, 16
-    for l, h, hk, first in [(1, 9, 3, 70), (1, 4, 4, 143), (5, 6, 2, 20), (40, 4, 2, 90), (128, 9, 3, 3)]:
+    apple = sys.platform in ("darwin", "ios")
+    for l, h, hk, first in [(1, 9, 3, 70), (1, 4, 4, 143), (5, 6, 2, 20), (40, 4, 2, 90), (95, 9, 3, 3), (128, 9, 3, 3)]:
         q, k = _dense(_lcg(h * l * d, 90 + l), (1, h, l, d)), _dense(_lcg(hk * s * d, 91 + l), (1, hk, s, d))
         values = _lcg(hk * s * d, 92 + l)
-        got = []
+        got, floats = [], []
         for fill in (float("-inf"), -1e30):
             mask = [fill if j < min(first + i, s - 1) else 0.0 for i in range(l) for j in range(s)]
             out, lse = _sdpa(q, k, _dense(values, (1, hk, s, d)), _dense(mask, (1, 1, l, s)))
             got.append((_bits(_flat(out)), _bits(_flat(lse))))
+            floats.append((_flat(out), _flat(lse)))
             if fill == -1e30:
                 break
             holed = [float("nan") if at // d % s < first else x for at, x in enumerate(values)]
             assert _bits(_flat(_sdpa(q, k, _dense(holed, (1, hk, s, d)), _dense(mask, (1, 1, l, s)))[0])) == got[0][0]
-        assert got[0] == got[1], (l, h, hk, first)
+        if l < 96 or not apple:
+            assert got[0] == got[1], (l, h, hk, first)
+        else:  # BLAS's products over fewer keys: near, as with `_bound` everywhere. All operands are within 1.
+            for skipped, read in zip(*floats):
+                _assert_close(skipped, read, _bound(math.sqrt(d), d, s, 1.0, sides=2), (l, h, hk, first))
 
 
 def test_an_all_minus_inf_mask_reads_every_key_and_answers_nan():
