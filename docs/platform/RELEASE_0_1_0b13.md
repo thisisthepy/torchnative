@@ -4,7 +4,7 @@
 from the first token, the compiled graphs are kept between starts, weights are
 multiplied from the file they lie in, and Gemma 4 runs, its QAT checkpoints from
 their packed integers.** The range is `git log --merges v0.1.0b12..origin/develop`
-at `e1c490a9`.
+at `cb4b95ee`.
 
 Every number below names the pull request or the run it comes from and the
 machine it was measured on. They are single measurements on one Mac (M1) and one
@@ -72,7 +72,10 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 - **Decode.** A decoder layer over a static cache is one kernel (#578, #625, #656,
   #660). Fewer nodes, checks and Python calls for each token (#514, #517, #543,
   #563, #568, #570, #577, #615). Attention over a long cache (#620, #654), one
-  row of a block weight (#605, #652), `gelu` and `tanh` (#644).
+  row of a block weight (#605, #652), `gelu` and `tanh` (#644), rows of a table (#666).
+- **Drafting.** Gemma 4's drafter runs from compiled graphs too: a call takes about
+  10 ms on the phone where it took 13 to 14 ms (#668). With one drafted token code is
+  answered 23 % faster there and Korean 10 %, chat 2 %.
 - **Compile.** Each graph is made once (#640, #645).
 - **Metal.** Compile capture, fused prefill and kernels (#556, #557).
 
@@ -89,15 +92,21 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 
 - Two Dynamo traces at a time in one process disturbed each other (#589).
 - Zeroed memory on Linux (#594).
+- `torch.set_num_threads(n)` works before the first computation; in 0.1.0b12 it raised
+  `NotImplementedError` at any time (#670).
+- `round`, `floor` and `ceil` no longer make a new graph for every length (#670).
 - A static cache's mask is as wide as the cache is filled (#592).
 - Android and arm64 Linux take the interleaved kernels, chosen at run time (#566).
 
 ## 6. Known limits
 
-- `torch.set_num_threads` raises `NotImplementedError`. The thread pools read
-  `RAYON_NUM_THREADS` and `CANDLE_NUM_THREADS` when they are first used.
-- A Gemma QAT checkpoint does not compile in the bfloat16 its config names; load
-  it with `dtype=torch.float32`. The packed weights are not affected.
+- `torch.set_num_threads` raises `RuntimeError` once the thread pools run, unless the
+  number is the one they run with. Upstream takes a new one at any time.
+- With its drafter Gemma 4 E4B takes about twice the memory on the phone, 1.1 GB of
+  its own where it takes 0.5 GB without (#668).
+- A whole Gemma QAT checkpoint in the bfloat16 its config names was not compiled with
+  this version, and 0.1.0b12 could not do it; load it with `dtype=torch.float32`. The
+  packed weights are not affected.
 - The first answer after a load without kept graphs is uncompiled.
 - The compile path is measured on arm64 (Apple and Snapdragon). On x86 the tests
   pass; its speed was not measured for these notes.
@@ -113,5 +122,5 @@ aarch64, Android arm64).
 
 ## 8. Gate at this head
 
-The batch that made this head passed the full gate (#669). The wheels are checked
+The batch that made this head passed the full gate (#676). The wheels are checked
 by the release run of `publish-pypi.yml`, first as a dry run.
