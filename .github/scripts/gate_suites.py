@@ -467,6 +467,40 @@ def check(on_disk):
     return problems
 
 
+#: Suites that run on upstream's torch although they mean torchnative's, each with the issue that ends it.
+UPSTREAM_TORCH = {
+    "models/test_expert_tiers.py": "three of its tests fail on torchnative's torch: #683",
+}
+
+_IMPORTS_TORCH = re.compile(r"^\s*(?:import|from) (?:torch|transformers)\b", re.M)
+_ONTO_THE_PATH = re.compile(r"sys\.path\b")
+_THE_TREE = re.compile(r"""["']python["']|/python\b""")
+_REACHES_THE_SHIM = re.compile(r"\bimport _C\b|from test_shim import|PYTHONPATH|_aten_implemented")
+
+
+def wrong_torch(pytests=PYTESTS):
+    """Suites that import torch and never reach torchnative's, by name.
+
+    `run.sh` gives a suite the stage and `tests/_support`, and neither holds a
+    `torch`: without the vendored tree on its path a suite imports upstream's
+    and passes whatever torchnative does. Two suites did (#682). It reads the
+    text only: a suite may still reach torchnative and compare the wrong side.
+    """
+    problems, upstream = [], set()
+    for path in sorted(pathlib.Path(pytests).rglob("test_*.py")):
+        text = path.read_text(encoding="utf-8")
+        reaches = _REACHES_THE_SHIM.search(text) or (_ONTO_THE_PATH.search(text) and _THE_TREE.search(text))
+        if "__pycache__" in path.parts or not _IMPORTS_TORCH.search(text) or reaches:
+            continue
+        name = path.relative_to(pytests).as_posix()
+        upstream.add(name)
+        if name not in UPSTREAM_TORCH:
+            problems.append(f"{name} imports torch and would get upstream's: put torchnative/python on its path")
+    problems += [f"{name} is in UPSTREAM_TORCH and reaches torchnative's torch: remove the line"
+                 for name in sorted(set(UPSTREAM_TORCH) - upstream)]
+    return problems
+
+
 def why_not(name, runner):
     """Why `name` is not run on `runner`: its own reason, else the runner's."""
     return WHY_NOT.get(name, "") or WHY_NOT_ON.get(runner, "")
@@ -932,7 +966,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == "check":
-        problems = check(_disk(args.pytests))
+        problems = check(_disk(args.pytests)) + wrong_torch(args.pytests)
         for p in problems:
             print("gate_suites: FAIL -- " + p)
         if not problems:
