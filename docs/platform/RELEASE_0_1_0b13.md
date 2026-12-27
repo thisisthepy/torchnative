@@ -68,8 +68,11 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
   integers (#599, #617) and from the file itself (#631, #632).** transformers' own
   QAT layers unpack the whole weight in every forward. A layer that cannot be
   converted without loss stays transformers' own, with one line in the log.
-- **`device_map` splits a model by layers in one process, with tiers for the
-  experts of a mixture (#533, #534, #535; #531).**
+- **`device_map` splits a model by layers in one process (#533, #534, #535).**
+- **The rarely used experts of a mixture can stay on disk (#531):** with
+  `device_map="cpu", hot_experts=N, cold_device="disk", cold_cache_bytes=...` N experts of
+  each block stay in memory and the others are read when a token needs them. This is for
+  the CPU; section 6 names what does not run on MPS.
 - **More architectures and refusals:** in-place arithmetic on meta tensors, which
   Gemma 4 needs to load (#594).
 
@@ -106,6 +109,11 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 
 - Two Dynamo traces at a time in one process disturbed each other (#589).
 - Zeroed memory on Linux (#594).
+- transformers 5.24 to 5.27 changed what a compile relies on; 0.1.0b13 works with 5.15 to
+  5.27 (#681; 5.24 itself was not run).
+- `Tensor.nelement()` was missing, and with it saving a model whose embeddings are tied (#682).
+- A tensor indexed with a list: an empty list raised `IndexError`, and on MPS any list was
+  refused, because its index was made on the CPU. `torch.bincount` was missing (#683).
 - `torch.set_num_threads(n)` works before the first computation; in 0.1.0b12 it raised
   `NotImplementedError` at any time (#670).
 - `round`, `floor` and `ceil` no longer make a new graph for every length (#670).
@@ -128,13 +136,10 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
   this version, and 0.1.0b12 could not do it; load it with `dtype=torch.float32`. The
   packed weights are not affected.
 - The first answer after a load without kept graphs is uncompiled.
-- **MoE models with experts on two devices.** Loading with `hot_experts`,
-  `expert_budget` or `expert_map` so that some experts stay on the accelerator and the
-  others on the CPU fails on MPS with `RuntimeError: Expected all tensors to be on the
-  same device`; CUDA has not been tried. It also fails with an `IndexError` when a block
-  keeps none or all of its experts on the accelerator, and `expert_hotness` fails because
-  `torch.bincount` is missing. The same model without these arguments is not affected.
-  It was so in 0.1.0b12 and comes first in the next version (#683).
+- **MoE models do not run on MPS.** `generate()` stops with `NotImplementedError` at
+  `topk`, for any mixture-of-experts model, with `hot_experts` or without (#685). On the
+  CPU they run, also with the rarely used experts left on disk (`cold_device="disk"`).
+  Experts split between a CUDA device and the CPU were not tried.
 - The compile path is measured on arm64 (Apple and Snapdragon). On x86 the tests
   pass; its speed was not measured for these notes.
 - The limits section 7 of [`RELEASE_0_1_0b12.md`](RELEASE_0_1_0b12.md) carries
