@@ -73,7 +73,8 @@ def _compare(device, writes=_WRITES):
     ours, upstream = _rows(device, True, writes), _rows(device, False, writes)
     assert len(ours) == len(_READS) + len(writes)
     if device == "mps":
-        assert (ours.pop("x[[3]]"), upstream.pop("x[[3]]")) == ("IndexError", "AcceleratorError")
+        for text in ("x[[3]]", "x[[3]] = 9"):
+            assert (ours.pop(text), upstream.pop(text)) == ("IndexError", "AcceleratorError"), text
     wrong = {text: (ours[text], upstream[text]) for text in upstream if ours[text] != upstream[text]}
     assert not wrong, "\n".join(f"{text}: ours {a}, upstream {b}" for text, (a, b) in wrong.items())
 
