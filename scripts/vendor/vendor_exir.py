@@ -82,7 +82,7 @@ import shutil
 import subprocess
 import sys
 
-REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "pyproject.toml").is_file())
 PKG = REPO / "torchnative" / "python" / "torchnative" / "_vendor"
 DEST = PKG / "executorch"
 TAG = "v1.4.1"
