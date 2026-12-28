@@ -136,6 +136,25 @@ tv = torch.arange(6.0).reshape(2, 3).t()
 rec("index_add_transposed_self",
     lambda: tv.index_add(0, torch.tensor([0, 1]), torch.ones(2, 2)))
 
+# In place and by rows, as a mixture of experts does it: each answer is all of the memory, so a
+# write beside the rows shows.
+def by_rows(at, rows, alpha=1, cut=lambda x: x):
+    x = torch.linspace(-1, 1, 7 * 5 * 3).reshape(7, 5, 3) / 3
+    to = cut(x)
+    y = torch.linspace(3, -2, rows * to[0].numel()).reshape(rows, *to.shape[1:]) / 7
+    assert to.index_add_(0, torch.tensor(at), y, alpha=alpha) is to
+    return x
+rec("index_add_rows", lambda: by_rows([4, 0, 4, 6], 4))
+rec("index_add_rows_of_a_column", lambda: by_rows([1], 1, cut=lambda x: x[:, 2]))
+rec("index_add_rows_alpha", lambda: by_rows([2, 2, 5], 3, alpha=0.5))
+rec("index_add_rows_view", lambda: by_rows([1, 0, 1], 3, cut=lambda x: x[2:5]))
+rec("index_add_rows_not_contiguous", lambda: by_rows([1, 0, 1], 3, cut=lambda x: x[:, 1:3]))
+rec("index_add_rows_out_of_range", lambda: by_rows([1, 3], 2, cut=lambda x: x[2:5]))
+rec("index_add_rows_one_axis", lambda: torch.ones(4).index_add_(0, torch.tensor([3, 3, 0]), torch.tensor([0.5, 0.25, 2.0])))
+rec("index_add_rows_nothing", lambda: torch.ones(4, 2).index_add_(0, torch.tensor([], dtype=torch.int64), torch.ones(0, 2)))
+rec("index_add_rows_not_finite", lambda: torch.tensor([[1.0], [math.inf]]).index_add_(
+    0, torch.tensor([0, 1]), torch.tensor([[math.inf], [2.0]])))
+
 # -- the two accumulators that look alike and are not -----------------------
 src64 = torch.full((64,), 0.01, dtype=torch.bfloat16)
 idx64 = torch.zeros(64, dtype=torch.int64)
@@ -540,6 +559,13 @@ def test_index_add_does_not_write_through_and_still_refuses_negatives():
     )
     assert got["msg"] == want["msg"] == "index out of range in self", (got, want)
     _agree("index_add_transposed_self")
+
+
+def test_index_add_in_place_adds_rows_where_they_are():
+    for name in ("", "_of_a_column", "_alpha", "_view", "_not_contiguous", "_one_axis", "_nothing", "_not_finite"):
+        _agree("index_add_rows" + name)
+    if (pair := _both("index_add_rows_out_of_range")) != "skip":
+        assert pair[0]["msg"] == pair[1]["msg"] == "index out of range in self", pair
 
 
 def test_scatter_reduce_include_self_seeds_only_what_is_written():

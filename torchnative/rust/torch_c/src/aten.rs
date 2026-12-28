@@ -29741,6 +29741,63 @@ fn index_add_on_device(
     Ok(receiver.clone().into_any().unbind())
 }
 
+/// `index_add_` along dim 0 in `float32`, row by row where the numbers are: how a mixture of
+/// experts puts each expert's output back, where the walk of `index_add_on_host` over single numbers
+/// took a seventh of a prompt. False, with nothing written, for operands it does not take. The sums
+/// are the walk's bits: a product or a sum of two `float32` numbers, rounded from `float64`, is the
+/// one rounded directly.
+fn add_rows_f32(
+    op: &str,
+    receiver: &Bound<'_, PyTensorBase>,
+    rows: &[i64],
+    source: &PyTensorBase,
+    alpha: Option<Scalar>,
+) -> PyResult<bool> {
+    use candle_core::{CpuStorage, DType, Storage};
+    struct AddRows<'a> {
+        rows: &'a [i64],
+        source: &'a [f32],
+        alpha: f32,
+    }
+    impl candle_core::InplaceOp1 for AddRows<'_> {
+        fn name(&self) -> &'static str {
+            "torch._C shim: index_add_ of rows"
+        }
+        fn cpu_fwd(&self, storage: &mut CpuStorage, layout: &candle_core::Layout) -> candle_core::Result<()> {
+            let CpuStorage::F32(data) = storage else { candle_core::bail!("not float32 host storage") };
+            let Some((from, to)) = layout.contiguous_offsets() else { candle_core::bail!("not contiguous") };
+            let (data, width) = (&mut data[from..to], self.source.len() / self.rows.len());
+            for (&row, source) in self.rows.iter().zip(self.source.chunks_exact(width)) {
+                let sums = &mut data[row as usize * width..][..width];
+                if self.alpha == 1.0 {
+                    sums.iter_mut().zip(source).for_each(|(sum, x)| *sum += x);
+                } else {
+                    sums.iter_mut().zip(source).for_each(|(sum, x)| *sum += self.alpha * x);
+                }
+            }
+            Ok(())
+        }
+    }
+    let base = receiver.borrow().tensor()?.clone();
+    let source = source.tensor()?;
+    if base.dtype() != DType::F32 || source.dtype() != DType::F32 || base.rank() == 0 || source.elem_count() == 0
+        || !base.is_contiguous() || !source.is_contiguous()
+        || crate::storage::storage_identity(&base) == crate::storage::storage_identity(source)
+    {
+        return Ok(false);
+    }
+    let _barrier = match crate::storage::write_is_barred(&base) {
+        Some(None) => return Ok(false), // `write_back` says why
+        Some(Some(guard)) => Some(guard),
+        None => None,
+    };
+    let (guard, layout) = source.storage_and_layout();
+    let (Storage::Cpu(CpuStorage::F32(data)), Some((from, to))) = (&*guard, layout.contiguous_offsets()) else { return Ok(false) };
+    let add = AddRows { rows, source: &data[from..to], alpha: alpha.map_or(1.0, |s| s.as_f64() as f32) };
+    base.inplace_op1(&add).map_err(|e| candle_err(op, e))?;
+    Ok(true)
+}
+
 /// The CPU half of `index_add_common`, reached only from there once every
 /// check on shapes and dtypes has passed.
 #[allow(clippy::too_many_arguments, non_snake_case)]
@@ -29773,6 +29830,10 @@ fn index_add_on_host(
                 "index out of range in self",
             ));
         }
+    }
+
+    if in_place && dim == 0 && add_rows_f32(OP, receiver, &raw, source, alpha)? {
+        return Ok(receiver.clone().into_any().unbind());
     }
 
     if raw.is_empty() || dims.iter().product::<usize>() == 0 {
