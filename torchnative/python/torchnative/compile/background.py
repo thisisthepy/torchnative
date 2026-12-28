@@ -20,7 +20,7 @@ import threading
 import time
 
 from .drafter import _HELD, CompiledDrafter
-from .drafting import cache_argument, cache_name, let_crop, unread
+from .drafting import cache_argument, cache_name, let_crop, on_this_thread, unread
 
 logger = logging.getLogger(__name__)
 
@@ -547,7 +547,8 @@ class BackgroundCompile:
     def _with_drafter(self, torch, work, translator=threading.get_ident):
         """`work` with what the drafter is called with and whether to stop, while this thread compiles for it."""
         calls, drafter = [], self.compiled_drafter
-        hook = self.drafter.register_forward_pre_hook(lambda _, args, kwargs: calls.append(kwargs), with_kwargs=True)
+        hook = self.drafter.register_forward_pre_hook(
+            on_this_thread(lambda _, args, kwargs: calls.append(kwargs)), with_kwargs=True)
         try:
             self._converse(torch, *_PROMPTS[0], 4, assistant_model=self.drafter)
         finally:
