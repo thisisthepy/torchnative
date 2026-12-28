@@ -7883,7 +7883,8 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
             # Upstream's one-slice path, before any dispatch (measured).
             raise IndexError("slice() cannot be applied to a 0-dim tensor.")
         index = _index_tuple(index)
-        index = _read_positions(_expand_ellipsis(self, index))
+        index = _expand_ellipsis(self, index)
+        index = _read_positions(index)
         self, index = _zero_dim_mask(self, index)
 
         advanced = False
@@ -8045,7 +8046,8 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         different routes.
         """
         index = _index_tuple(index)
-        index = _read_positions(_expand_ellipsis(self, index))
+        index = _expand_ellipsis(self, index)
+        index = _read_positions(index)
         self, index = _zero_dim_mask(self, index)
 
         # A step != 1 slice on the *write* side, lowered to `index_put_`.

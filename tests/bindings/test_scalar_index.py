@@ -116,7 +116,7 @@ fresh = lambda: torch.arange(6.0).reshape(2, 3).to(device)
 KINDS = {"int64": torch.tensor(1), "int8": torch.tensor(1, dtype=torch.int8), "negative": torch.tensor(-1),
          "there": torch.tensor(1, device=device), "__index__": Position(), "True": True, "False": False,
          "bool": torch.tensor(True), "bool False": torch.tensor(False), "uint8": torch.tensor(1, dtype=torch.uint8),
-         "one element": torch.tensor([1]), "too large": torch.tensor(5), "too small": torch.tensor(-5), "text": "a"}
+         "one element": torch.tensor([1], device=device), "too large": torch.tensor(5), "too small": torch.tensor(-5), "text": "a"}
 if np is not None:
     KINDS.update({"np.int64": np.int64(1), "np.uint8": np.uint8(1), "array 0-d": np.array(1), "array 1-d": np.array([1, 0]),
                   "np.bool": np.bool_(True), "np.float32": np.float32(1)})
