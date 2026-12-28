@@ -565,7 +565,7 @@ def test_index_add_in_place_adds_rows_where_they_are():
     for name in ("", "_of_a_column", "_alpha", "_view", "_not_contiguous", "_one_axis", "_nothing", "_not_finite"):
         _agree("index_add_rows" + name)
     if (pair := _both("index_add_rows_out_of_range")) != "skip":
-        assert pair[0]["msg"] == pair[1]["msg"] == "index out of range in self", pair
+        assert pair[0] == pair[1] == {"raised": "RuntimeError", "msg": "index 3 is out of bounds for dimension 0 with size 3"}, pair
 
 
 def test_scatter_reduce_include_self_seeds_only_what_is_written():

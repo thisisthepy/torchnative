@@ -29824,11 +29824,16 @@ fn index_add_on_host(
     };
     for value in &raw {
         // No negative wrap here -- upstream raises for `-1`, unlike
-        // `index_put_`. The message carries neither the index nor the extent.
+        // `index_put_`. For one axis the message carries neither the index nor
+        // the extent; for more, upstream raises another class, with both.
         if *value < 0 || *value >= extent {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "index out of range in self",
-            ));
+            return Err(if rank > 1 {
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "index {value} is out of bounds for dimension {dim} with size {extent}"
+                ))
+            } else {
+                pyo3::exceptions::PyIndexError::new_err("index out of range in self")
+            });
         }
     }
 
