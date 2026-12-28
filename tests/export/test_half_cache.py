@@ -124,6 +124,16 @@ def _ran(background, call):
     return call(), stats["hit"] > hit and stats.get("missed", 0) == missed
 
 
+def _runs(background, call, want, where):
+    """`call` gives `want`, and all of it runs from graphs."""
+    stats = background.engine.stats
+    hit, missed = stats["hit"], stats.get("missed", 0)
+    got = call()
+    assert torch.equal(got, want), f"{where}: another answer, {got.tolist()} and not {want.tolist()}"
+    assert stats["hit"] > hit and stats.get("missed", 0) == missed, (
+        f"{where}: {stats['hit'] - hit} calls from graphs, {stats.get('missed', 0) - missed} without")
+
+
 def test_a_static_cache_of_transformers_ends_on_graphs():
     """In the first process they are compiled when it comes, in the second they are read. Beside it, the set for
     float16 stays only if it is used."""
@@ -134,23 +144,44 @@ def test_a_static_cache_of_transformers_ends_on_graphs():
             fast, background = _start(model, graphs)
             made = background.engine.stats["translate"]
             if uses_both:
-                assert _ran(background, lambda: torch.equal(_ask(fast, 9), want)) == (True, True)
+                _runs(background, lambda: _ask(fast, 9), want, f"start {start}, float16")
             # The first call is answered at once, without graphs.
             cache = room()
-            answer, _ = _ran(background, lambda: _ask(fast, 9, past_key_values=cache))
-            assert torch.equal(answer, want) and cache.layers[0].keys.dtype == torch.float32
+            answer = _ask(fast, 9, past_key_values=cache)
+            assert torch.equal(answer, want), (start, answer, want)
+            assert cache.layers[0].keys.dtype == torch.float32, (start, cache.layers[0].keys.dtype)
             assert background.ready, "the set for float16 is lost meanwhile"
-            assert background.wait(300) and background._done.is_set(), background.error
-            assert (background.engine.stats["translate"] > made) == (start == 1), start
-            assert _ran(background, lambda: torch.equal(_ask(fast, 9, past_key_values=room()), want)) == (True, True)
-            assert set(background.sets) == ({StaticLayer, half_layer()} if uses_both else {StaticLayer})
-            if uses_both:
-                assert _ran(background, lambda: torch.equal(_ask(fast, 9), want)) == (True, True)
-            else:  # it comes back when it is wanted after all
-                assert torch.equal(_ask(fast, 9), want) and background.wait(300)
-                assert _ran(background, lambda: torch.equal(_ask(fast, 9), want)) == (True, True)
+            assert background.wait(300) and background._done.is_set(), (start, background.error)
+            translated = background.engine.stats["translate"] - made
+            assert (translated > 0) == (start == 1), (start, translated)
+            _runs(background, lambda: _ask(fast, 9, past_key_values=room()), want, f"start {start}, float32")
+            assert set(background.sets) == ({StaticLayer, half_layer()} if uses_both else {StaticLayer}), (start, background.sets)
+            if not uses_both:  # it comes back when it is wanted after all
+                answer = _ask(fast, 9)
+                assert torch.equal(answer, want), (start, answer, want)
+                assert background.wait(300), (start, background.error)
+            _runs(background, lambda: _ask(fast, 9), want, f"start {start}, float16 at the end")
             background.stop()
-        assert not said and len(list(graphs.iterdir())) == 2, said
+        assert not said and len(list(graphs.iterdir())) == 2, (said, list(graphs.iterdir()))
+
+
+def test_kept_graphs_that_arrive_in_the_middle_of_a_call_serve_the_next():
+    """Such a call has its cache in float32 still, so they are not for it. That was remembered for its sizes
+    alone, and no later answer of these sizes ran from graphs."""
+    model = _llama(0)
+    want = _ask(model, 9)
+    with _set(TORCHNATIVE_KV_FLOAT16="1"), _place(model) as (_, graphs), _log() as said:
+        for start in (1, 2):
+            fast, background = _start(model, graphs)
+            assert background.kept == (start == 2)
+            with mock.patch.object(background, "serves", lambda cache: False):  # as before they were there
+                cache = static_cache(model.config, 64)
+                answer = _ask(fast, 9, past_key_values=cache)
+                assert torch.equal(answer, want) and cache.layers[0].keys.dtype == torch.float32, (start, answer)
+            for time in (1, 2):
+                _runs(background, lambda: _ask(fast, 9, past_key_values=static_cache(model.config, 64)), want, f"start {start}, time {time}")
+            background.stop()
+        assert not said, said
 
 
 def test_a_cache_waits_in_float32_for_the_graphs():
