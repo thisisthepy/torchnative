@@ -153,7 +153,7 @@ import subprocess
 import sys
 import tempfile
 
-REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
+REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "pyproject.toml").is_file())
 VENDOR = REPO / "torchnative" / "rust" / "vendor"
 DEST = VENDOR / "executorch"
 FB_DEST = VENDOR / "flatbuffers"
