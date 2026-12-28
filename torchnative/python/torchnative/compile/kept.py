@@ -545,7 +545,7 @@ class KeptGraph:
         self.inside = self.modules[1:]  # the model's own hooks run around its forward, and with it
         if self.process[0] or self.process[1] or self.process[3]:
             raise NotKept("hooks on all modules, or attention functions of the user's own")
-        self.known = {}  # the sizes of a call -> its record, or why there is none
+        self.known = {}  # the sizes of a call and the types of its cache -> its record, or why there is none
 
     def fits(self, loc):
         """The inputs and the record for a call, or None when this graph is not for it."""
@@ -605,7 +605,10 @@ class KeptGraph:
                 return f"condition {[holds(loc) for holds in self.always].index(False)} of the others"
             args = self._inputs(loc, getattr(cache, "layers", ()))
             sizes = (*[a for a in args if type(a) is int], *[layer.max_cache_len for layer in _holding(cache)],
-                     *[t.shape for t in tensors])
+                     *[t.shape for t in tensors],
+                     # A cache of `static_cache` is in float32 until its graphs are there, also in the call
+                     # that they arrive in.
+                     *[layer.keys.dtype for layer in _holding(cache)])
             held = self.known.get(sizes)
             if held is None:
                 if len(self.known) >= _REPLAY_BLENDED:
