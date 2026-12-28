@@ -39286,16 +39286,39 @@ impl candle_core::InplaceOp1 for PutRow<'_> {
     }
 }
 
-/// Rows for a `float16` cache, as `narrow_f16_within` makes them.
-fn narrowed_rows(rows: &Tensor) -> candle_core::Result<Tensor> {
-    let rows = rows.contiguous()?;
-    let (guard, layout) = rows.storage_and_layout();
-    let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) = (&*guard, layout.contiguous_offsets()) else {
-        candle_core::bail!("the rows are not float32 host storage")
-    };
-    let mut half = vec![half::f16::ZERO; to - from];
-    crate::reduced::narrow_f16_within(&data[from..to], &mut half);
-    Tensor::from_vec(half, rows.dims(), &candle_core::Device::Cpu)
+/// Rows `(b, heads, count, d)` of `float32` at position `at` of a contiguous `float16` cache
+/// `(b, heads, room, d)`, as `narrow_f16_within` makes them, the heads on all threads and without a
+/// tensor in between: on one thread and through a second buffer this was most of what a prompt took
+/// longer than with `float32` (issue #638).
+struct NarrowRows<'a> {
+    data: &'a [f32],
+    layout: &'a candle_core::Layout,
+    at: usize,
+}
+
+impl candle_core::InplaceOp1 for NarrowRows<'_> {
+    fn name(&self) -> &'static str {
+        "torch._C shim: static cache rows in float16"
+    }
+
+    fn cpu_fwd(&self, storage: &mut candle_core::CpuStorage, layout: &candle_core::Layout) -> candle_core::Result<()> {
+        let (b, heads, room, d) = layout.shape().dims4()?;
+        let (count, stride, from) = (self.layout.dims()[2], self.layout.stride(), layout.start_offset());
+        let candle_core::CpuStorage::F16(cache) = storage else { candle_core::bail!("the cache is not float16 host storage") };
+        let cache = &mut cache[from..from + b * heads * room * d];
+        let put = |unit: usize, head: &mut [half::f16]| {
+            let start = self.layout.start_offset() + unit / heads * stride[0] + unit % heads * stride[1];
+            for (i, row) in head[self.at * d..].chunks_exact_mut(d).take(count).enumerate() {
+                crate::reduced::narrow_f16_within(&self.data[start + i * stride[2]..][..d], row);
+            }
+        };
+        if b * heads * count * d >= crate::host_rows::split_from(1 << 15) {
+            crate::host_rows::split_out_of(cache, room * d, put);
+        } else {
+            cache.chunks_exact_mut(room * d).enumerate().for_each(|(unit, head)| put(unit, head));
+        }
+        Ok(())
+    }
 }
 
 /// A static cache's append (issue #536): `count` rows of each source go to
@@ -39394,10 +39417,11 @@ pub(crate) fn kv_append_f32(
                 continue;
             }
         };
-        let narrowed;
-        let source = if cache.dtype() == candle_core::DType::F16 {
-            narrowed = narrowed_rows(source).map_err(|e| candle_err(OP, e))?;
-            &narrowed
+        let whole;
+        let half = cache.dtype() == candle_core::DType::F16;
+        let source = if half && source.layout().stride()[3] != 1 {
+            whole = source.contiguous().map_err(|e| candle_err(OP, e))?;
+            &whole
         } else {
             source
         };
@@ -39405,6 +39429,10 @@ pub(crate) fn kv_append_f32(
         let candle_core::Storage::Cpu(storage) = &*guard else {
             return Err(not_implemented(format!("{OP}: a host tensor without host storage")));
         };
+        if let (true, candle_core::CpuStorage::F32(data)) = (half, storage) {
+            cache.inplace_op1(&NarrowRows { data, layout, at: at as usize }).map_err(|e| candle_err(OP, e))?;
+            continue;
+        }
         let copy = IndexCopyCpuOp { src_storage: storage, src_layout: layout, dim: 2, indices: &indices };
         cache.inplace_op1(&copy).map_err(|e| candle_err(OP, e))?;
     }
