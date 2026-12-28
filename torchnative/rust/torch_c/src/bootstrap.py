@@ -7573,6 +7573,15 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
 
     _POSITION_DTYPES = (module.int64, module.int32, module.int16, module.int8)
 
+    def _is_readable(item):
+        """Whether the number in a 0-d tensor can be read, and a graph that is recorded would not miss it."""
+        return (
+            item.device.type != "meta"
+            and getattr(type(item), "__torch_dispatch__", None)
+            in (None, getattr(module, "_disabled_torch_dispatch_impl", None))
+            and not module._capture_active()
+        )
+
     def _read_positions(index):
         """`index` with everything that stands for one position as a Python int.
 
@@ -7599,10 +7608,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                 if (
                     item.dim() != 0
                     or item.dtype not in _POSITION_DTYPES
-                    or item.device.type == "meta"
-                    or getattr(kind, "__torch_dispatch__", None)
-                    not in (None, getattr(module, "_disabled_torch_dispatch_impl", None))
-                    or module._capture_active()
+                    or not _is_readable(item)
                 ):
                     continue
                 item = int(dispatch("aten._local_scalar_dense.default", item))
@@ -7640,11 +7646,26 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         at = places[0]
         item = index[at]
         dim = sum(1 for before in index[:at] if before is not None)
-        if isinstance(item, tensorbase):
-            item = dispatch("aten.unsqueeze.default", item, 0)
-        else:
+        if not isinstance(item, tensorbase):
             item = [item]
+        elif _is_readable(item):
+            # As a list: on an accelerator that becomes positions, which it takes and a mask not.
+            item = [bool(dispatch("aten._local_scalar_dense.default", item))]
+        else:
+            item = dispatch("aten.unsqueeze.default", item, 0)
         return dispatch("aten.unsqueeze.default", self, dim), index[:at] + (item,) + index[at + 1 :]
+
+    def _select(tensor, dim, position, at):
+        """`select.int` for the item `at` of an index, with the words of upstream's walk, which
+        names that place and not `dim` (measured: `x[None, 0, 3]` says dimension 2)."""
+        try:
+            return dispatch("aten.select.int", tensor, dim, position)
+        except IndexError:
+            if dim >= tensor.dim():
+                raise
+            raise IndexError(
+                f"index {position} is out of bounds for dimension {at} with size {tensor.shape[dim]}"
+            ) from None
 
     def _is_full_slice(item):
         return (
@@ -7787,7 +7808,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         dim = 0
         indices = []
         wide_mask_seen = False
-        for item in index:
+        for at, item in enumerate(index):
             if item is None:
                 result = dispatch("aten.unsqueeze.default", result, dim)
                 dim += 1
@@ -7797,7 +7818,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                     "Python bool index mixed with other indices"
                 )
             elif isinstance(item, int):
-                result = dispatch("aten.select.int", result, dim, item)
+                result = _select(result, dim, item, at)
             elif isinstance(item, slice):
                 if not _is_full_slice(item):
                     result = dispatch(
@@ -7824,7 +7845,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                             "indices"
                         )
                     position = dispatch("aten._local_scalar_dense.default", tensor)
-                    result = dispatch("aten.select.int", result, dim, position)
+                    result = _select(result, dim, position, at)
                     continue
                 if wide_mask_seen:
                     raise NotImplementedError(
@@ -7897,7 +7918,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
 
         result = self
         dim = 0
-        for item in index:
+        for at, item in enumerate(index):
             if item is None:
                 result = dispatch("aten.unsqueeze.default", result, dim)
                 dim += 1
@@ -7910,7 +7931,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                     "Python bool index"
                 )
             elif isinstance(item, int):
-                result = dispatch("aten.select.int", result, dim, item)
+                result = _select(result, dim, item, at)
             elif isinstance(item, slice):
                 if _is_full_slice(item) and not bare_slice:
                     dim += 1
@@ -8181,7 +8202,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
         # same keys with the same arguments.
         view = self
         dim = 0
-        for item in index:
+        for at, item in enumerate(index):
             if item is None:
                 view = dispatch("aten.unsqueeze.default", view, dim)
                 dim += 1
@@ -8191,7 +8212,7 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                     "Python bool index"
                 )
             elif isinstance(item, int):
-                view = dispatch("aten.select.int", view, dim, item)
+                view = _select(view, dim, item, at)
             elif isinstance(item, slice):
                 if _is_full_slice(item):
                     dim += 1

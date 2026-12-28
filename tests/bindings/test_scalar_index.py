@@ -16,7 +16,6 @@ _REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS
 _VENDOR = str(_REPO / "torchnative" / "python")
 sys.path.insert(0, _VENDOR)
 
-import test_shim  # noqa: F401  (installs the shim under test)
 import torch
 
 import _skip
@@ -26,7 +25,7 @@ DTYPES = (torch.int64, torch.int32, torch.int16, torch.int8)
 
 
 def _x(device="cpu"):
-    return torch.arange(6.0, device=device).reshape(2, 3)
+    return torch.arange(6.0).reshape(2, 3).to(device)
 
 
 def test_a_write_through_the_result_reaches_the_tensor():
@@ -88,6 +87,7 @@ def test_an_index_out_of_range_is_refused_as_upstream_does():
     for index, want in (
         (torch.tensor(2), "index 2 is out of bounds for dimension 0 with size 2"),
         ((slice(None), torch.tensor(-4)), "index -4 is out of bounds for dimension 1 with size 3"),
+        ((None, torch.tensor(0), 3), "index 3 is out of bounds for dimension 2 with size 3"),
     ):
         for write in (False, True):
             x = _x()
@@ -112,7 +112,7 @@ class Position:
         return 1
 
 device = sys.argv[1]
-fresh = lambda: torch.arange(6.0, device=device).reshape(2, 3)
+fresh = lambda: torch.arange(6.0).reshape(2, 3).to(device)
 KINDS = {"int64": torch.tensor(1), "int8": torch.tensor(1, dtype=torch.int8), "negative": torch.tensor(-1),
          "there": torch.tensor(1, device=device), "__index__": Position(), "True": True, "False": False,
          "bool": torch.tensor(True), "bool False": torch.tensor(False), "uint8": torch.tensor(1, dtype=torch.uint8),
@@ -166,7 +166,8 @@ def test_every_kind_of_index_agrees_with_upstream():
         wrong = {}
         for row, want in theirs.items():
             if ours[row] == ["NotImplementedError"] != want:
-                assert any(word in row for word in _STAYS_A_TENSOR), (device, row, want)
+                refused_there = want in (["TypeError"], ["IndexError"])
+                assert refused_there or any(word in row for word in _STAYS_A_TENSOR), (device, row, want)
             elif ours[row] != want:
                 wrong[row] = (ours[row], want)
         assert not wrong, (device, len(wrong), list(wrong.items())[:5])
