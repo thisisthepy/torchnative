@@ -164,6 +164,10 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
   either. Run on an M1 with transformers 5.15.1: on the CPU a small Qwen3-MoE answers with
   the same tokens whether its experts are in memory or on disk. No MoE model of a real size
   was run, and experts split between a CUDA device and the CPU were not tried.
+- **A write through `x[i]` is lost, without an error, when `i` is a tensor that holds one
+  integer** (#692): `x[torch.tensor(1)].zero_()` changes nothing, where upstream changes `x`,
+  and a gradient through `x[i]` is refused. It is so in 0.1.0b12 too. `x[int(i)]` and
+  `x[i] = value` are right.
 - The compile path is measured on arm64 (Apple and Snapdragon). On x86 the tests
   pass; its speed was not measured for these notes.
 - The limits section 7 of [`RELEASE_0_1_0b12.md`](RELEASE_0_1_0b12.md) carries

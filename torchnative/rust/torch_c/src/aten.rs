@@ -10503,6 +10503,32 @@ fn sdpa_flash_cpu(
         _ => None,
     };
 
+    let half = [&key, &value].iter().all(|t| t.tag() == TorchDType::Float16) && query.tag() == TorchDType::Float32;
+    let (key, value) = if half && crate::sdpa_decode::HalfCaches::allowed() {
+        let mask0 = attn_mask.as_ref().map(|mask| mask.tensor()).transpose()?;
+        let q0 = query.tensor()?;
+        let scale0 = scale.unwrap_or_else(|| 1.0 / (q0.dims().last().copied().unwrap_or(1).max(1) as f64).sqrt());
+        if dropout_p <= 0.0 && !crate::flash::reference_enabled() {
+            if let Some(attended) = crate::sdpa_decode::try_attend(q0, key.tensor()?, value.tensor()?, mask0, scale0, is_causal) {
+                let (out, logsumexp) = attended
+                    .and_then(|(out, logsumexp)| relay_flash_layout(out, logsumexp, q0))
+                    .map_err(|e| candle_err(OP, e))?;
+                let float = TorchDType::Float32;
+                let pair = [
+                    crate::tensor::promote(py, finish(py, out, float)?)?,
+                    crate::tensor::promote(py, finish(py, logsumexp, float)?)?,
+                ];
+                return Ok(PyTuple::new(py, pair)?.into_any().unbind());
+            }
+        }
+        // Another shape than the kernel takes: what the graph says, the whole caches widened.
+        let wide = |t: &PyTensorBase| -> PyResult<PyTensorBase> {
+            PyTensorBase::new(t.tensor()?.to_dtype(candle_core::DType::F32).map_err(|e| candle_err(OP, e))?)
+        };
+        (wide(&key)?, wide(&value)?)
+    } else {
+        (key, value)
+    };
     require_same_dtype(OP, &query, &key)?;
     let tag = require_same_dtype(OP, &query, &value)?;
     if !tag.is_floating_point() {
@@ -24994,7 +25020,7 @@ fn topk_default(
     let dim = normalise_dim(OP, dim_arg(args, kwargs, 2, "dim")?.unwrap_or(-1), rank)?;
     let largest = bool_arg(args, kwargs, 3, "largest")?.unwrap_or(true);
     // On cpu `sorted` selects whether `nth_element`'s partition is sorted
-    // afterwards (`OrderAlgo::TopK`); other devices answer with the sorted one.
+    // afterwards (`OrderAlgo::TopK`); the device answers with the sorted one.
     let sorted = bool_arg(args, kwargs, 4, "sorted")?.unwrap_or(true);
 
     let extent = if rank == 0 { 1 } else { input.tensor()?.dims()[dim] };
@@ -25005,26 +25031,112 @@ fn topk_default(
             "selected index k out of range",
         ));
     }
-    let device = input.tensor()?.device().clone();
-    let algo = if matches!(device, Device::Cpu) {
-        // upstream's cpu topk has no bool kernel.
-        if input.tag() == TorchDType::Bool {
-            return Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "topk does not support bool dtypes on CPU",
-            ));
-        }
-        // the runtime's partial_sort / nth_element only where that runtime is
-        // transcribed (#81); the bool refusal above is upstream's everywhere.
-        if UPSTREAMS_STD.is_some() {
-            OrderAlgo::TopK { sorted }
-        } else {
-            OrderAlgo::Stable
-        }
+    // Neither upstream's cpu nor its mps topk takes bool, in the same words.
+    if input.tag() == TorchDType::Bool {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "topk does not support bool dtypes on CPU",
+        ));
+    }
+    if matches!(input.tensor()?.device(), Device::Cpu) {
+        topk_on_host(py, &input, k as usize, dim, largest, sorted)
+    } else {
+        topk_on_device(py, &input, k as usize, dim, largest)
+    }
+}
+
+/// The CPU half of `topk_default`, reached only from there.
+fn topk_on_host(
+    py: Python<'_>,
+    input: &PyTensorBase,
+    k: usize,
+    dim: usize,
+    largest: bool,
+    sorted: bool,
+) -> PyResult<Py<PyAny>> {
+    const OP: &str = "aten.topk.default";
+    // the runtime's partial_sort / nth_element only where that runtime is
+    // transcribed (#81).
+    let algo = if UPSTREAMS_STD.is_some() {
+        OrderAlgo::TopK { sorted }
     } else {
         OrderAlgo::Stable
     };
-    let ordered = order_along(OP, &input, dim, largest, Some(k as usize), algo)?;
-    finish_ordered(py, OP, &TOPK_RESULT, "topk", ordered, input.tag(), &device)
+    let ordered = order_along(OP, input, dim, largest, Some(k), algo)?;
+    finish_ordered(py, OP, &TOPK_RESULT, "topk", ordered, input.tag(), &Device::Cpu)
+}
+
+/// `topk` on Metal (issue #685): the positions from `select_metal`, the values
+/// by one `gather`. Nothing is read back. Ties come out in ascending position
+/// and `sorted` changes nothing, as on upstream's mps. The integer dtypes
+/// below 64 bits are ordered as `int64`.
+fn topk_on_device(
+    py: Python<'_>,
+    input: &PyTensorBase,
+    k: usize,
+    dim: usize,
+    largest: bool,
+) -> PyResult<Py<PyAny>> {
+    use candle_core::DType;
+    const OP: &str = "aten.topk.default";
+    let e = |e| candle_err(OP, e);
+    let source = input.tensor()?;
+    if !crate::device::is_metal(source.device()) {
+        return Err(refuse_metal_only(OP, source.device()));
+    }
+    let storage = source.dtype();
+    let keyed = match storage {
+        DType::F32 | DType::F16 | DType::BF16 | DType::I64 => source.clone(),
+        _ => source.to_dtype(DType::I64).map_err(e)?,
+    };
+    // A 0-d tensor is one lane of one element, as in `order_along`.
+    let mut shape = source.dims().to_vec();
+    let lanes = if shape.is_empty() { keyed.reshape(1) } else { keyed.transpose(dim, shape.len() - 1) }
+        .and_then(|t| t.contiguous())
+        .map_err(e)?;
+    if !shape.is_empty() {
+        shape[dim] = k;
+    }
+    let (values, indices) = if shape.iter().product::<usize>() == 0 || lanes.elem_count() == 0 {
+        (
+            Tensor::zeros(shape.clone(), storage, source.device()).map_err(e)?,
+            Tensor::zeros(shape, DType::I64, source.device()).map_err(e)?,
+        )
+    } else {
+        #[cfg(target_vendor = "apple")]
+        let positions = crate::select_metal::topk_positions(&lanes, k, largest).map_err(e)?;
+        #[cfg(not(target_vendor = "apple"))]
+        let positions = no_metal(largest).map_err(e)?;
+        let last = lanes.rank() - 1;
+        let place = |t: Tensor| if shape.is_empty() { t.reshape(()) } else { t.transpose(dim, last)?.contiguous() };
+        (
+            lanes.gather(&positions, last).and_then(|t| t.to_dtype(storage)).and_then(place).map_err(e)?,
+            positions.to_dtype(DType::I64).and_then(place).map_err(e)?,
+        )
+    };
+    // Promoted here for `finish_ordered`'s reason.
+    let pair = (
+        crate::tensor::promote(py, finish(py, values, input.tag())?)?,
+        crate::tensor::promote(py, finish(py, indices, TorchDType::Int64)?)?,
+    );
+    Ok(values_indices_type(py, &TOPK_RESULT, "topk")?.bind(py).call1(pair)?.unbind())
+}
+
+/// Stands where a kernel of `select_metal` would: a build without Metal has no
+/// tensor on Metal, so nothing gets here.
+#[cfg(not(target_vendor = "apple"))]
+fn no_metal(_largest: bool) -> candle_core::Result<Tensor> {
+    candle_core::bail!("this build has no Metal")
+}
+
+/// Refuse an operator whose device half exists for Metal only, or has run on
+/// no other device yet.
+fn refuse_metal_only(op: &str, device: &Device) -> PyErr {
+    let label = accelerator_label(device);
+    not_implemented(format!(
+        "{op}: not implemented for the {label} device. Its device half is written for Metal and has \
+         run on no other device; the host half reads the tensor back to host memory, which this build \
+         refuses rather than doing silently. Move the tensor with .cpu()."
+    ))
 }
 
 /// `aten::squeeze.dim(Tensor(a) self, int dim) -> Tensor(a)`
@@ -29546,6 +29658,108 @@ fn index_add_common(
         }
     }
 
+    if !device.is_cpu() {
+        return index_add_on_device(py, OP, &receiver, dim, &index, &source, alpha, in_place);
+    }
+    index_add_on_host(py, OP, &receiver, dim, &index, &source, alpha, in_place)
+}
+
+/// `index_add` on Metal (issue #685): candle's `index_add`, which adds the
+/// rows in index order in the storage dtype, as the host loop does. The
+/// integers add in `int64` and wrap when narrowed; `bool` is a logical or.
+/// The index's least and greatest entry are reduced on the device and read
+/// once: candle's kernel does not check them.
+#[allow(clippy::too_many_arguments)]
+fn index_add_on_device(
+    py: Python<'_>,
+    op: &str,
+    receiver: &Bound<'_, PyTensorBase>,
+    dim: usize,
+    index: &PyTensorBase,
+    source: &PyTensorBase,
+    alpha: Option<Scalar>,
+    in_place: bool,
+) -> PyResult<Py<PyAny>> {
+    use candle_core::DType;
+    let e = |e| candle_err(op, e);
+    let (tag, base) = {
+        let borrowed = receiver.borrow();
+        (borrowed.tag(), borrowed.tensor()?.clone())
+    };
+    if !crate::device::is_metal(base.device()) {
+        return Err(refuse_metal_only(op, base.device()));
+    }
+    let (dims, storage) = (base.dims().to_vec(), base.dtype());
+    let rows = source.tensor()?;
+    let picks = index
+        .tensor()?
+        .to_dtype(DType::I64)
+        .and_then(|t| t.flatten_all())
+        .and_then(|t| t.contiguous())
+        .map_err(e)?;
+    if picks.elem_count() > 0 {
+        let extent = if dims.is_empty() { 1 } else { dims[dim] } as i64;
+        let ends = index_extremes(op, &[&picks])?;
+        if ends[0] < 0 || ends[1] >= extent {
+            return Err(pyo3::exceptions::PyIndexError::new_err("index out of range in self"));
+        }
+    }
+    if picks.elem_count() == 0 || base.elem_count() == 0 {
+        if in_place {
+            return Ok(receiver.clone().into_any().unbind());
+        }
+        return finish(py, base.force_contiguous().map_err(e)?, tag);
+    }
+    let wide = if tag.is_floating_point() { storage } else { DType::I64 };
+    let shape = if dims.is_empty() { vec![1] } else { dims.clone() };
+    let rows_shape = if dims.is_empty() { vec![1] } else { rows.dims().to_vec() };
+    let lay = |t: &Tensor, shape: Vec<usize>| t.to_dtype(wide).and_then(|t| t.contiguous()).and_then(|t| t.reshape(shape));
+    let mut added = lay(rows, rows_shape).map_err(e)?;
+    if let Some(alpha) = alpha {
+        // at the receiver's own dtype, as `index_add_on_host`'s
+        let device = base.device();
+        let factor = if tag.is_floating_point() {
+            Tensor::new(alpha.as_f64() as f32, device).and_then(|t| t.to_dtype(wide))
+        } else {
+            Tensor::new(alpha.as_f64() as i64, device)
+        };
+        added = factor.and_then(|f| added.broadcast_mul(&f)).map_err(e)?;
+    }
+    let sum = lay(&base, shape).and_then(|t| t.index_add(&picks, &added, dim)).map_err(e)?;
+    let sum = if tag == TorchDType::Bool {
+        sum.zeros_like().and_then(|zero| sum.ne(&zero))
+    } else {
+        sum.to_dtype(storage)
+    }
+    .and_then(|t| t.reshape(dims))
+    .map_err(e)?;
+    if !in_place {
+        return finish(py, sum, tag);
+    }
+    let replacement = if tag == TorchDType::Bool { PyTensorBase::boolean(sum)? } else { PyTensorBase::new(sum)? };
+    write_back(op, receiver, replacement)?;
+    Ok(receiver.clone().into_any().unbind())
+}
+
+/// The CPU half of `index_add_common`, reached only from there once every
+/// check on shapes and dtypes has passed.
+#[allow(clippy::too_many_arguments, non_snake_case)]
+fn index_add_on_host(
+    py: Python<'_>,
+    OP: &str,
+    receiver: &Bound<'_, PyTensorBase>,
+    dim: usize,
+    index: &PyTensorBase,
+    source: &PyTensorBase,
+    alpha: Option<Scalar>,
+    in_place: bool,
+) -> PyResult<Py<PyAny>> {
+    let (tag, dims, device) = {
+        let borrowed = receiver.borrow();
+        (borrowed.tag(), borrowed.tensor()?.dims().to_vec(), borrowed.tensor()?.device().clone())
+    };
+    let rank = dims.len();
+    let source_dims = source.tensor()?.dims().to_vec();
     let extent = if rank == 0 { 1 } else { dims[dim] } as i64;
     let raw = match read_flat(OP, index.tensor()?, index.tag())? {
         Flat::Int(values) => values,
@@ -29564,7 +29778,7 @@ fn index_add_common(
     if raw.is_empty() || dims.iter().product::<usize>() == 0 {
         // Nothing to write; `self` comes back unchanged, after every check.
         if in_place {
-            return Ok(receiver.into_any().unbind());
+            return Ok(receiver.clone().into_any().unbind());
         }
         // Out of place, "unchanged" still has to be a *different tensor*:
         // `x.index_add(0, empty, empty) is x` is False upstream, and a caller
@@ -29640,8 +29854,8 @@ fn index_add_common(
     } else {
         PyTensorBase::new(tensor)?
     };
-    write_back(OP, &receiver, replacement)?;
-    Ok(receiver.into_any().unbind())
+    write_back(OP, receiver, replacement)?;
+    Ok(receiver.clone().into_any().unbind())
 }
 
 /// `aten::upsample_bicubic2d(Tensor self, SymInt[2] output_size,
@@ -33224,6 +33438,60 @@ fn nonzero_default(
     const OP: &str = "aten.nonzero.default";
     let condition = tensor_arg(OP, args, kwargs, 0, "self")?;
     let t = condition.tensor()?;
+    if !t.device().is_cpu() {
+        let found = nonzero_on_device(OP, t)?.t().map_err(|e| candle_err(OP, e))?;
+        return finish(py, found, TorchDType::Int64);
+    }
+    nonzero_on_host(py, t)
+}
+
+/// `(rank, hits)` coordinates of the elements of `t` that are not zero, on
+/// Metal (issue #685), in row-major order: column-major once transposed, as
+/// upstream's. One download per call: the counts, which give the length.
+fn nonzero_on_device(op: &str, t: &Tensor) -> PyResult<Tensor> {
+    use candle_core::DType;
+    let e = |e| candle_err(op, e);
+    if !crate::device::is_metal(t.device()) {
+        return Err(refuse_metal_only(op, t.device()));
+    }
+    let (rank, n) = (t.rank(), t.elem_count());
+    let mut found = Tensor::zeros((rank, 0), DType::I64, t.device()).map_err(e)?;
+    if n > 0 {
+        // The integers with no comparison kernel of their own go through i64.
+        let flat = match t.dtype() {
+            DType::I16 | DType::I32 => t.to_dtype(DType::I64),
+            _ => Ok(t.clone()),
+        }
+        .and_then(|t| t.contiguous())
+        .and_then(|t| t.flatten_all())
+        .map_err(e)?;
+        #[cfg(target_vendor = "apple")]
+        {
+            let mask = flat.zeros_like().and_then(|zero| flat.ne(&zero)).map_err(e)?;
+            let counts = mask_counts_readback(op, &crate::select_metal::mask_counts(&mask).map_err(e)?)?;
+            let hits: usize = counts.iter().map(|c| *c as usize).sum();
+            if rank == 0 {
+                found = Tensor::zeros((0, hits), DType::I64, t.device()).map_err(e)?;
+            } else if hits > 0 {
+                found = crate::select_metal::mask_coordinates(&mask, &counts, t.dims()).map_err(e)?;
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        return Err(refuse_metal_only(op, flat.device()));
+    }
+    Ok(found)
+}
+
+/// Read the hit counts `nonzero_on_device` computed on the device. The
+/// result's length is a shape, and a shape is a host value.
+#[cfg(target_vendor = "apple")]
+fn mask_counts_readback(op: &str, counts: &Tensor) -> PyResult<Vec<u32>> {
+    counts.to_vec1::<u32>().map_err(|e| candle_err(op, e))
+}
+
+/// The CPU half of `nonzero_default`, reached only from there.
+fn nonzero_on_host(py: Python<'_>, t: &Tensor) -> PyResult<Py<PyAny>> {
+    const OP: &str = "aten.nonzero.default";
 
     let zeros = t.zeros_like().map_err(|e| candle_err(OP, e))?;
     let mask = t.ne(&zeros).map_err(|e| candle_err(OP, e))?;
@@ -33282,7 +33550,24 @@ fn where_default(
     const OP: &str = "aten.where.default";
     let condition = tensor_arg(OP, args, kwargs, 0, "condition")?;
     let t = condition.tensor()?;
-    
+    if t.device().is_cpu() {
+        return where_on_host(py, t);
+    }
+    // One index tensor per axis; a 0-d condition is one of one element.
+    let e = |e| candle_err(OP, e);
+    let found = if t.rank() == 0 { nonzero_on_device(OP, &t.reshape(1).map_err(e)?)? } else { nonzero_on_device(OP, t)? };
+    let axes = (0..found.dims()[0])
+        .map(|axis| {
+            let one = found.get(axis).and_then(|t| t.force_contiguous()).map_err(e)?;
+            crate::tensor::promote(py, finish(py, one, TorchDType::Int64)?)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(PyTuple::new(py, axes)?.into_any().unbind())
+}
+
+/// The CPU half of `where_default`, reached only from there.
+fn where_on_host(py: Python<'_>, t: &Tensor) -> PyResult<Py<PyAny>> {
+    const OP: &str = "aten.where.default";
     let zeros = t.zeros_like().map_err(|e| candle_err(OP, e))?;
     let mask = t.ne(&zeros).map_err(|e| candle_err(OP, e))?;
     let mask_u8 = mask.flatten_all().map_err(|e| candle_err(OP, e))?.to_vec1::<u8>().map_err(|e| candle_err(OP, e))?;
@@ -33372,7 +33657,57 @@ fn one_hot_default(
         ));
     }
     
-    let mut actual_num_classes = num_classes as i64;
+    if !t.device().is_cpu() {
+        let out = one_hot_on_device(t, num_classes as i64)?;
+        return finish(py, out, TorchDType::Int64);
+    }
+    one_hot_on_host(py, t, num_classes as i64)
+}
+
+/// `one_hot` on Metal (issue #685): the classes compared with
+/// `0..num_classes`. The least and greatest class are reduced on the device
+/// and read once, for the checks and for `num_classes=-1`: a class out of
+/// range would be a row of zeros, not an error. Upstream's mps raises there
+/// too, in its scatter's words; the CPU's are used here.
+fn one_hot_on_device(t: &Tensor, num_classes: i64) -> PyResult<Tensor> {
+    use candle_core::DType;
+    const OP: &str = "aten.one_hot.default";
+    let e = |e| candle_err(OP, e);
+    let refuse = |text: &'static str| Err(pyo3::exceptions::PyRuntimeError::new_err(text));
+    if !crate::device::is_metal(t.device()) {
+        return Err(refuse_metal_only(OP, t.device()));
+    }
+    let mut classes = num_classes;
+    if t.elem_count() == 0 {
+        if classes == -1 {
+            return refuse("Can not infer total number of classes from empty tensor.");
+        }
+    } else {
+        let ends = index_extremes(OP, &[t])?;
+        if classes == -1 {
+            classes = ends[1] + 1;
+        }
+        if ends[0] < 0 {
+            return refuse("Class values must be non-negative.");
+        }
+        if ends[1] >= classes {
+            return refuse("Class values must be smaller than num_classes.");
+        }
+    }
+    let mut dims = t.dims().to_vec();
+    dims.push(classes.max(0) as usize);
+    if dims.iter().product::<usize>() == 0 {
+        return Tensor::zeros(dims, DType::I64, t.device()).map_err(e);
+    }
+    let every = Tensor::arange(0i64, classes, t.device()).map_err(e)?;
+    let last = t.rank();
+    t.unsqueeze(last).and_then(|t| t.broadcast_eq(&every)).and_then(|t| t.to_dtype(DType::I64)).map_err(e)
+}
+
+/// The CPU half of `one_hot_default`, reached only from there.
+fn one_hot_on_host(py: Python<'_>, t: &Tensor, num_classes: i64) -> PyResult<Py<PyAny>> {
+    const OP: &str = "aten.one_hot.default";
+    let mut actual_num_classes = num_classes;
     let flat = t.flatten_all().map_err(|e| candle_err(OP, e))?;
     let data = flat.to_vec1::<i64>().map_err(|e| candle_err(OP, e))?;
     
@@ -38933,15 +39268,34 @@ impl candle_core::InplaceOp1 for PutRow<'_> {
 
     fn cpu_fwd(&self, storage: &mut candle_core::CpuStorage, layout: &candle_core::Layout) -> candle_core::Result<()> {
         let (_, _, room, d) = layout.shape().dims4()?;
-        let candle_core::CpuStorage::F32(data) = storage else {
-            candle_core::bail!("the cache is not float32 host storage")
-        };
-        let heads = data[layout.start_offset()..].chunks_exact_mut(room * d);
-        for (head, row) in heads.zip(self.row.chunks_exact(d)) {
-            head[self.at * d..][..d].copy_from_slice(row);
+        let from = layout.start_offset();
+        let rows = self.row.chunks_exact(d);
+        let there = self.at * d..(self.at + 1) * d;
+        match storage {
+            candle_core::CpuStorage::F32(data) => {
+                let heads = data[from..].chunks_exact_mut(room * d);
+                heads.zip(rows).for_each(|(head, row)| head[there.clone()].copy_from_slice(row));
+            }
+            candle_core::CpuStorage::F16(data) => {
+                let heads = data[from..].chunks_exact_mut(room * d);
+                heads.zip(rows).for_each(|(head, row)| crate::reduced::narrow_f16_within(row, &mut head[there.clone()]));
+            }
+            _ => candle_core::bail!("the cache is neither float32 nor float16 host storage"),
         }
         Ok(())
     }
+}
+
+/// Rows for a `float16` cache, as `narrow_f16_within` makes them.
+fn narrowed_rows(rows: &Tensor) -> candle_core::Result<Tensor> {
+    let rows = rows.contiguous()?;
+    let (guard, layout) = rows.storage_and_layout();
+    let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) = (&*guard, layout.contiguous_offsets()) else {
+        candle_core::bail!("the rows are not float32 host storage")
+    };
+    let mut half = vec![half::f16::ZERO; to - from];
+    crate::reduced::narrow_f16_within(&data[from..to], &mut half);
+    Tensor::from_vec(half, rows.dims(), &candle_core::Device::Cpu)
 }
 
 /// A static cache's append (issue #536): `count` rows of each source go to
@@ -38952,6 +39306,8 @@ impl candle_core::InplaceOp1 for PutRow<'_> {
 /// written: every condition, `index_copy_`'s errors included, is checked first
 /// and the recorded operators raise what they raise. The caller counts the
 /// writes (`capture::note_write`).
+///
+/// The rows are `float32`. The caches may be `float16`, which takes them as `narrow_f16_within` says.
 pub(crate) fn kv_append_f32(
     length: &PyTensorBase,
     step: i64,
@@ -38971,8 +39327,8 @@ pub(crate) fn kv_append_f32(
     };
     let mut writes = Vec::with_capacity(2);
     for (cache, source) in pairs {
-        let Some(cache) = dense(cache, TorchDType::Float32) else {
-            return no("a cache or its source is not float32 on the host");
+        let Some(cache) = dense(cache, TorchDType::Float32).or_else(|| dense(cache, TorchDType::Float16)) else {
+            return no("a cache is neither float32 nor float16 on the host");
         };
         let c = cache.dims();
         if c.len() != 4 {
@@ -38981,7 +39337,7 @@ pub(crate) fn kv_append_f32(
         let source = match source {
             Rows::Of(source) => {
                 let Some(source) = dense(source, TorchDType::Float32) else {
-                    return no("a cache or its source is not float32 on the host");
+                    return no("a cache's source is not float32 on the host");
                 };
                 if source.dims() != [c[0], c[1], count, c[3]] {
                     return no("a source is not that many rows of its cache");
@@ -38999,6 +39355,9 @@ pub(crate) fn kv_append_f32(
             return no("a cache is not contiguous");
         }
         writes.push((cache, source));
+    }
+    if writes[0].0.dtype() != writes[1].0.dtype() {
+        return no("one cache is float32, the other float16");
     }
     let identity = crate::storage::storage_identity;
     let written = [identity(&len), identity(&writes[0].0), identity(&writes[1].0)];
@@ -39034,6 +39393,13 @@ pub(crate) fn kv_append_f32(
                 cache.inplace_op1(&PutRow { row, at: at as usize }).map_err(|e| candle_err(OP, e))?;
                 continue;
             }
+        };
+        let narrowed;
+        let source = if cache.dtype() == candle_core::DType::F16 {
+            narrowed = narrowed_rows(source).map_err(|e| candle_err(OP, e))?;
+            &narrowed
+        } else {
+            source
         };
         let (guard, layout) = source.storage_and_layout();
         let candle_core::Storage::Cpu(storage) = &*guard else {

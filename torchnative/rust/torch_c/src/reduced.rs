@@ -323,6 +323,24 @@ pub(crate) fn widen_f16_slice(src: &[f16], dst: &mut [f32]) {
     unsafe { widen_f16_into(src, dst.as_mut_ptr()) }
 }
 
+/// The largest `float16`.
+pub(crate) const MOST_F16: f32 = 65504.0;
+
+/// `src.clamp(-65504, 65504)` in `float16`, rounded to nearest even: how keys and values go into a
+/// cache of `float16`. A larger number becomes the largest there is, not an infinity; NaN stays NaN.
+pub(crate) fn narrow_f16_within(src: &[f32], dst: &mut [f16]) {
+    assert_eq!(src.len(), dst.len());
+    let mut part = [0f32; 64];
+    for (src, dst) in src.chunks(part.len()).zip(dst.chunks_mut(part.len())) {
+        let part = &mut part[..src.len()];
+        for (to, &x) in part.iter_mut().zip(src) {
+            *to = x.clamp(-MOST_F16, MOST_F16);
+        }
+        // SAFETY: `dst` holds a number for each of `part`.
+        unsafe { narrow_f16_into(part, dst.as_mut_ptr()) }
+    }
+}
+
 #[cfg(test)]
 pub fn widen_f16(src: &[f16], dst: &mut [f32]) {
     assert_eq!(src.len(), dst.len());

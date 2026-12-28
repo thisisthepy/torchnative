@@ -21,7 +21,10 @@ import gc
 import os
 import pathlib
 import sys
+import tempfile
+import threading
 import weakref
+from unittest import mock
 
 os.environ.setdefault("TORCH_USE_RTLD_GLOBAL", "1")
 _REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
@@ -44,7 +47,7 @@ def _llama(seed, layers=2):
         num_key_value_heads=2, max_position_embeddings=2048, eos_token_id=None)).eval()
 
 
-def _gemma():
+def _gemma(ordered=False):
     """A small Gemma 4 and its kind of drafter, or None where transformers cannot build one."""
     try:
         from transformers import (
@@ -62,7 +65,7 @@ def _gemma():
             text_config=dict(
                 hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_kv_shared_layers=2, layer_types=kinds,
                 vocab_size_per_layer_input=0, hidden_size_per_layer_input=0, **both),
-            backbone_hidden_size=32, use_ordered_embeddings=False)).eval()
+            backbone_hidden_size=32, use_ordered_embeddings=ordered, num_centroids=8, centroid_intermediate_top_k=2)).eval()
     except (ImportError, ValueError) as error:  # 5.23.0: "The set of layer types producing a cache is different"
         _skip.skip(f"this transformers builds no Gemma 4 drafter: {error}")
         return None
@@ -201,6 +204,50 @@ def test_a_drafter_that_reads_the_models_keys():
     drafter.forward = lambda *a, **k: (read(drafter, a, k), forward(*a, **k))[1]
     _ask(fast, _ids(), assistant_model=drafter)
     assert seen and all(seen), "the drafter saw a key of a token that was not accepted"
+
+
+def test_a_drafters_table_stays_in_its_file():
+    """`table_in_file`: the same logits and drafts, and the table is no weight of the drafter any more."""
+    from safetensors.torch import save_file
+
+    from torchnative.compile import drafter as compiled_drafter
+    from torchnative.compile.drafter import table_in_file
+
+    pair = _gemma(ordered=True)
+    if pair is None:
+        return
+    model, drafter = pair
+    drafter.masked_embedding.token_ordering.copy_(torch.randperm(_VOCAB))
+    with tempfile.TemporaryDirectory() as folder:
+        # Not `save_pretrained`: transformers 5.15 asks a tied weight for `nelement`, which is not implemented.
+        drafter.to(torch.bfloat16).config.save_pretrained(folder)
+        weights = {name: held for name, held in drafter.state_dict().items() if name != "lm_head.weight"}
+        save_file(weights, os.path.join(folder, "model.safetensors"), metadata={"format": "pt"})
+        load = lambda dtype: type(drafter).from_pretrained(folder, dtype=dtype).eval()
+        wide, lean, trained = load(torch.float32), load(torch.bfloat16), load(torch.bfloat16)
+        path, offset, _, (rows, width) = compiled_drafter._table_of(folder)
+        read = []
+        with mock.patch.object(compiled_drafter, "_read_once", lambda *a: read.append(a)):
+            assert table_in_file(lean, torch.float32)
+            for thread in threading.enumerate():
+                if thread.name == "torchnative-table":
+                    thread.join()
+        assert read == [(path, offset, 2 * rows * width)], "the table is read once, and nothing else of the file"
+        compiled_drafter._read_once(path, offset, 1 << 40)  # ends with the file
+        compiled_drafter._read_once(path + ".gone", offset, 1)
+        assert not any(p.shape == wide.lm_head.weight.shape for p in lean.parameters())
+        assert {p.dtype for p in lean.parameters()} == {torch.float32}
+        cache = static_cache(model.config, 64)
+        held = model(_ids(), past_key_values=cache, return_shared_kv_states=True).shared_kv_states
+        call = dict(inputs_embeds=torch.randn(1, 1, 64), position_ids=torch.tensor([[8]]), shared_kv_states=held)
+        for got, want in zip(*((o.logits, o.last_hidden_state) for o in (lean(**call), wide(**call)))):
+            assert torch.equal(got, want)
+        _check_from_the_graphs(model, lean, (1, 3))
+        with torch.no_grad():
+            trained.lm_head.weight.mul_(2)
+        assert not table_in_file(trained, torch.float32), "the file has other values"
+        assert trained.lm_head.weight.dtype == torch.float32
+        del lean
 
 
 def test_a_prompt_is_read_before_the_rows_a_drafter_needs():

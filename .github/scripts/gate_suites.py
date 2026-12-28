@@ -152,6 +152,7 @@ SUITES = {
     "bindings/test_native_rewrap.py": BOTH,
     # Issues #306, #380: packets with no `default` overload resolve by kind.
     "bindings/test_packet_overload.py": BOTH,
+    "bindings/test_scalar_index.py": BOTH,
     "bindings/test_setitem.py": BOTH,
     "bindings/test_storagebuf.py": BOTH,
     "bindings/test_storagemap.py": BOTH,
@@ -191,6 +192,7 @@ SUITES = {
     "devices/mps/test_mpsfwd.py": BOTH,
     "devices/mps/test_mpsindex.py": BOTH,
     "devices/mps/test_mpsindexput.py": BOTH,
+    "devices/mps/test_mpsmoe.py": BOTH,
     "devices/mps/test_mpsdiv.py": BOTH,
     "devices/mps/test_mpshalf.py": BOTH,
     "devices/mps/test_mpscompile.py": BOTH,
@@ -247,6 +249,7 @@ SUITES = {
     "export/test_decoder_layer.py": BOTH,
     "export/test_float_run.py": BOTH,
     "export/test_background_compile.py": BOTH,
+    "export/test_half_cache.py": BOTH,
     "export/test_kept_graphs.py": BOTH,
     "export/test_sliding_window.py": BOTH,
     "export/test_compile_dynamic.py": BOTH,
