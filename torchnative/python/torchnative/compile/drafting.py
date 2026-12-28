@@ -9,6 +9,7 @@ only the length changes. The loop, the drafters and all names are transformers'.
 
 import contextlib
 import functools
+import threading
 import weakref
 
 from .half import is_static
@@ -151,16 +152,29 @@ def _prompt_first(model, args, kwargs):
     return args, part(slice(-keep, None))
 
 
+def on_this_thread(hook):
+    """`hook`, a forward pre-hook with `kwargs`, for the calls of the thread that is here now. The compile in the
+    background shares the model and the drafter with the requests. torch enters a hook before it notes that the hook
+    takes `kwargs`, so a call of another thread in between comes without them, and raised a `TypeError` there."""
+    own = threading.get_ident()
+
+    @functools.wraps(hook)
+    def only_here(module, args, kwargs=None):
+        return hook(module, args, kwargs) if threading.get_ident() == own else None
+
+    return only_here
+
+
 @contextlib.contextmanager
 def drafting(model, cache, assistant_model):
     """Around a `generate` call with drafted tokens on `cache`, which `let_crop` accepted."""
     from transformers.cache_utils import StaticCache
 
-    hooks = [model.register_forward_pre_hook(_keep_as_shape, with_kwargs=True)]
+    hooks = [model.register_forward_pre_hook(on_this_thread(_keep_as_shape), with_kwargs=True)]
     if getattr(model.config.get_text_config(), "num_kv_shared_layers", 0):
-        hooks.insert(0, model.register_forward_pre_hook(_prompt_first, with_kwargs=True, prepend=True))
+        hooks.insert(0, model.register_forward_pre_hook(on_this_thread(_prompt_first), with_kwargs=True, prepend=True))
     if hasattr(assistant_model, "register_forward_pre_hook"):
-        hooks.append(assistant_model.register_forward_pre_hook(_only_accepted, with_kwargs=True))
+        hooks.append(assistant_model.register_forward_pre_hook(on_this_thread(_only_accepted), with_kwargs=True))
     cache.__class__ = _entering()
     try:
         yield
