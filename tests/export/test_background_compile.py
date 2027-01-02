@@ -109,6 +109,26 @@ def test_a_quantised_model_is_compiled_though_the_original_is_gone():
             background.stop()
 
 
+def test_the_readmes_call_compiles_every_format():
+    """The README's own lines, run as they stand: a model that stays uncompiled there is a fault (#741)."""
+    for readme in ("README.md", "docs/locale/README_ko.md"):
+        blocks = (_REPO_ROOT / readme).read_text(encoding="utf-8").split("```python\n")[1:]
+        (code,) = [block.split("```")[0] for block in blocks if "in_background(" in block]
+        for fmt in (None, "q8_0", "q4_0"):
+            call = code.replace('"q8_0")', f'"{fmt}")') if fmt else code.replace("quantize_(model,", "print(")
+            ids = _prompts()[1]
+            names = {"model": _model(), "inputs": {"input_ids": ids, "attention_mask": torch.ones_like(ids)}}
+            names["model"].generation_config.eos_token_id = None
+            exec(call, names)
+            gc.collect()
+            background, engine = _state(names["model"])
+            assert background.wait(300), (readme, fmt, background.error)
+            hits = engine.stats["hit"]
+            _ask(names["model"], ids)
+            assert engine.stats["hit"] == hits + 8, (readme, fmt, engine.stats)
+            background.stop()
+
+
 def test_a_restored_quantised_layer_never_finds_another_layers_weight():
     """A layer from a file brings a number that may be another layer's in this process. A copy on the same tensors shares it."""
     from torchnative.quant import _layer

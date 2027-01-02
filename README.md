@@ -107,7 +107,7 @@ Nobody runs the real thing because `torch._C` cannot be built for mobile: PyTorc
 ```sh
 uv add --prerelease allow torchnative transformers
 # or, with pypackpack
-ppp core add "torchnative==0.1.0b14"
+ppp core add "torchnative==0.1.0b15"
 ```
 
 `transformers` is not a dependency of torchnative, and every example below imports it. Add it beside
@@ -136,6 +136,20 @@ for piece in streamer:          # yields as the model decodes
 On an M-series desktop the first token arrives in **34 ms**, then **47 tokens/s**. In `float32`
 the tokens are the ones upstream emits; in `bfloat16` they diverge, because upstream disagrees with
 *itself* under a change of accumulation order.
+
+Make it faster without waiting for a compile:
+
+```python
+from torchnative.compile import in_background
+from torchnative.quant import quantize_
+
+quantize_(model, "q8_0")        # or "q4_0"; leave it out to stay in float32
+model = in_background(model)    # returns at once; a thread of its own compiles
+model.generate(**inputs, max_new_tokens=32)   # answers now, and faster once the graphs are there
+```
+
+The graphs are for `generate` on one sequence, on the CPU and on `mps`. Any other call runs as before. With
+`in_background(model, cache_dir="graphs")` the next start reads the graphs instead of compiling.
 
 Adapt at test time, then put the base weights back:
 
@@ -315,7 +329,7 @@ roadmap and the API it is heading for are in
 ```sh
 uv add --prerelease allow torchnative transformers
 # or, with pypackpack
-ppp core add "torchnative==0.1.0b14"
+ppp core add "torchnative==0.1.0b15"
 ```
 
 `transformers` is listed because the examples use it; torchnative does not depend on it. The macOS

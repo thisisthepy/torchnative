@@ -102,7 +102,7 @@ Android·iOS 툴체인에 대해 `INTERN_BUILD_MOBILE` 을 켜고, 그 경로는
 ```sh
 uv add --prerelease allow torchnative transformers
 # or, with pypackpack
-ppp core add "torchnative==0.1.0b14"
+ppp core add "torchnative==0.1.0b15"
 ```
 
 `transformers` 는 torchnative 의 의존성이 아니고, 아래 예제는 모두 그것을 import 합니다. 어느 도구를
@@ -131,6 +131,20 @@ for piece in streamer:          # 모델이 디코드하는 대로 나온다
 M 시리즈 데스크톱에서 첫 토큰은 **34 ms**, 이후 **초당 47 토큰**입니다. `float32` 에서는 upstream 과
 같은 토큰이 나오고, `bfloat16` 에서는 달라집니다. Upstream 도 누적 순서를 바꾸면 *자기 자신과*
 어긋나기 때문입니다.
+
+컴파일을 기다리지 않고 더 빠르게 만듭니다:
+
+```python
+from torchnative.compile import in_background
+from torchnative.quant import quantize_
+
+quantize_(model, "q8_0")        # "q4_0" 도 된다; float32 로 두려면 이 줄을 뺀다
+model = in_background(model)    # 바로 돌아오고, 별도 스레드가 컴파일한다
+model.generate(**inputs, max_new_tokens=32)   # 지금 바로 답하고, 그래프가 준비되면 더 빨라진다
+```
+
+그래프는 CPU 와 `mps` 에서 시퀀스 하나를 `generate` 할 때 쓰입니다. 그 밖의 호출은 전처럼 돕니다.
+`in_background(model, cache_dir="graphs")` 로 부르면 다음 시작은 컴파일하지 않고 그래프를 읽습니다.
 
 테스트 타임에 적응하고, 베이스 가중치를 되돌립니다:
 
@@ -283,7 +297,7 @@ dtype · 양자화 표와 모든 칸의 근거는 [`docs/platform/STATUS.md`](..
 ```sh
 uv add --prerelease allow torchnative transformers
 # or, with pypackpack
-ppp core add "torchnative==0.1.0b14"
+ppp core add "torchnative==0.1.0b15"
 ```
 
 `transformers` 는 예제가 쓰기 때문에 적었고, torchnative 는 이것에 의존하지 않습니다. macOS NPU 경로에는
