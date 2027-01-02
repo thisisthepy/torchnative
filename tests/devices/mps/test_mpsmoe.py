@@ -14,9 +14,7 @@ two upstream devices differ, the row says which one is followed:
   the values are compared with its cpu.
 * **Subnormal floats** in `topk`: upstream's mps takes them for zeros, its cpu
   orders them. This orders them.
-* **Errors** follow upstream's cpu, whose words differ from its mps's. Those of
-  `index_add` follow this build's cpu, which uses upstream's words for one axis
-  whatever the number of axes.
+* **Errors** follow upstream's cpu, whose words differ from its mps's.
 
 The downloads of each call are counted: none for `topk`, one for the others
 (the range of the index, or the number of hits, which is the result's shape).
@@ -141,6 +139,8 @@ row("index_add int32 index", lambda b, i, r: b.index_add(0, i, r), b, torch.tens
 row("index_add no index", lambda b, i, r: b.index_add(0, i, r), b, torch.tensor([], dtype=torch.int64), r[:0])
 row("index_add 0-d", lambda b, i, r: b.index_add(0, i, r), torch.tensor(1.0), torch.tensor([0]), torch.tensor(2.0))
 row("index_add too large", lambda b, i, r: b.index_add(0, i, r), b, torch.tensor([0, 3]), r)
+row("index_add one axis", lambda b, i, r: b.index_add(0, i, r), b[:, 0], torch.tensor([0, -1]), r[:, 0])
+row("index_add two out of range", lambda b, i, r: b.index_add(1, i, r), b, torch.tensor([7, -1]), b[:, :2])
 row("index_add negative", lambda b, i, r: b.index_add(0, i, r), b, torch.tensor([0, -1]), r)
 print(json.dumps(out))
 '''
@@ -182,8 +182,6 @@ def _compare(prefix, least, downloads, follows="mps"):
     for name in names:
         got, cpu, mps = ours[name + "|mps"], theirs[name + "|cpu"], theirs[name + "|mps"]
         want = cpu if isinstance(cpu, str) or follows == "cpu" else mps
-        if prefix == "index_add" and isinstance(cpu, str):
-            want = ours[name + "|cpu"]
         if got != want:
             wrong.append("%s: %s, wanted %s" % (name, str(got)[:300], str(want)[:300]))
         elif not isinstance(got, str):

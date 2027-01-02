@@ -29481,9 +29481,9 @@ fn floor_inplace(
 ///     `TypeError: index_add_() takes 3 positional arguments but 4 were
 ///     given`; only `alpha=3` binds. The schema's `*` is load-bearing.
 ///   * **Negative indices do NOT wrap.** Unlike `index_put_`, which wraps,
-///     this raises `IndexError: index out of range in self` for `-1` -- the
-///     same message an out-of-range positive index gets, with no index or
-///     extent in it.
+///     this raises for `-1` as for an index past the end: `IndexError: index
+///     out of range in self` for one axis, `RuntimeError: index -1 is out of
+///     bounds for dimension 0 with size 3` for more.
 ///   * **`index` must be `int32`/`int64`** (`index_add_(): Expected dtype
 ///     int32/int64 for index but got: Float`) and may be 0-d or 1-d; a 2-d
 ///     index raises `index_add_(): Index is supposed to be a vector, but got
@@ -29664,6 +29664,19 @@ fn index_add_common(
     index_add_on_host(py, OP, &receiver, dim, &index, &source, alpha, in_place)
 }
 
+/// What upstream's cpu raises for an index outside the axis. For one axis the
+/// message carries neither the index nor the extent; for more, it is another
+/// class, with both.
+fn index_add_out_of_range(value: i64, rank: usize, dim: usize, extent: i64) -> PyErr {
+    if rank > 1 {
+        pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "index {value} is out of bounds for dimension {dim} with size {extent}"
+        ))
+    } else {
+        pyo3::exceptions::PyIndexError::new_err("index out of range in self")
+    }
+}
+
 /// `index_add` on Metal (issue #685): candle's `index_add`, which adds the
 /// rows in index order in the storage dtype, as the host loop does. The
 /// integers add in `int64` and wrap when narrowed; `bool` is a logical or.
@@ -29701,7 +29714,10 @@ fn index_add_on_device(
         let extent = if dims.is_empty() { 1 } else { dims[dim] } as i64;
         let ends = index_extremes(op, &[&picks])?;
         if ends[0] < 0 || ends[1] >= extent {
-            return Err(pyo3::exceptions::PyIndexError::new_err("index out of range in self"));
+            // the first one in the index's order is named, which takes the index
+            let all = picks.to_vec1::<i64>().map_err(e)?;
+            let bad = all.into_iter().find(|v| *v < 0 || *v >= extent).unwrap_or(ends[0]);
+            return Err(index_add_out_of_range(bad, dims.len(), dim, extent));
         }
     }
     if picks.elem_count() == 0 || base.elem_count() == 0 {
@@ -29823,17 +29839,9 @@ fn index_add_on_host(
         Flat::Float(_) => unreachable!("the index dtype was matched above"),
     };
     for value in &raw {
-        // No negative wrap here -- upstream raises for `-1`, unlike
-        // `index_put_`. For one axis the message carries neither the index nor
-        // the extent; for more, upstream raises another class, with both.
+        // No negative wrap here -- upstream raises for `-1`, unlike `index_put_`.
         if *value < 0 || *value >= extent {
-            return Err(if rank > 1 {
-                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                    "index {value} is out of bounds for dimension {dim} with size {extent}"
-                ))
-            } else {
-                pyo3::exceptions::PyIndexError::new_err("index out of range in self")
-            });
+            return Err(index_add_out_of_range(*value, rank, dim, extent));
         }
     }
 
