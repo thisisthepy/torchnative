@@ -116,16 +116,13 @@ def _take_handle(layer):
     _LAYERS[layer._handle] = layer
 
 
-class _ByHandle:
-    """A layer that a compiled forward finds by its handle. A copy, or one that was pickled, takes a handle of its own:
-    with the original's it would find the original's weight, and nothing once the original is gone."""
-
-    __slots__ = ()
-
-    def __setstate__(self, state):
-        super().__setstate__(state)
-        if "_handle" in vars(self):
-            _take_handle(self)
+def _copy_by_handle(layer, state):
+    """`__setstate__` of a layer that a compiled forward finds by its handle. A copy, or one that was pickled, takes a
+    handle of its own: with the original's it would find the original's weight, and nothing once the original is gone.
+    A function and not a base class, which would keep `module.__class__ =` from turning a layer into one."""
+    torch.nn.Module.__setstate__(layer, state)
+    if "_handle" in vars(layer):
+        _take_handle(layer)
 
 
 @torch.library.custom_op("torchnative::quantized_linear", mutates_args=())
@@ -153,7 +150,7 @@ def _(x, handle):
     return x.new_empty((*x.shape[:-1], _LAYERS[handle].out_features))
 
 
-class QuantizedLinear(_ByHandle, torch.nn.Module):
+class QuantizedLinear(torch.nn.Module):
     """`nn.Linear` with a block-quantised weight.
 
     Interface-compatible with what a transformer actually calls: `forward`,
@@ -180,6 +177,8 @@ class QuantizedLinear(_ByHandle, torch.nn.Module):
     fraction of a percent and cost the one part of the layer where an absolute
     error is not attenuated by a dot product.
     """
+
+    __setstate__ = _copy_by_handle
 
     def __init__(self, in_features, out_features, qweight, bias, fmt):
         super().__init__()
@@ -321,7 +320,7 @@ def _(ids, handle):
     return ids.new_empty((*ids.shape, _LAYERS[handle].embedding_dim), dtype=torch.float32)
 
 
-class QuantizedEmbedding(_ByHandle, torch.nn.Embedding):
+class QuantizedEmbedding(torch.nn.Embedding):
     """`nn.Embedding` that reads its rows from a block-quantised weight.
 
     A tied model needs its table once: `lm_head` multiplies by the blocks and
@@ -336,6 +335,8 @@ class QuantizedEmbedding(_ByHandle, torch.nn.Embedding):
     `module.to(device)` leaves the blocks on the CPU, where rows are read, and
     the rows go to the device of the ids.
     """
+
+    __setstate__ = _copy_by_handle
 
     _kinds = {}
 
