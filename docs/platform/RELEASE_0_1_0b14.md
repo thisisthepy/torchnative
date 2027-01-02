@@ -99,6 +99,13 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
 - On CUDA the five operators named under "Mixture of experts" are refused by name; they have not run there.
 - The limits section 6 of [`RELEASE_0_1_0b13.md`](RELEASE_0_1_0b13.md) carries still stand
   where nothing above names them.
+- Gemma 4 E4B (the QAT checkpoint) has a slightly higher loss than with PyTorch: 3.026 against 3.016
+  over ten texts of 3,311 tokens, six runs of each (difference 0.0095, standard error 0.0040). 0.1.0b13
+  has the same. The cause is being looked for (#707). The model rounds its activations to 8 bits in
+  every layer, which enlarges differences in the last digit: a prompt read in parts can therefore give
+  another token than the same prompt read whole.
+- On a Mac's GPU (`mps`) a quantised model is not compiled yet: compiling stops and the model goes on
+  uncompiled. Qwen3-0.6B in `q4_0` then answers with 48 tokens a second on an M1.
 
 ## 4. Documentation corrected
 
@@ -131,4 +138,5 @@ The same thirteen files as 0.1.0b13, for the same platforms.
 
 Every change passed the full gate before it was merged: #701 and #702 together in run 53250096277,
 #704 in run 53259338967. The commit that raises the version changes no code; the wheels are built
-once in a dry run of `publish-pypi.yml` on the tree that `main` gets, before the tag.
+once in a dry run of `publish-pypi.yml` on the tree that `main` gets, before the tag: run
+53275551844 on `6b30a8cb`, 16 of 16 jobs, the full gate included. After it only these notes changed.
