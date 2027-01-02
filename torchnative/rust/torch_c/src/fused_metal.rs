@@ -93,6 +93,34 @@ SILU_MUL(tn_silu_mul_f32, float)
 SILU_MUL(tn_silu_mul_f16, half)
 SILU_MUL(tn_silu_mul_bf16, bfloat)
 
+// Rows by index (#716): an index outside the dimension touches nothing and sets the flag.
+template<typename T> METAL_FUNC void index_copy(
+    device const T *from, device const long *ids, device T *to, device atomic_uint *bad,
+    constant uint *shape, uint n, uint i) {
+    if (i >= n) return;
+    const uint right = shape[0], count = shape[1], size = shape[2], l = i / right, r = i % right;
+    for (uint j = 0; j < count; j++) {
+        const long at = ids[j];
+        if (at < 0 || at >= long(size)) { atomic_store_explicit(bad, 1, memory_order_relaxed); continue; }
+        to[(l * size + uint(at)) * right + r] = from[(l * count + j) * right + r];
+    }
+}
+#define INDEX_COPY(N, T) kernel void tn_index_copy_##N( \
+    device const T *from [[buffer(0)]], device const long *ids [[buffer(1)]], device T *to [[buffer(2)]], \
+    device atomic_uint *bad [[buffer(3)]], constant uint *shape [[buffer(4)]], constant uint &n [[buffer(5)]], \
+    uint i [[thread_position_in_grid]]) { index_copy<T>(from, ids, to, bad, shape, n, i); }
+INDEX_COPY(1, uchar)
+INDEX_COPY(2, ushort)
+INDEX_COPY(4, uint)
+INDEX_COPY(8, ulong)
+kernel void tn_checked_ids(
+    device const long *ids [[buffer(0)]], device long *out [[buffer(1)]], device atomic_uint *bad [[buffer(2)]],
+    constant ulong &size [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    const bool outside = ids[i] < 0 || ulong(ids[i]) >= size;
+    if (outside) atomic_store_explicit(bad, 1, memory_order_relaxed);
+    out[i] = outside ? 0x7FFFFFFFFFFFFFFF : ids[i];
+}
+
 kernel void tn_write_bytes(
     device const uchar *from [[buffer(0)]], device uchar *to [[buffer(1)]],
     uint i [[thread_position_in_grid]]) {
@@ -104,7 +132,7 @@ kernel void tn_write_bytes(
 /// process uses one Metal device (`device.rs`).
 static PIPELINES: OnceLock<std::result::Result<Vec<(String, ComputePipeline)>, String>> = OnceLock::new();
 
-fn pipeline(device: &candle_core::MetalDevice, name: &str) -> Result<ComputePipeline> {
+pub(crate) fn pipeline(device: &candle_core::MetalDevice, name: &str) -> Result<ComputePipeline> {
     let built = PIPELINES.get_or_init(|| {
         let lib = device.metal_device().new_library_with_source(SOURCE, None).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
@@ -116,9 +144,11 @@ fn pipeline(device: &candle_core::MetalDevice, name: &str) -> Result<ComputePipe
                 out.push((n, p));
             }
         }
-        let f = lib.get_function("tn_write_bytes", None).map_err(|e| e.to_string())?;
-        let p = device.metal_device().new_compute_pipeline_state_with_function(&f).map_err(|e| e.to_string())?;
-        out.push(("tn_write_bytes".to_string(), p));
+        for n in ["tn_write_bytes", "tn_checked_ids", "tn_index_copy_1", "tn_index_copy_2", "tn_index_copy_4", "tn_index_copy_8"] {
+            let f = lib.get_function(n, None).map_err(|e| e.to_string())?;
+            let p = device.metal_device().new_compute_pipeline_state_with_function(&f).map_err(|e| e.to_string())?;
+            out.push((n.to_string(), p));
+        }
         Ok(out)
     });
     match built {
@@ -140,16 +170,16 @@ fn suffix(dt: DType) -> Result<&'static str> {
     })
 }
 
-fn u32_of(v: usize) -> Result<u32> {
+pub(crate) fn u32_of(v: usize) -> Result<u32> {
     u32::try_from(v).map_err(|_| candle_core::Error::Msg(format!("torchnative-fused-metal: {v} exceeds u32")))
 }
 
-fn linear(n: usize, pipe: &ComputePipeline) -> (MTLSize, MTLSize) {
+pub(crate) fn linear(n: usize, pipe: &ComputePipeline) -> (MTLSize, MTLSize) {
     let w = pipe.max_total_threads_per_threadgroup().min(256).max(1);
     (MTLSize { width: n.div_ceil(w), height: 1, depth: 1 }, MTLSize { width: w, height: 1, depth: 1 })
 }
 
-fn no_cpu() -> Result<(CpuStorage, Shape)> {
+pub(crate) fn no_cpu() -> Result<(CpuStorage, Shape)> {
     candle_core::bail!("torchnative-fused-metal: Metal only; the caller keeps host tensors away")
 }
 

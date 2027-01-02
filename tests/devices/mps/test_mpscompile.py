@@ -300,6 +300,52 @@ def test_a_small_result_is_written_in_place_without_a_blit():
         assert torch.equal(here, there.cpu()), dtype
 
 
+def test_an_index_outside_its_dimension_writes_nothing_and_raises_at_the_next_wait():
+    """#716: the kernels wrote and read past the buffer's rows, without a word."""
+    torch = _need()
+
+    def raises(read):
+        try:
+            read()
+        except IndexError as e:
+            return "index out of range on mps" in str(e)
+        return False
+
+    def part(dim, start, length):
+        return tuple(slice(start, start + length) if d == dim % 3 else slice(None) for d in range(3))
+
+    for dtype in (torch.float32, torch.float16, torch.int64, torch.bool):
+        whole = (torch.arange(60) % 7).reshape(5, 4, 3).to(dtype)
+        for dim in (0, 1, -1):
+            n = whole.shape[dim]
+            for at in ([n - 1, 0], [n], [1, -1], [2**40]):
+                good = [i for i in range(len(at)) if 0 <= at[i] < n]
+                source = whole[part(dim, 0, len(at))].clone().logical_not().to(dtype)
+                want = whole.clone()
+                if good:
+                    want.index_copy_(dim, torch.tensor([at[i] for i in good]), source.index_select(dim, torch.tensor(good)))
+                # The middle of a larger buffer, so that a write past the rows would show.
+                big = torch.zeros(3, *whole.shape, dtype=dtype).to("mps")
+                big[1].copy_(whole.to("mps"))
+                args = (dim, torch.tensor(at, device="mps"), source.to("mps"))
+                fresh = big[1].index_copy(*args)
+                big[1].index_copy_(*args)
+                picked = None if dtype == torch.bool else big[1].index_select(dim, args[1])  # Metal has no kernel for bool
+                assert raises(big.cpu) == (len(good) < len(at)), (dtype, dim, at)
+                here = big.cpu()  # the flag is read once
+                assert torch.equal(here[1], want) and not here[0].any() and not here[2].any(), (dtype, dim, at)
+                assert torch.equal(fresh.cpu(), want), (dtype, dim, at)
+                rows = torch.zeros_like(source)
+                for i in good:
+                    rows[part(dim, i, 1)] = want[part(dim, at[i], 1)]
+                assert picked is None or torch.equal(picked.cpu(), rows), (dtype, dim, at)
+    table = torch.arange(12.0).reshape(4, 3).to("mps")
+    for ids, bad in (([[3, 0]], False), ([[3, 4]], True), ([[-1]], True)):
+        out = torch.nn.functional.embedding(torch.tensor(ids, device="mps"), table)
+        assert raises(out.tolist) == bad, ids
+    torch._C._shim_metal_synchronize()
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_mpscompile")
