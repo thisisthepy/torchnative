@@ -41,7 +41,7 @@ def _python(model, ids):
     cache, tokens, said, logits = static_cache(model.config, ROOM, dtype=torch.float32), ids, [], []
     with torch.no_grad():
         for _ in range(STEPS):
-            row = model(torch.tensor([tokens]), past_key_values=cache, use_cache=True).logits[0, -1]
+            row = model(torch.tensor([tokens]), past_key_values=cache, use_cache=True, logits_to_keep=1).logits[0, -1]
             logits.append(row.contiguous().numpy().tobytes())
             tokens = [int(row.argmax())]
             said += tokens

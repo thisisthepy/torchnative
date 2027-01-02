@@ -176,7 +176,7 @@ impl Model {
             let mut ops = Vec::with_capacity(graph.nodes.len());
             let mut last = vec![0; graph.nodes.len()];
             for (at, node) in graph.nodes.iter().enumerate() {
-                let name = ops::get(node.op).map_or("?", |op| op.name);
+                let name = ops::get(node.op).map_or("?", |op| &op.name);
                 ops.push(op_of(name).ok_or_else(|| Error::Msg(format!("the operation {name} is not in a program without Python yet")))?);
                 node.args.iter().for_each(|a| references(a, &mut |n| last[n] = at));
             }
@@ -313,7 +313,7 @@ impl Run<'_> {
         let mut ends: Vec<Vec<usize>> = vec![Vec::new(); ready.ops.len()];
         ready.last.iter().enumerate().filter(|(_, &end)| end != usize::MAX).for_each(|(n, &end)| ends[end.max(n)].push(n));
         for (at, node) in ready.graph.nodes.iter().enumerate() {
-            let out = self.one(ready.ops[at], node).map_err(|e| e.context(format!("node {at} ({})", ops::get(node.op).map_or("?", |op| op.name))))?;
+            let out = self.one(ready.ops[at], node).map_err(|e| e.context(format!("node {at} ({})", ops::get(node.op).map_or("?", |op| &op.name))))?;
             self.nodes[at] = Some(out);
             for &n in &ends[at] {
                 self.nodes[n] = None;
