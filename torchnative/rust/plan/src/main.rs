@@ -1,9 +1,11 @@
-//! `tn-plan list <file> [--l N] [--r N]`, `tn-plan check <file>`, `tn-plan ops`.
+//! `tn-plan list <file> [--l N] [--r N]`, `tn-plan check <file>`, `tn-plan ops`,
+//! `tn-plan weights list <file>` and `tn-plan weights check <file> <plan> [--data]`.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 use tn_plan::ops;
 use tn_plan::plan::{info, Encoding, Graph, Value};
+use tn_plan::weights::{self, Layout};
 use tn_plan::{parse, Plan};
 
 /// Larger than any plan we write by far; a file beyond it is not read.
@@ -106,6 +108,41 @@ fn check(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn load_weights(path: &str) -> Result<Vec<u8>, String> {
+    let size = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len();
+    if usize::try_from(size).is_err() {
+        return Err(format!("{path}: {size} bytes do not fit in memory here"));
+    }
+    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn weights_list(path: &str) -> Result<(), String> {
+    let bytes = load_weights(path)?;
+    let w = weights::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    println!("weights format {} (reader {} or newer), {} tensor(s), data at {}", w.format, w.min_reader, w.tensors().len(), w.data_offset);
+    for t in w.tensors() {
+        let layout = match t.layout {
+            Layout::Plain => "plain".to_string(),
+            Layout::Packed(p) => format!("packed for {}", p.name()),
+        };
+        let seen = if t.stored.name() == t.seen.name() { String::new() } else { format!(", seen as {}", t.seen.name()) };
+        println!("  {} stored {}{seen}, {layout}, shape {:?}, offset {}, {} bytes", t.name, t.stored.name(), t.shape, t.offset, t.length);
+    }
+    Ok(())
+}
+
+fn weights_check(path: &str, plan_path: &str, data: bool) -> Result<(), String> {
+    let bytes = load_weights(path)?;
+    let w = weights::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    let plan = load(plan_path)?;
+    w.check(&plan).map_err(|e| format!("{path}: {e}"))?;
+    if data {
+        w.verify_data().map_err(|e| format!("{path}: {e}"))?;
+    }
+    println!("{path}: ok for {plan_path}, {} tensor(s){}", w.tensors().len(), if data { ", data hashes checked" } else { "" });
+    Ok(())
+}
+
 fn number(args: &[String], flag: &str) -> Result<Option<i64>, String> {
     match args.iter().position(|a| a == flag) {
         None => Ok(None),
@@ -121,6 +158,12 @@ fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("list") if args.len() >= 2 => list(&args[1], number(args, "--l")?, number(args, "--r")?),
         Some("check") if args.len() == 2 => check(&args[1]),
+        Some("weights") => match (args.get(1).map(String::as_str), args.len()) {
+            (Some("list"), 3) => weights_list(&args[2]),
+            (Some("check"), 4) => weights_check(&args[2], &args[3], false),
+            (Some("check"), 5) if args[4] == "--data" => weights_check(&args[2], &args[3], true),
+            _ => Err("usage: tn-plan weights list <file> | weights check <file> <plan> [--data]".into()),
+        },
         Some("ops") if args.len() == 1 => {
             for op in ops::table() {
                 let params: Vec<String> = op.params.iter().map(|p| format!("{}:{:?}{}", p.name, p.ty, if p.optional { "?" } else { "" })).collect();
@@ -128,7 +171,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: tn-plan list <file> [--l N] [--r N] | check <file> | ops".into()),
+        _ => Err("usage: tn-plan list <file> [--l N] [--r N] | check <file> | ops | weights list <file> | weights check <file> <plan> [--data]".into()),
     }
 }
 

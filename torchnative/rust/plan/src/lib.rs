@@ -11,6 +11,7 @@
 pub mod ops;
 pub mod plan;
 pub mod sha256;
+pub mod weights;
 
 pub use plan::{parse, Affine, Graph, Plan, PlanError, Value};
 
