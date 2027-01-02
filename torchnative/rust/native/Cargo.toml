@@ -10,6 +10,8 @@ publish = false
 [lib]
 name = "tn_native"
 path = "src/lib.rs"
+# `staticlib` is what a program without Python links, `cdylib` what CPython loads for the same functions (`src/c.rs`).
+crate-type = ["lib", "staticlib", "cdylib"]
 
 [[bin]]
 name = "tn-kernels"
@@ -27,6 +29,10 @@ tn_plan = { path = "../plan" }
 # The same key as in `torch_c`: Apple's BLAS, whose bits a long prompt has there.
 [target.'cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))'.dependencies]
 candle-core = { version = "0.11.0", default-features = false, features = ["accelerate"] }
+
+# Nothing may unwind into a caller that is not Rust.
+[profile.release]
+panic = "abort"
 
 # The same patched crate (written by `sh scripts/vendor/vendor_candle.sh`).
 [patch.crates-io]

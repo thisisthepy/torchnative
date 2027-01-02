@@ -1,0 +1,127 @@
+//! The functions that a program without Python calls (issue #710, step 4; agent proposal, the names are not confirmed by the owner).
+//!
+//! They follow what `typedpython.extern` says of a native library: a str is `const char *, int64_t` (UTF-8, no NUL after it), a
+//! `list[int]` is `const int64_t *, int64_t`, a function that can fail returns `int32_t` (0 for success) and gives its result
+//! through its last parameter, and `tn_native_last_error` tells the error of the calling thread. `typedpython.extern` loads them
+//! in CPython from the shared library and links them in a compiled program from the static one.
+//!
+//! One conversation is used by one thread at a time; `typedpython.extern` sees to that.
+
+use std::cell::RefCell;
+use std::ffi::{c_char, CString};
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::run::{Model, Session};
+
+/// A model and one conversation with it.
+pub struct Conversation(Session<Arc<Model>>);
+
+thread_local! {
+    static LAST: RefCell<Option<CString>> = const { RefCell::new(None) };
+}
+
+type Made<T> = Result<T, String>;
+
+/// Writes what was made to `out`, or keeps the error for `tn_native_last_error`.
+fn give<T>(made: Made<T>, out: *mut T) -> i32 {
+    match made {
+        // SAFETY: the caller gives a place for the result.
+        Ok(value) => unsafe { out.write(value); 0 },
+        Err(why) => {
+            LAST.set(CString::new(why.replace('\0', " ")).ok());
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `data` points to `count` values, or `count` is 0.
+unsafe fn slice<'a, T>(data: *const T, count: i64) -> &'a [T] {
+    match usize::try_from(count) {
+        Ok(count) if count > 0 && !data.is_null() => std::slice::from_raw_parts(data, count),
+        _ => &[],
+    }
+}
+
+fn open(plan: &[u8], weights: &[u8], room: i64) -> Made<*mut Conversation> {
+    let path = |bytes| std::str::from_utf8(bytes).map_err(|_| "a path is not UTF-8".to_string());
+    let (plan, weights) = (path(plan)?, path(weights)?);
+    let room = usize::try_from(room).ok().filter(|&r| r > 0).ok_or_else(|| format!("a cache with room for {room} tokens"))?;
+    for file in [plan, weights] {
+        if !Path::new(file).is_file() {
+            return Err(format!("there is no file {file}"));
+        }
+    }
+    let model = Model::open(Path::new(plan), Path::new(weights)).map_err(|e| e.to_string())?;
+    Ok(Box::into_raw(Box::new(Conversation(Arc::new(model).owned_session(room)))))
+}
+
+/// Opens a plan and its weights file for one conversation of at most `room` tokens. `tn_native_close` takes it back.
+///
+/// # Safety
+/// The pointers hold as many bytes as the numbers after them say, and `out` is a place for a pointer.
+#[no_mangle]
+pub unsafe extern "C" fn tn_native_open(
+    plan: *const c_char, plan_length: i64, weights: *const c_char, weights_length: i64, room: i64, out: *mut *mut Conversation,
+) -> i32 {
+    give(open(slice(plan.cast(), plan_length), slice(weights.cast(), weights_length), room), out)
+}
+
+/// Appends `tokens` to the conversation and gives the likeliest next one, the first of equal ones as torch does.
+///
+/// # Safety
+/// `conversation` is one of `tn_native_open`, `tokens` holds `count` numbers, and `out` is a place for a number.
+#[no_mangle]
+pub unsafe extern "C" fn tn_native_next(conversation: *mut Conversation, tokens: *const i64, count: i64, out: *mut i64) -> i32 {
+    let next = |tokens: &[i64]| -> Made<i64> {
+        let logits = (*conversation).0.step(tokens).and_then(|t| t.flatten_all()?.to_vec1::<f32>()).map_err(|e| e.to_string())?;
+        let mut best = 0;
+        logits.iter().enumerate().for_each(|(at, x)| if *x > logits[best] { best = at });
+        Ok(best as i64)
+    };
+    give(next(slice(tokens, count)), out)
+}
+
+/// How many tokens the conversation holds.
+///
+/// # Safety
+/// `conversation` is one of `tn_native_open`.
+#[no_mangle]
+pub unsafe extern "C" fn tn_native_length(conversation: *const Conversation) -> i64 {
+    (*conversation).0.length() as i64
+}
+
+/// The most tokens that one `tn_native_next` takes now.
+///
+/// # Safety
+/// `conversation` is one of `tn_native_open`.
+#[no_mangle]
+pub unsafe extern "C" fn tn_native_most(conversation: *const Conversation) -> i64 {
+    (*conversation).0.max_rows() as i64
+}
+
+/// # Safety
+/// `conversation` is one of `tn_native_open`, and is not used after this.
+#[no_mangle]
+pub unsafe extern "C" fn tn_native_close(conversation: *mut Conversation) {
+    if !conversation.is_null() {
+        drop(Box::from_raw(conversation));
+    }
+}
+
+/// The class and the message of the last error of this thread; good until its next one.
+///
+/// # Safety
+/// Both are places for a pointer.
+#[no_mangle]
+pub unsafe extern "C" fn tn_native_last_error(class_name: *mut *const c_char, message: *mut *const c_char) -> i32 {
+    LAST.with_borrow(|last| match last {
+        Some(text) => {
+            class_name.write(c"ValueError".as_ptr());
+            message.write(text.as_ptr());
+            0
+        }
+        None => -1,
+    })
+}

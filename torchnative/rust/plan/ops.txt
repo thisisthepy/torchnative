@@ -28,3 +28,4 @@
 27	scalar_tensor	1	1	none	s:scalar,dtype:dtype?,device:device?
 28	where_scalar_tensor	1	1	none	condition:tensor,self:scalar,other:tensor
 29	quantized_linear	1	1	none	x:tensor,weight:tensor,bias:tensor?
+30	expand	1	1	view:self	self:tensor,size:ints,implicit:bool

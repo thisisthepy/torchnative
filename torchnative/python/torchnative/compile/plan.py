@@ -194,6 +194,8 @@ OPS = (
        [("condition", "tensor", REQUIRED), ("self", "scalar", REQUIRED), ("other", "tensor", REQUIRED)]),
     Op(29, "quantized_linear", "torchnative.quantized_linear",
        [("x", "tensor", REQUIRED), ("weight", "tensor", REQUIRED), ("bias", "tensor?", None)]),
+    Op(30, "expand", _A + "expand.default", [_t("self"), ("size", "ints", REQUIRED), ("implicit", "bool", False)], kwonly=1,
+       effect="view:self"),
 )
 _BY_NUMBER = {op.number: op for op in OPS}
 _BY_OVERLOAD = {op.overload: op for op in OPS}
@@ -527,13 +529,17 @@ def _limits(graph, tensor_places, g, points):
     a condition is not understood. Conditions on a weight's size hold for the weights the plan names."""
     shapes = {place: entry[4] for place, entry in zip(tensor_places, g.inputs)}
 
+    # Older versions of transformers pass a mask that is a view of a larger tensor, which the graph does not read. That of a
+    # program is whole, so it stands for the tensor behind it.
+    masks = {place: entry[4] for place, entry in zip(tensor_places, g.inputs) if entry[0] == MASK}
+
     def term(text):
         found = _SIZE_TERM.fullmatch(text)
         if found is None:
             return None
         if found[3] is not None:
             return (int(found[3]), 0, 0)
-        shape = shapes.get(found[1])
+        shape = shapes.get(found[1]) or masks.get(found[1].removesuffix("._base"))
         return shape[int(found[2])] if shape is not None and int(found[2]) < len(shape) else None
 
     limits = [(-1, 1, 0), (-1, 0, 1)]

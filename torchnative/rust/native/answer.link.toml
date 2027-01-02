@@ -1,0 +1,9 @@
+# What `typedpython aot-build answer.py` links (see answer.py).
+[common]
+link-lib = ["target/release/libtn_native.a"]
+
+[macos]
+framework = ["Accelerate"]
+
+[linux]
+system-lib = ["pthread", "dl"]
