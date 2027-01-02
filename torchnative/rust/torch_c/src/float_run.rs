@@ -99,7 +99,7 @@ pub(crate) fn run<'py>(
                     let fits = q.shape().dims2().is_ok_and(|(_, columns)| x.dims().last() == Some(&columns));
                     fits && q.device().is_cpu() && x.is_contiguous() && x.elem_count() > 0
                 });
-                ("torchnative.quantized_linear", x.map(|x| crate::quant::multiply(q, &x)).transpose())
+                ("torchnative.quantized_linear", x.map(|x| crate::product::multiply(q, &x)).transpose())
             }
             Op::Srq(x, node) => {
                 let x = read(x)?;
