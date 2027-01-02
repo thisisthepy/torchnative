@@ -92,6 +92,12 @@ kernel void NAME(device const T *g [[buffer(0)]], device const T *u [[buffer(1)]
 SILU_MUL(tn_silu_mul_f32, float)
 SILU_MUL(tn_silu_mul_f16, half)
 SILU_MUL(tn_silu_mul_bf16, bfloat)
+
+kernel void tn_write_bytes(
+    device const uchar *from [[buffer(0)]], device uchar *to [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) {
+    to[i] = from[i];
+}
 "#;
 
 /// The pipelines, by kernel name, built on the first call's device. One
@@ -110,6 +116,9 @@ fn pipeline(device: &candle_core::MetalDevice, name: &str) -> Result<ComputePipe
                 out.push((n, p));
             }
         }
+        let f = lib.get_function("tn_write_bytes", None).map_err(|e| e.to_string())?;
+        let p = device.metal_device().new_compute_pipeline_state_with_function(&f).map_err(|e| e.to_string())?;
+        out.push(("tn_write_bytes".to_string(), p));
         Ok(out)
     });
     match built {
@@ -320,4 +329,45 @@ pub(crate) fn silu_mul(g: &Tensor, u: &Tensor) -> std::result::Result<Result<Ten
         return Err("not two contiguous operands of one shape".to_owned());
     }
     Ok(g.apply_op2_no_bwd(u, &SiluMul))
+}
+
+/// The bytes up to which an in-place result is written by a kernel, not by a blit.
+const SMALL: usize = 4096;
+
+struct WriteBytes;
+
+impl candle_core::InplaceOp2 for WriteBytes {
+    fn name(&self) -> &'static str {
+        "torchnative-write-bytes"
+    }
+    fn cpu_fwd(&self, _: &mut CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<()> {
+        no_cpu().map(|_| ())
+    }
+    fn metal_fwd(&self, to: &mut MetalStorage, tl: &Layout, from: &MetalStorage, fl: &Layout) -> Result<()> {
+        use candle_core::backend::BackendStorage;
+        let device = to.device();
+        let pipe = pipeline(device, "tn_write_bytes")?;
+        let size = to.dtype().size_in_bytes();
+        let encoder = device.command_encoder()?;
+        let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_input_buffer(0, Some(from.buffer()), fl.start_offset() * size);
+        enc.set_output_buffer(1, Some(to.buffer()), tl.start_offset() * size);
+        let n = tl.shape().elem_count() * size;
+        let width = pipe.max_total_threads_per_threadgroup().min(256).min(n).max(1);
+        enc.dispatch_threads(MTLSize { width: n, height: 1, depth: 1 }, MTLSize { width, height: 1, depth: 1 });
+        Ok(())
+    }
+}
+
+/// Write `from` into `to`, both contiguous, of one type and shape and not of one storage, if they
+/// are small; false if they are not. A blit ends the encoder that the kernels around it share, and
+/// a step on a static cache adds 1 to a counter in every layer: 60 us of the GPU each on an M1 (#712).
+pub(crate) fn write_small(to: &Tensor, from: &Tensor) -> Result<bool> {
+    let bytes = to.elem_count() * to.dtype().size_in_bytes();
+    if !to.device().is_metal() || !from.device().is_metal() || bytes == 0 || bytes > SMALL {
+        return Ok(false);
+    }
+    to.inplace_op2(from, &WriteBytes)?;
+    Ok(true)
 }

@@ -212,6 +212,11 @@ impl NarrowMasks {
     pub(crate) fn allow() -> Self {
         NarrowMasks(NARROW_MASKS.with(|c| c.replace(true)))
     }
+
+    /// Held now: attention on `mps` may then also be given the boolean mask itself.
+    pub(crate) fn allowed() -> bool {
+        NARROW_MASKS.with(|c| c.get())
+    }
 }
 
 impl Drop for NarrowMasks {

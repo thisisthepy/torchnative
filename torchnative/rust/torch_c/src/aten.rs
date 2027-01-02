@@ -10502,6 +10502,30 @@ fn sdpa_flash_cpu(
         Some(value) if !value.is_none() => Some(value.extract::<f64>()?),
         _ => None,
     };
+    // A replay hands over the boolean mask (`attention_mask`). Where the one-row kernel does not
+    // take the call, it becomes the additive one the graph says: `ln(1) = 0`, `ln(0) = -inf`.
+    #[cfg(target_vendor = "apple")]
+    let attn_mask = match attn_mask {
+        Some(keep) if keep.tag() == TorchDType::Bool && crate::sdpa_decode::NarrowMasks::allowed() && keep.tensor()?.device().is_metal() => {
+            let (q0, k0) = (query.tensor()?, keep.tensor()?);
+            let takes = !crate::flash::reference_enabled() && dropout_p <= 0.0
+                && crate::sdpa_metal::takes_a_row(q0, key.tensor()?, value.tensor()?, k0, is_causal);
+            if takes {
+                let scale = scale.unwrap_or_else(|| 1.0 / (q0.dims()[3] as f64).sqrt());
+                let out = crate::sdpa_metal::attend(q0, key.tensor()?, value.tensor()?, Some(k0), scale as f32, false)
+                    .map_err(|e| candle_err(OP, e))?;
+                let logsumexp = PyTensorBase::meta(q0.dims()[..3].to_vec(), TorchDType::Float32);
+                let pair = [
+                    crate::tensor::promote(py, finish(py, out, query.tag())?)?,
+                    crate::tensor::promote(py, logsumexp.into_pyobject(py)?.into_any().unbind())?,
+                ];
+                return Ok(PyTuple::new(py, pair)?.into_any().unbind());
+            }
+            let added = k0.to_dtype(q0.dtype()).and_then(|m| m.log()).map_err(|e| candle_err(OP, e))?;
+            Some(PyTensorBase::new(added)?)
+        }
+        other => other,
+    };
 
     let half = [&key, &value].iter().all(|t| t.tag() == TorchDType::Float16) && query.tag() == TorchDType::Float32;
     let (key, value) = if half && crate::sdpa_decode::HalfCaches::allowed() {
@@ -12092,13 +12116,17 @@ pub(crate) fn view_step(at: &Tensor, step: &crate::capture::ViewStep) -> Option<
 }
 
 /// Attention's additive mask from the boolean one, as wide as it keeps
-/// anything (`sdpa_decode::mask_from_bool`); `None` where that takes no such
+/// anything (`sdpa_decode::mask_from_bool`), or on `mps` for one row the
+/// boolean one itself, whose kernel skips what it does not keep; `None` where that takes no such
 /// mask, and with grad mode on.
 pub(crate) fn attention_mask(py: Python<'_>, keep: &PyTensorBase) -> PyResult<Option<Py<PyAny>>> {
     if crate::tensor::grad_enabled_flag() || keep.tag() != TorchDType::Bool {
         return Ok(None);
     }
     let Ok(keep) = keep.tensor() else { return Ok(None) };
+    if keep.device().is_metal() && keep.rank() == 4 && keep.dims()[2] == 1 {
+        return Ok(Some(crate::tensor::promote(py, finish(py, keep.clone(), TorchDType::Bool)?)?));
+    }
     let Some(mask) = crate::sdpa_decode::mask_from_bool(keep) else { return Ok(None) };
     let mask = mask.map_err(|e| candle_err("aten.where.ScalarSelf (attention mask)", e))?;
     Ok(Some(crate::tensor::promote(py, finish(py, mask, TorchDType::Float32)?)?))
