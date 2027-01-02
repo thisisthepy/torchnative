@@ -74,7 +74,7 @@ def settle(cache, compiled):
 
     Without a graph a layer in float16 widens its whole room for each token. So a cache that is used before the
     graphs are there starts in float32, and is turned once they are. Where two tokens are practically tied,
-    the one or the other may come out."""
+    the one or the other may come out. On another device than the CPU it stays in float32, as it starts."""
     import torch
 
     if not getattr(cache, "torchnative_settles", False):
@@ -83,7 +83,7 @@ def settle(cache, compiled):
         if type(layer) is not half_layer():
             continue
         layer.wide = not compiled
-        if not compiled or not layer.is_initialized or layer.keys.dtype != torch.float32:
+        if not compiled or not layer.is_initialized or layer.keys.dtype != torch.float32 or layer.keys.device.type != "cpu":
             continue
         held = torch.arange(int(layer.cumulative_length), device=layer.keys.device)
         for name in ("keys", "values"):

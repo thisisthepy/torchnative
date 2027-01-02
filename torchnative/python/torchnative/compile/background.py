@@ -732,7 +732,7 @@ class BackgroundCompile:
         config = self.model.config.get_text_config(decoder=True)
         cache = static_cache(config, _longest_window(config) + room,
                              torch.float16 if self._making is half_layer() else torch.float32)
-        ids = torch.zeros((1, length), dtype=torch.long)
+        ids = torch.zeros((1, length), dtype=torch.long, device=self.model.device)
         for more in (0, length - 2):
             if self._stop.is_set():
                 return

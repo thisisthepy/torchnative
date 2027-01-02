@@ -182,6 +182,43 @@ def test_an_mps_tensors_storage_is_a_handle_with_its_identity():
     print("    mpscompile: mps untyped_storage is a sized handle a view shares")
 
 
+def test_a_model_on_mps_is_compiled_in_the_background_and_every_step_has_a_graph():
+    """#712: the compile's own prompts are made where the model is, and the cache keeps the type
+    the graphs were made for."""
+    torch = _need()
+    try:
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+    except ImportError:
+        raise _skip.Skip("no transformers here")
+    import torchnative.compile as compile
+    import torchnative.quant as quant
+
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=512, hidden_size=128, intermediate_size=256, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=32, max_position_embeddings=4096)).eval()
+    quant.quantize_(model, format="q4_0")
+    model = model.to("mps")
+    quick = compile.in_background(model)
+    background = quick.torchnative_compile["background"]
+    try:
+        assert background.wait(300) and background.error is None, background.error
+        ids = (torch.arange(40)[None] * 7 % 512).to("mps")
+        for room in (None, 256):
+            cache = {} if room is None else {"past_key_values": compile.static_cache(model.config, room)}
+            call = dict(attention_mask=torch.ones_like(ids), max_new_tokens=12, min_new_tokens=12, do_sample=False, pad_token_id=0)
+            with torch.no_grad():
+                wanted = model.generate(ids, **call)
+                before = dict(background.engine.stats)
+                got = quick.generate(ids, **call, **cache)
+            after = background.engine.stats
+            assert got.tolist() == wanted.tolist(), room
+            assert after["hit"] - before["hit"] == 12 and after.get("missed", 0) == before.get("missed", 0), (room, before, after)
+    finally:
+        background.stop()
+    print("    mpscompile: a model on mps answers from its background graphs, step by step")
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_mpscompile")
