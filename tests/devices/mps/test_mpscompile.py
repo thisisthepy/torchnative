@@ -346,6 +346,82 @@ def test_an_index_outside_its_dimension_writes_nothing_and_raises_at_the_next_wa
     torch._C._shim_metal_synchronize()
 
 
+def test_a_step_reads_the_gpu_once_and_the_answers_stay_the_same():
+    """Between two steps the GPU waited for the mask, the stop test and three small reads: 3 of 14 ms a token (#724).
+    `generate` of a model compiled in the background keeps them on the CPU, where the caller cannot notice."""
+    torch = _need()
+    try:
+        from transformers import LogitsProcessor, LogitsProcessorList, Qwen3Config, Qwen3ForCausalLM
+    except ImportError:
+        raise _skip.Skip("no transformers here")
+    import torchnative.compile as compile
+    import torchnative.quant as quant
+
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=512, hidden_size=128, intermediate_size=256, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=32, max_position_embeddings=4096)).eval()
+    quant.quantize_(model, format="q4_0")
+    model = model.to("mps")
+    quick = compile.in_background(model)
+    background = quick.torchnative_compile["background"]
+    reads, seen = [], set()
+
+    class Count:
+        def put(self, value):
+            reads.append(torch._C._metal_counters()["host_downloads"])
+
+        def end(self):
+            pass
+
+    class Note(LogitsProcessor):
+        def __call__(self, ids, scores):
+            seen.update((ids.device.type, scores.device.type))
+            return scores
+
+    try:
+        assert background.wait(300) and background.error is None, background.error
+        ids = (torch.arange(40)[None] * 7 % 512).to("mps")
+        call = dict(max_new_tokens=12, do_sample=False, pad_token_id=0, eos_token_id=[510, 511])
+        with torch.no_grad():
+            wanted = model.generate(ids, attention_mask=torch.ones_like(ids), **call)
+            cache = compile.static_cache(model.config, 256)
+            before = dict(background.engine.stats)
+            got = quick.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=cache,
+                                 streamer=Count(), **call)
+            assert got.device.type == "mps" and got.tolist() == wanted.tolist()
+            steps = [b - a for a, b in zip(reads[1:], reads[2:])]
+            assert steps and max(steps) == 1, steps  # the scores
+            # A second turn on the cache, one after tokens were taken back, and ids that are on the CPU.
+            more = torch.cat([got, ids[:, :9]], -1)
+            wanted = model.generate(more, attention_mask=torch.ones_like(more), **call).tolist()
+            assert quick.generate(more, attention_mask=torch.ones_like(more), past_key_values=cache, **call).tolist() == wanted
+            cache.crop(-(cache.get_seq_length().item() - ids.shape[1]))
+            assert quick.generate(more, attention_mask=torch.ones_like(more), past_key_values=cache, **call).tolist() == wanted
+            here = more.cpu()
+            out = quick.generate(here, attention_mask=torch.ones_like(here), past_key_values=compile.static_cache(model.config, 256), **call)
+            assert out.device.type == "cpu" and out.tolist() == wanted
+            after = background.engine.stats
+            assert after.get("missed", 0) == before.get("missed", 0) and after["hit"] - before["hit"] == 48, (before, after)
+            # The caller's own code gets what it got before. Sampling works, and a seed repeats it.
+            room = lambda: compile.static_cache(model.config, 256)  # noqa: E731
+            own = quick.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=room(),
+                                 logits_processor=LogitsProcessorList([Note()]), **call)
+            assert own.tolist() == got.tolist() and seen == {"mps"}, seen
+            texts = []
+            for x, seed in ((ids, 3), (ids, 3), (ids.cpu(), 3), (ids, 4)):
+                torch.manual_seed(seed)
+                texts.append(quick.generate(x, attention_mask=torch.ones_like(x), past_key_values=room(),
+                                            **{**call, "do_sample": True}).tolist())
+            assert texts[0] == texts[1] == texts[2] != texts[3]
+            # Asked for more than the ids, `generate` runs where they are, as before.
+            full = quick.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=compile.static_cache(model.config, 256),
+                                  return_dict_in_generate=True, output_scores=True, **call)
+            assert full.sequences.tolist() == got.tolist() and full.scores[0].device.type == "mps"
+    finally:
+        background.stop()
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_mpscompile")

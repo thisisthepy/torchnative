@@ -1530,6 +1530,10 @@ def _install_static_cache_default(model):
                 kwargs["past_key_values"] = static_cache(config, config.max_position_embeddings)
             else:
                 kwargs["cache_implementation"] = "static"
+        if "background" in getattr(model, "torchnative_compile", ()) and _one_sequence(args, kwargs):
+            args, kwargs, device = _steps_on_the_cpu(model, args, kwargs)
+            if device is not None:
+                return gen(*args, **kwargs).to(device)
         return gen(*args, **kwargs)
 
     generate._tn_static_cache = True
@@ -1637,7 +1641,7 @@ def attach_to_module(model, *, backend=None, resolution=None, graph_runs_on=None
 
 
 from . import drafting as _drafting  # noqa: E402
-from .background import _with_room, in_background, static_cache  # noqa: E402
+from .background import _steps_on_the_cpu, _with_room, in_background, static_cache  # noqa: E402
 
 
 def compile(model_or_fn=None, *, backend="eager", monitor_roots=None, **options):
