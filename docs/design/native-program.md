@@ -1,6 +1,6 @@
 # A native program from a model (#710)
 
-Agent design note, 2027-01-02, for the request and first slice in issue #710. Every **proposal** is **not decided**. Nothing was built or run; only the operations of two kept files were counted. Paths are under `torchnative/`; PMP paths are read only.
+Agent design note, 2027-01-02, for the request and first slice in issue #710. Every **proposal** is **not decided**, except where the weights live: the owner decided that on 2027-01-02 (section 4). Nothing was built or run; only the operations of two kept files were counted. Paths are under `torchnative/`; PMP paths are read only.
 
 ## 1. What a kept graph file holds today
 
@@ -43,7 +43,7 @@ PMP `python-multiplatform-ksp/src/main/python/typedpython/aot/`, `docs/design/ty
 
 Sizes, computed from block sizes and not measured: Qwen3-0.6B q4_0 about 0.35 GB, q8_0 about 0.65 GB.
 
-**Proposal (not decided): a weights file mapped read-only beside the program, on every platform.** The program holds the plan and the name of the file. Reasons: the `__TEXT`, PE, code-model and GitHub limits all bite at a few GB; a copy doubles memory. Desktop may offer one file (weights appended, mapped at their offset) as an option. Android: install-time asset pack, stored uncompressed, mapped from its descriptor. iOS and macOS: bundle resource; large models on iOS: Background Assets. The file is GGUF or a file of our own with the blocks in kernel order (S2.5 keeps them so when they fit in memory, else mapped and slower).
+**Decided (owner, 2027-01-02, "1~3 진행" to the question below): a weights file mapped read-only beside the program, on every platform; on the desktop, weights inside the executable are an option.** The program holds the plan and the name of the file. Reasons: the `__TEXT`, PE, code-model and GitHub limits all bite at a few GB; a copy doubles memory. The desktop option is one file (weights appended, mapped at their offset), up to 2 GB on Windows. Android: install-time asset pack, stored uncompressed, mapped from its descriptor. iOS and macOS: bundle resource; large models on iOS: Background Assets. The file is GGUF or a file of our own with the blocks in kernel order (S2.5 keeps them so when they fit in memory, else mapped and slower).
 
 ## 5. The tokenizer
 
@@ -77,7 +77,7 @@ The on-device expert's loop: `answer(step, prompt, rules, out) -> Result<End>`, 
 4. Temperature, top-k, top-p with a seed cannot equal `generate(do_sample=True)` unless torch's generator is reproduced; only greedy is claimed equal.
 5. No `truncate(n)` for drafting (S1.16); add later if wanted.
 
-## 10. Steps and questions
+## 10. Steps
 
 1. **Plan writer and reader.** Python writes a plan for Qwen3-0.6B q8_0 and q4_0; a Rust reader lists nodes. Done when the plan has the nodes of the kept trace (section 2) and an op outside the table is refused by name.
 2. **The issue's slice.** Kernels without pyo3; a Rust program with the loop. Done when on macOS arm64 CPU it gives the same greedy tokens as `generate()` for three prompts, and links no Python.
@@ -87,6 +87,6 @@ The on-device expert's loop: `answer(step, prompt, rules, out) -> Result<End>`, 
 
 Step 2 comes before the AOT link because it shows that the kernels run without Python; the issue's slice is complete with step 4.
 
-INTENT section 7 says that torchnative is not an export pipeline as its user-facing model. This does not change that: the user writes a TypedPython program, and the plan is a part of its build. It gets a sentence there when this is agreed.
+INTENT section 7 says that torchnative is not an export pipeline as its user-facing model. This does not change that: the user writes a TypedPython program, and the plan is a part of its build. INTENT says so.
 
-**Question for the owner.** The weights beside the program as one mapped file (proposal), or inside the executable? "모델 가중치 자체도 같이 컴파일" may mean inside. On the desktop both are possible (up to 2 GB on Windows); on phones the stores' limits ask for a file beside it.
+**Question to the owner, answered 2027-01-02.** The weights beside the program as one mapped file by default, and inside the executable as an option on the desktop? Answer: go on with it ("1~3 진행"). "모델 가중치 자체도 같이 컴파일" (the request) is met by the option; on phones the stores' limits ask for a file beside the program.
