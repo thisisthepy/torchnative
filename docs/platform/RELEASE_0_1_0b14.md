@@ -63,6 +63,12 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
   through two layers with the sizes of Qwen3-30B-A3B's (32 experts, random weights) it takes
   1.0 to 1.1 ms on the Mac, where it took about 18.
 
+- `torch.cat` of tensors that do not lie in order writes its result once; it copied every entry
+  three times. transformers' rotary embedding does this to the query in every layer of an
+  uncompiled prompt. Qwen3-0.6B in `q8_0` on the Mac, 4 threads, reads 64 tokens in 113 and
+  115 ms, where it took 132 and 130, and 512 tokens in 857 and 864 ms, where it took 1,038.
+  Gemma 4 E4B gains nothing that could be measured.
+
 ## 3. Gemma 4's drafter (#623)
 
 - `torchnative.compile.drafter.table_in_file(drafter, dtype)` leaves the drafter's table in
@@ -81,6 +87,8 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
   `__index__` and 0-d masks work as an index too.
 - `index_add` with an index out of range raises PyTorch's error for a tensor of more than one
   axis: `RuntimeError` with the index and the size. It was `IndexError`.
+
+- A compile in the background no longer moves the random seed of the caller (#701).
 
 ## 5. Known limits
 
