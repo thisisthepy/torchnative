@@ -219,6 +219,44 @@ def _float16(asked):
             os.environ["TORCHNATIVE_KV_FLOAT16"] = before
 
 
+def _refusal(call):
+    try:
+        call()
+    except ValueError as error:
+        return str(error)
+    raise AssertionError("taken")
+
+
+def test_a_prompt_longer_than_its_cache_is_refused_in_words():
+    """It was `index_copy_(): index 1024 is out of bounds for dimension 2 with size 1024`."""
+    long = LlamaConfig(vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4,
+                       num_key_value_heads=2, max_position_embeddings=4096)
+    torch.manual_seed(3)
+    ids = torch.randint(0, 128, (1, 1100))
+    with torch.no_grad():
+        model = attach_to_module(LlamaForCausalLM(long).eval(), backend="replay")
+        cache = static_cache(long, 2048)
+        said = _refusal(lambda: model(ids, past_key_values=cache, use_cache=True))
+        assert said.startswith("1100 tokens do not fit into this cache: it has room for 1024 now and may grow to 2048"), said
+        assert cache.get_seq_length() == 0, "something was written"
+        model(ids[:, :1000], past_key_values=cache, use_cache=True)
+        said = _refusal(lambda: model(ids[:, 1000:], past_key_values=cache, use_cache=True))
+        assert said.startswith("1100 tokens do not fit into this cache, which holds 1000:"), said
+        model(ids[:, 1000:1024], past_key_values=cache, use_cache=True)  # exactly full
+        assert cache.get_seq_length() == 1024
+        small = StaticCache(config=long, max_cache_len=32)
+        said = _refusal(lambda: model(ids[:, :33], past_key_values=small, use_cache=True))
+        assert "`max_cache_len` of at least 33" in said, said
+    plain = _model()
+    fast = in_background(plain)
+    background, _ = _state(fast)
+    try:
+        said = _refusal(lambda: fast.generate(ids[:, :60], past_key_values=static_cache(plain.config, 40), max_new_tokens=2, do_sample=False))
+        assert said.startswith("60 tokens do not fit into this cache: it has room for 40"), said
+    finally:
+        background.stop()
+
+
 def test_a_large_room_costs_nothing_and_no_size_is_recorded_for_a_caller():
     with _float16("0"):  # with the caches of transformers, which have all their room from the start
         _a_large_room()
