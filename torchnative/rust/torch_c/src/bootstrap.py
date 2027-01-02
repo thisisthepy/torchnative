@@ -9501,9 +9501,16 @@ def _install_engine(module) -> None:
 
             handles.append(wanted.register_hook(_capture))
         try:
-            answer = module._eager_backward(
-                root, seed, None, bool(keep_graph), bool(create_graph)
-            )
+            if (root.requires_grad and root.grad_fn is None
+                    and isinstance(seed, module.TensorBase)):
+                # The root is a leaf: no operation produced it, so there is no
+                # tape, and its gradient is the seed (#732). A copy, for `.grad`
+                # is added to in place.
+                answer = {"tensors": [root], "grads": [seed if create_graph else seed.detach().clone()]}
+            else:
+                answer = module._eager_backward(
+                    root, seed, None, bool(keep_graph), bool(create_graph)
+                )
         finally:
             for handle in handles:
                 handle.remove()
@@ -16940,6 +16947,12 @@ def _install_composites(module, varfns, dispatch) -> None:
                 "std are both plain numbers)"
             )
 
+        # Upstream's two refusals; NaN is refused by both (#732).
+        if not std_is_tensor:
+            if not std >= 0:
+                raise RuntimeError(f"normal expects std >= 0.0, but found std {std:g}")
+        elif std.device.type != "meta" and not bool((std >= 0).all()):
+            raise RuntimeError("normal expects all elements of std >= 0.0")
         if mean_is_tensor and std_is_tensor:
             shape = _broadcast_shape(list(mean.shape), list(std.shape))
             draw_dtype = mean.dtype

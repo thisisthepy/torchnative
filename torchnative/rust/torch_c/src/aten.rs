@@ -10067,7 +10067,10 @@ fn addmm_scale(
 /// Everything below is measured against torch 2.13.0, and three of the four
 /// surprises would have been got wrong by inference:
 ///
-///   * **`beta == 0` and `alpha == 0` are quick returns, not multiplications.**
+///   * **`beta == 0` and `alpha == 0` are quick returns, not multiplications**
+///     -- `alpha == 0` in float32 and float64 on the CPU only; in float16, in
+///     bfloat16 and on mps the product is computed and an infinity in it gives
+///     NaN (#732).
 ///     `addmm(full(nan), m, n, beta=0)` gives a clean product, and
 ///     `addmm(b, m_with_inf, n, alpha=0)` gives a clean `b` -- so a literal
 ///     `0.0 * nan` would produce NaN where torch produces a number. Both
@@ -10194,8 +10197,11 @@ fn addmm_default(
     // adding the bias in `float16` would round twice where torch rounds once.
     // See `gemm_accumulate_in`.
     let acc_dtype = gemm_accumulate_in(storage);
+    let skips = storage.is_int()
+        || (mat1.tensor()?.device().is_cpu()
+            && matches!(storage, candle_core::DType::F32 | candle_core::DType::F64));
     let mut acc: Option<Tensor> = None;
-    if !alpha_zero {
+    if !(alpha_zero && skips) {
         let mat2_inner = mat2.tensor()?;
         let product = gemm_in(mat1.tensor()?, mat2_inner, acc_dtype)
             .map_err(|e| candle_err(OP, e))?;
@@ -11452,7 +11458,10 @@ fn eye_factory(
         }
         Flat::Int(values)
     };
-    let tensor = write_flat(OP, flat, vec![n, m], &device, dtype)?;
+    // Narrowed on the host: Metal has no float64 to receive the values in (#732).
+    let tensor = write_flat(OP, flat, vec![n, m], &Device::Cpu, dtype)?
+        .to_device(&device)
+        .map_err(|e| candle_err(OP, e))?;
     finish(py, tensor, dtype)
 }
 
@@ -11883,7 +11892,7 @@ pub(crate) fn rms_norm_into(x: &[f32], w: &[f32], eps: f64, power: bool, roots: 
     // is not `f32::sqrt` in the last bit.
     if power {
         for (inverse, &v) in inverses.iter_mut().zip(shifted.iter()) {
-            *inverse = (v as f64).powf(-0.5) as f32;
+            *inverse = v.sqrt().recip();  // as `half_power_on_host` takes `x ** -0.5`
         }
     } else {
         Sqrt::f32_vec(shifted, inverses);
@@ -12425,7 +12434,7 @@ pub(crate) fn view_only_fast(
 /// returns NaN for every negative base -- `torch.pow(t, 2)` on a tensor with
 /// negative entries is the RMSNorm path, so that would be wrong on the first
 /// real model. `powf` (used for the float scalar case) does go through the
-/// real `f64::powf` and is fine; the general case is computed here.
+/// real `f64::powf`, which is right but for the exponents 0.5 and -0.5 (#732); the general case is computed here.
 ///
 /// The dtype rule is torch's "wrapped number" promotion, measured: an integer
 /// tensor with an integer exponent stays integral (`pow(int64, 2) -> int64`),
@@ -12650,6 +12659,20 @@ impl PowSide {
     }
 }
 
+/// The CPU half of `x ** 0.5` and, `turned`, of `x ** -0.5`.
+fn half_power_on_host(x: &Tensor, turned: bool, storage: candle_core::DType) -> candle_core::Result<Tensor> {
+    let flat = x.flatten_all()?;
+    let root = if storage == candle_core::DType::F64 {
+        let v: Vec<f64> = flat.to_vec1::<f64>()?.into_iter().map(f64::sqrt).collect();
+        Tensor::from_vec(v, x.shape(), &Device::Cpu)?
+    } else {
+        let v: Vec<f32> = flat.to_dtype(candle_core::DType::F32)?.to_vec1::<f32>()?.into_iter().map(f32::sqrt).collect();
+        // The reciprocal is taken of the root as the type holds it.
+        Tensor::from_vec(v, x.shape(), &Device::Cpu)?.to_dtype(storage)?
+    };
+    if turned { root.recip() } else { Ok(root) }
+}
+
 fn pow_tensor_scalar(
     py: Python<'_>,
     args: &Bound<'_, PyTuple>,
@@ -12687,6 +12710,31 @@ fn pow_tensor_scalar(
     // doc comment for why that is exactness rather than tolerance.
     if let Some(t) = pow_square_fast_path(OP, base.tensor()?, exponent, tag)? {
         return finish(py, t, tag);
+    }
+    // `x ** 0` is 1 whatever `x` is, NaN too, on every device.
+    if exponent.as_f64() == 0.0 && tag.is_floating_point() {
+        let ones = base
+            .tensor()?
+            .zeros_like()
+            .and_then(|t| t.to_dtype(PyDtype::new(tag).storage(OP).map_err(|e| candle_core::Error::Msg(e.to_string()))?))
+            .and_then(|t| t.ones_like())
+            .map_err(|e| candle_err(OP, e))?;
+        return finish(py, ones, tag);
+    }
+    // 0.5 and -0.5 are a square root upstream, in every float type but float16 on the CPU:
+    // -0.0 stays -0.0, -inf is NaN, and the reciprocal is a second rounding (#732). The
+    // root is the nearest number, which `aten.sqrt` is not on Apple's CPUs. They compute
+    // on a device too.
+    if exponent.as_f64().abs() == 0.5 && base.tag() == tag && tag.is_floating_point() {
+        let (x, storage, turned) = (base.tensor()?, PyDtype::new(tag).storage(OP)?, exponent.as_f64() < 0.0);
+        if !x.device().is_cpu() {
+            let root = x.sqrt().and_then(|t| if turned { t.recip() } else { Ok(t) }).map_err(|e| candle_err(OP, e))?;
+            return finish(py, root, tag);
+        }
+        if tag != TorchDType::Float16 {
+            let out = half_power_on_host(x, turned, storage).map_err(|e| candle_err(OP, e))?;
+            return finish(py, out, tag);
+        }
     }
     // `side_from_scalar` narrows a float exponent into `tag` before the `f64`
     // `powf` call, on the theory (its own doc comment) that upstream narrows
@@ -20405,7 +20453,7 @@ fn norm_pow_walk(
 /// * **`dtype=` promotes before reducing**, and only *widening* is allowed
 ///   (`refuse_narrowing_dtype` below).
 ///
-/// **The empty-reduction split** (`ord=2` gives `0.0`, `ord=±inf` raises) is
+/// **The empty-reduction split** (`ord=2` gives `0.0`, `ord=inf` and a negative one raise) is
 /// the one behaviour this op adds that the shared walk does not have on its
 /// own -- `norm.ScalarOpt_dim` was never measured against an empty tensor
 /// and is left as found, so the check lives here. Upstream's message has two
@@ -20471,11 +20519,11 @@ fn linalg_vector_norm_default(
     refuse_duplicate_dims(&dims)?;
     let dims_set: Vec<bool> = (0..rank).map(|d| dims.contains(&d)).collect();
 
-    // The identity-less arms: `±inf` has no additive identity, so an empty
-    // reduction is refused rather than silently answering 0 the way the
-    // summing/counting arms do.
-    if p == f64::INFINITY || p == f64::NEG_INFINITY {
-        let ord_name = if p == f64::INFINITY { "inf" } else { "-inf" };
+    // The identity-less arms: `inf` and every negative order, so an empty
+    // reduction is refused rather than silently answering the way the
+    // summing/counting arms do (measured at -1 and -0.5: #732).
+    if p == f64::INFINITY || p < 0.0 {
+        let ord_name = p.to_string();
         if full_reduce {
             if t.elem_count() == 0 {
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
@@ -26228,8 +26276,9 @@ fn floor_divide_impl(
                 if d == 0 {
                     return Err(pyo3::exceptions::PyRuntimeError::new_err("ZeroDivisionError"));
                 }
-                let q = x / d;
-                let r = x % d;
+                // The smallest int64 by -1 wraps to itself, as upstream (#732).
+                let q = x.wrapping_div(d);
+                let r = x.wrapping_rem(d);
                 out.push(if r != 0 && (r < 0) != (d < 0) { q - 1 } else { q });
             }
             Flat::Int(out)
@@ -30404,11 +30453,13 @@ fn softmax_on_device(
     // (docs/devices/MPSATTN.md §4), across every float dtype.
     //
     //   * rank 0 -- `max: dimension index 0 out of range for shape []`.
-    //     A single element is the whole distribution, so the answer is `1`.
+    //     A single element is the whole distribution, so the answer is `1`,
+    //     and NaN for NaN and for either infinity (#732): `exp(x - x)`.
     //   * zero elements -- `empty tensor for reduce`. Upstream answers the
     //     empty tensor back, so the input is what is returned.
     if input.rank() == 0 {
-        return host_const(1f64, &[storage], input.device());
+        let x = input.fast_to(opmath_in(storage))?;
+        return x.sub(&x)?.exp()?.fast_to(storage);
     }
     if input.elem_count() == 0 {
         return input.fast_to(storage);
