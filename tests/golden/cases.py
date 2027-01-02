@@ -11581,6 +11581,36 @@ def _sdpa_block_cases(torch_module, c_module, torch_call) -> list[Case]:
                     note=note,
                 )
             )
+
+    # A row whose mask hides every key (issue #729): zeros and a logsumexp of
+    # zero, one row against the keys, a few, and a prompt's many, on each path. The
+    # reduced types are in tests/ops/test_masked_rows.py: their logsumexp differs
+    # from upstream's by 2e-5 in the rows that do see keys.
+    for dtype_name in ("float32", "float64"):
+        for q_len, kv_len in [(1, 9), (3, 9), (100, 110)]:
+            mask_flat = [0.0] * (q_len * kv_len)
+            mask_flat[:kv_len] = [float("-inf")] * kv_len
+            (q_t, q_c), (k_t, k_c), (v_t, v_c), (m_t, m_c) = (
+                pair_from_flat(torch_module, c_module, flat, shape, dtype_name)
+                for flat, shape in [
+                    (_deterministic(q_len * e, 35), (1, 1, q_len, e)),
+                    (_deterministic(kv_len * e, 36), (1, 1, kv_len, e)),
+                    (_deterministic(kv_len * e, 37), (1, 1, kv_len, e)),
+                    (mask_flat, (1, 1, q_len, kv_len)),
+                ]
+            )
+            run_c = lambda q=q_c, k=k_c, v=v_c, m=m_c: c_module._aten_dispatch(op, q, k, v, 0.0, False, attn_mask=m)
+            for path, run in [("default", run_c), ("reference", with_reference(run_c))]:
+                cases.append(
+                    Case(
+                        name=f"sdpa_flash_cpu(dtype={dtype_name}, q_len={q_len}, kv_len={kv_len}) [no key for the first row, {path}]",
+                        op=op,
+                        run_torch=lambda q=q_t, k=k_t, v=v_t, m=m_t: torch_call(q, k, v, 0.0, False, attn_mask=m),
+                        run_c=run,
+                        value_check=_sdpa_pair_check,
+                        note="a row that sees no key answers zeros",
+                    )
+                )
     return cases
 
 
