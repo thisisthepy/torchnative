@@ -12715,6 +12715,16 @@ fn pow_tensor_scalar(
     if let Some(t) = pow_square_fast_path(OP, base.tensor()?, exponent, tag)? {
         return finish(py, t, tag);
     }
+    // `x ** 0` is 1 whatever `x` is, NaN too, on every device.
+    if exponent.as_f64() == 0.0 && tag.is_floating_point() {
+        let ones = base
+            .tensor()?
+            .zeros_like()
+            .and_then(|t| t.to_dtype(PyDtype::new(tag).storage(OP).map_err(|e| candle_core::Error::Msg(e.to_string()))?))
+            .and_then(|t| t.ones_like())
+            .map_err(|e| candle_err(OP, e))?;
+        return finish(py, ones, tag);
+    }
     // 0.5 and -0.5 are `sqrt` and `rsqrt` upstream, bit for bit, in every float
     // type but float16 on the CPU: -0.0 stays -0.0, -inf is NaN, and the
     // reciprocal is rounded twice, where the `powf` below was one unit off in
