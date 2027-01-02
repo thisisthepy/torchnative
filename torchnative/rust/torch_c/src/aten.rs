@@ -29714,9 +29714,17 @@ fn index_add_on_device(
         let extent = if dims.is_empty() { 1 } else { dims[dim] } as i64;
         let ends = index_extremes(op, &[&picks])?;
         if ends[0] < 0 || ends[1] >= extent {
-            // the first one in the index's order is named, which takes the index
-            let all = picks.to_vec1::<i64>().map_err(e)?;
-            let bad = all.into_iter().find(|v| *v < 0 || *v >= extent).unwrap_or(ends[0]);
+            // The first one in the index's order is named. Its place is found on
+            // the device, so that single numbers are read and not the index.
+            let count = picks.elem_count() as i64;
+            let places = Tensor::arange(0i64, count, picks.device())
+                .and_then(|at| {
+                    let outside = (picks.lt(0i64)?.to_dtype(DType::U8)? + picks.ge(extent)?.to_dtype(DType::U8)?)?;
+                    outside.where_cond(&at, &at.affine(0.0, count as f64)?)
+                })
+                .map_err(e)?;
+            let first = index_extremes(op, &[&places])?[0] as usize;
+            let bad = index_validation_readback(op, &picks.narrow(0, first, 1).map_err(e)?)?[0];
             return Err(index_add_out_of_range(bad, dims.len(), dim, extent));
         }
     }
