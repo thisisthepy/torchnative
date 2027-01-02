@@ -35355,7 +35355,7 @@ fn scatter_value(
     }
 
     if !input.tensor()?.device().is_cpu() {
-        let x = input.tensor()?;
+        let (x, at) = (input.tensor()?, index.tensor()?);
         let storage = x.dtype();
         // A mask takes whether the value is zero, an integer type its bits.
         let one = match (tag, value) {
@@ -35364,7 +35364,7 @@ fn scatter_value(
             (_, v) => host_const(v.as_i64(), &[storage], x.device()),
         };
         let out = one
-            .and_then(|one| Ok((one.broadcast_as(&idx_dims[..])?, x.reshape(&self_dims[..])?, index.tensor()?.reshape(&idx_dims[..])?)))
+            .and_then(|one| Ok((one.broadcast_as(&idx_dims[..])?, x.reshape(&self_dims[..])?, at.reshape(&idx_dims[..])?)))
             .map_err(|e| candle_err(op, e))
             .and_then(|(one, x, index)| scatter_on_device(op, &x, dim, &index, &one))?;
         let out = if rank == 0 { out.reshape(()).map_err(|e| candle_err(op, e))? } else { out };
@@ -35827,9 +35827,8 @@ fn prod(
     // On the device by halves (#730): `n` factors become `n / 2` products and the odd one
     // out, so a float product is rounded in another order than the CPU's. Integers
     // multiply in `int64`, whose low bits are those of the narrower type.
-    let out = (|| {
-        let x = input.tensor()?;
-        let storage = PyDtype::new(out_tag).storage(op).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+    let (x, storage) = (input.tensor()?, PyDtype::new(out_tag).storage(op)?);
+    let out = (|| -> candle_core::Result<Tensor> {
         let acc = if out_tag.is_floating_point() { storage } else { candle_core::DType::I64 };
         // To the output type first, then to the one that multiplies.
         let x = x.to_dtype(storage)?.to_dtype(acc)?;
