@@ -49,9 +49,11 @@ def text_of(words: Words, token: int) -> str: ...
 def main() -> None:
     words = open_words(extern.data("model.tokenizer.json"))
     talk = open_conversation(extern.data("model.tnplan"), extern.data("model.tnweights"), 1024)
+    question = encode(words, sys.argv[1], False)                # what a user writes is text, whatever it looks like
+    after = encode(words, "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", True)
     tokens = encode(words, "<|im_start|>user\n", True)
-    tokens += encode(words, sys.argv[1], False)                 # what a user writes is text, whatever it looks like
-    tokens += encode(words, "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", True)
+    tokens += question
+    tokens += after
     end = token_of(words, "<|im_end|>")
     for _ in range(1024 - len(tokens)):
         token = next_token(talk, tokens)
