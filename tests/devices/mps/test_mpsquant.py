@@ -21,6 +21,8 @@ vendored tree and asserts `hasattr(torch._C, "_aten_implemented")`:
 * *placement*: the weight reports `device(type='mps')`, and
   `_C._metal_counters()` shows at least one compute encoder opened during
   the forward itself.
+* *a slice*: rows cut out of a larger tensor, from one row on, give the rows of
+  the whole product (issue #709).
 * *refusal*: a weight on one device and an activation on the other raise a
   `RuntimeError` that names `_quantized_linear` and both devices, never a
   `PanicException`.
@@ -101,6 +103,7 @@ if req["case"] == "move":
     out["encoders"] = torch._C._metal_counters()["compute_encoders"] - c0
     out["out_device"] = str(got.device)
     out["exact"] = f32(got.cpu()) == f32(want)
+    out["slices"] = [f32(model(xm[a:b]).cpu()) == f32(want[a:b]) for a, b in ((0, 2), (1, 3), (1, 2), (2, 3))]
     model.to("cpu")
     out["device_back"] = str(layer.qweight.device)
     out["blob_back"] = bytes(torch._C._quantized_blob(layer.qweight)) == blob
@@ -148,6 +151,7 @@ def _check_move(fmt):
     assert out["out_device"] == "mps:0", out
     assert out["encoders"] >= 1, "%s: the mps forward opened no compute encoder: %s" % (fmt, out)
     assert out["exact"], "%s: the mps forward is not bit-identical to dense linear" % fmt
+    assert all(out["slices"]), "%s: a slice of the input is not read from where it begins: %s" % (fmt, out["slices"])
     assert out["device_back"] == "cpu", out
     assert out["blob_back"], "%s: the blocks changed on the way back to cpu" % fmt
     assert out["exact_back"], "%s: the cpu forward after the round trip is not exact" % fmt

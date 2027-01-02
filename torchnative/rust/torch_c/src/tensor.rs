@@ -2074,6 +2074,10 @@ fn write_on_device(
     };
 
     if split == 0 {
+        #[cfg(target_vendor = "apple")]
+        if crate::fused_metal::write_small(&dest, &src).map_err(|e| candle_err(op, e))? {
+            return Ok(());
+        }
         return dest.slice_set(&src, 0, 0).map_err(|e| candle_err(op, e));
     }
     // The odometer over the leading `split` axes. `src` is contiguous with

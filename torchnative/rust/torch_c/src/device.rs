@@ -1975,11 +1975,7 @@ pub(crate) fn shim_metal_synchronize() -> PyResult<()> {
     #[cfg(target_vendor = "apple")]
     {
         let m = mps_memory_device("_shim_metal_synchronize")?;
-        m.wait_until_completed().map_err(|e| {
-            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "torch._C shim: _shim_metal_synchronize: the Metal queue did not drain ({e})"
-            ))
-        })
+        m.wait_until_completed().map_err(|e| crate::err::candle_err("_shim_metal_synchronize: the Metal queue did not drain", e))
     }
     #[cfg(not(target_vendor = "apple"))]
     {
