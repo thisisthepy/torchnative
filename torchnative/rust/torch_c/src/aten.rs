@@ -10895,12 +10895,27 @@ fn sdpa_flash_cpu(
         // docs/numerics/SEQLEN.md §7. The two agree bit for bit on every input this line
         // can produce -- §7.2 has the argument, and it is an argument rather
         // than a tolerance.
-        let row_max = amax_keepdim_anywhere(&scores, 3).map_err(|e| candle_err(OP, e))?;
+        //
+        // A row whose mask hides every key has the maximum `-inf`, and `-inf -
+        // -inf` is NaN; upstream answers zeros and a logsumexp of zero (issue
+        // #729). Against the lowest finite number instead, every weight of such
+        // a row is 0, and so is their sum, which is 1 at least for another row.
+        let lowest = if acc == candle_core::DType::F64 { f64::MIN } else { f32::MIN as f64 };
+        let filled = |t: &Tensor, v: f64| host_full(v, &[acc], t.shape(), t.device());
+        let row_max = amax_keepdim_anywhere(&scores, 3)
+            .and_then(|m| m.maximum(&filled(&m, lowest)?))
+            .map_err(|e| candle_err(OP, e))?;
         let weights = scores
             .broadcast_sub(&row_max)
             .and_then(|s| s.exp())
             .map_err(|e| candle_err(OP, e))?;
-        let row_sum = weights.sum_keepdim(3).map_err(|e| candle_err(OP, e))?;
+        let (row_sum, no_key) = weights
+            .sum_keepdim(3)
+            .and_then(|sum| {
+                let no_key = sum.eq(&sum.zeros_like()?)?;
+                Ok((no_key.where_cond(&filled(&sum, 1.0)?, &sum)?, no_key))
+            })
+            .map_err(|e| candle_err(OP, e))?;
         let out = weights
             .broadcast_div(&row_sum)
             .and_then(|p| p.contiguous())
@@ -10913,6 +10928,7 @@ fn sdpa_flash_cpu(
         let logsumexp = row_sum
             .log()
             .and_then(|l| l.broadcast_add(&row_max))
+            .and_then(|l| no_key.where_cond(&l.zeros_like()?, &l))
             .and_then(|l| l.squeeze(3))
             .map_err(|e| candle_err(OP, e))?;
         (out, logsumexp)

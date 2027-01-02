@@ -83,9 +83,9 @@ Stated so a test can pin it (`tests/ops/test_sdpa_decode.py`):
   and grouped-query heads equal the same call with the cache repeated (tested);
 * the row split decides which thread computes a row, never how, so **the thread count cannot
   move a bit** (subprocesses at 1 thread, the default, and a forced split of every call);
-* a fully masked row answers NaN in the output and the logsumexp, exactly as the general path
-  does (`exp(-inf - -inf)`), because that row is what a causal mask plus padding produces and
-  `_softmax`'s documented answer is NaN;
+* a fully masked row answers zeros and a logsumexp of zero, as the general path and upstream
+  2.13 do: a causal mask plus padding on the left produces that row, and until issue #729 its
+  NaN (`exp(-inf - -inf)`) spread to the whole padded sequence;
 * keys past the last column whose additive mask is not `-inf` in some row are **not read**
   (issue #505). A static cache masks its unfilled tail, so a decode step against a 144-key
   cache holding 70 tokens reads 70 keys. Each skipped key would add `exp(-inf) = 0` to the sum
