@@ -887,14 +887,15 @@ pub const MPS_READBACK_BUT_ALLOWED: [&str; 3] = [
 /// computed in a separate subprocess -- so a note that drifts away from what
 /// the build does turns the gate red rather than misdirecting a user.
 ///
-/// It covers the ten names the deepened derivation added
-/// (docs/devices/matrix.md §7.16) and no others. The other entries
+/// It covers four of the ten names the deepened derivation added
+/// (docs/devices/matrix.md §7.16; the others compute on the device since) and
+/// no others. The other entries
 /// predate the note mechanism and carry the generic wording; extending the
 /// table is a measurement each time, which is why it was not done in bulk.
 ///
 /// The second field is deliberately *not* "and the float column works on
-/// mps". For all ten it does not: `read_flat` widens to `f64` and Metal has
-/// no double, so `sort` on `float32`/`mps` raises from inside candle. Writing
+/// mps". It does not: `read_flat` widens to `f64` and Metal has no double, so
+/// without the refusal `norm` on `float32`/`mps` raises from inside candle. Writing
 /// the comforting sentence would have been the §7.9 `clamp` mistake in prose.
 pub const MPS_HOST_READBACK_NOTES: [(&str, &str); 4] = [
     ("aten.floor_divide.Scalar", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
