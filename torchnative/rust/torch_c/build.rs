@@ -41,6 +41,8 @@ fn main() {
     // `torch_c_no_accelerate` leaves Accelerate out (`Cargo.toml`), and
     // `quant.rs` calls it only where it is linked.
     println!("cargo::rustc-check-cfg=cfg(torch_c_cuda)");
+    // Set by `torchnative/rust/native`, which compiles some of these files without Python (issue #710).
+    println!("cargo::rustc-check-cfg=cfg(tn_native)");
     println!("cargo::rustc-check-cfg=cfg(torch_c_no_accelerate)");
 
     // The compute capability the CUDA kernels were compiled for, read at *this*

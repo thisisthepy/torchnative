@@ -53,6 +53,7 @@ mod libcxx_sort;
 mod libstdcxx_sort;
 mod msvc_sort;
 mod packed;
+mod product;
 mod quant;
 mod reduced;
 mod rng;

@@ -523,6 +523,13 @@ fi
 if [ "${TORCHNATIVE_GATE_NO_CRATE_TESTS:-}" != 1 ]; then
     cargo test --offline --quiet --manifest-path "$repo_root/torchnative/rust/plan/Cargo.toml" || exit $?
 fi
+# The CPU kernels without Python (#710), for `export/test_native_kernels.py`, which is in this shard too. From its own
+# folder, so that it does not take `torch_c`'s link arguments.
+if [ "${TORCHNATIVE_GATE_NO_CRATE_TESTS:-}" != 1 ]; then
+    (cd "$repo_root/torchnative/rust/native" && cargo build --release --quiet --locked) || exit $?
+    TORCHNATIVE_NATIVE_KERNELS=${CARGO_TARGET_DIR:-$repo_root/torchnative/rust/native/target}/release/tn-kernels
+    export TORCHNATIVE_NATIVE_KERNELS
+fi
 gate_phase "crate unit tests"
 
 # Every `test_*.py` under `tests/` (function subfolders: ops/, bindings/, devices/...),

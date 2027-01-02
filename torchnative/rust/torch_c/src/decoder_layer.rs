@@ -6,9 +6,9 @@
 //! with its own Python result object.
 //!
 //! **No arithmetic of its own.** Every step is the function the separate call
-//! runs (`aten::rms_norm_rows`, `quant::multiply`, `aten::rope_rows`,
+//! runs (`aten::rms_norm_rows`, `product::multiply`, `aten::rope_rows`,
 //! `aten::kv_append_f32`, `sdpa_decode::try_attend`, `aten::residual_sum`,
-//! `aten::silu_mul`; `quant::multiply_group` gives `multiply`'s bits for several
+//! `aten::silu_mul`; `product::multiply_group` gives `multiply`'s bits for several
 //! weights over one input), on the same operands in the recorded order, so the layer
 //! equals the separate calls bit for bit;
 //! `tests/export/test_decoder_layer.py` holds it to that.
@@ -151,7 +151,7 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
     let err = |e| crate::err::candle_err(OP, e);
 
     let _hot = crate::host_rows::Hot::begin();
-    if b * l == 1 && weights.iter().all(|w| crate::quant::row_goes_in_group(w)) {
+    if b * l == 1 && weights.iter().all(|w| crate::product::row_goes_in_group(w)) {
         let layer = Layer {
             a,
             x,
@@ -178,7 +178,7 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
     };
     laps.lap("layer: norm 1");
     // `view(b, l, heads, d).transpose(1, 2)` of a projection, without a copy.
-    let projected = crate::quant::multiply_group(&weights[..3], &normed).map_err(err)?;
+    let projected = crate::product::multiply_group(&weights[..3], &normed).map_err(err)?;
     let heads = |k: usize, heads: usize, bias: &Option<Tensor>, norm: &Option<Tensor>| {
         let split = match bias {
             Some(bias) => projected[k].broadcast_add(bias)?,
@@ -226,7 +226,7 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
         .and_then(|(out, _)| out.transpose(1, 2)?.contiguous()?.reshape((b, l, wide)))
         .map_err(err)?;
     laps.lap("layer: attention");
-    let attended = crate::quant::multiply(weights[3], &attended).map_err(err)?;
+    let attended = crate::product::multiply(weights[3], &attended).map_err(err)?;
     laps.lap("layer: o");
     let Some(mid) = crate::aten::residual_sum(x, &attended).map_err(err)? else {
         return Err(broken("the first residual declined"));
@@ -235,11 +235,11 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
         return Err(broken("the second norm declined"));
     };
     laps.lap("layer: sum 1, norm 2");
-    let gate_up = crate::quant::multiply_group(&weights[4..6], &normed).map_err(err)?;
+    let gate_up = crate::product::multiply_group(&weights[4..6], &normed).map_err(err)?;
     laps.lap("layer: gate up");
     let gated = crate::aten::silu_mul(&gate_up[0], &gate_up[1]).map_err(err)?;
     laps.lap("layer: silu mul");
-    let down = crate::quant::multiply(weights[6], &gated).map_err(err)?;
+    let down = crate::product::multiply(weights[6], &gated).map_err(err)?;
     laps.lap("layer: down");
     let Some(out) = crate::aten::residual_sum(&mid, &down).map_err(err)? else {
         return Err(broken("the second residual declined"));
