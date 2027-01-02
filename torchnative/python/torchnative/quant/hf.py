@@ -57,7 +57,8 @@ import re
 import torch
 
 from . import (
-    _HANDLES, _LAYERS, FORMATS, QuantizedEmbedding, QuantizedLinear, _quantized_embedding_op, _quantized_linear_srq_op,
+    FORMATS, QuantizedEmbedding, QuantizedLinear, _copy_by_handle, _quantized_embedding_op, _quantized_linear_srq_op,
+    _take_handle,
 )
 
 # transformers is imported at module scope on purpose. `torchnative.quant`
@@ -731,12 +732,12 @@ def _gemma_quantizer(base):
     class PackedEmbedding(gemma_quant.QuantizedEmbedding):
         weight = property(_PackedTable)
         qweight = None  # the table, if it stays in its file
+        __setstate__ = _copy_by_handle
 
         def map(self, path, offset):
             """Leave the table in its file, where a token reads one row."""
             self.qweight = torch._C._PackedIntegers(path, offset, tuple(self.weight.shape), self.num_bits)
-            self._handle = next(_HANDLES)
-            _LAYERS[self._handle] = self
+            _take_handle(self)
             del self._parameters["embedding_quantized"]
 
         def rows(self, ids):
