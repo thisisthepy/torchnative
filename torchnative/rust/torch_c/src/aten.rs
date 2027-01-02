@@ -13334,6 +13334,8 @@ fn embedding_default(
             }
         })
         .map_err(|e| candle_err(OP, e))?;
+    #[cfg(target_vendor = "apple")]
+    let flat = crate::index_metal::checked_ids(&flat, weight.tensor()?.dims()[0]).map_err(|e| candle_err(OP, e))?;
     let tensor = weight
         .tensor()?
         .index_select(&flat, 0)
@@ -33965,6 +33967,8 @@ fn index_select_default(
             dim,
         )
     };
+    #[cfg(target_vendor = "apple")]
+    let index_i64 = crate::index_metal::checked_ids(&index_i64, source.dims()[select_dim]).map_err(|e| candle_err(OP, e))?;
     let selected = source
         .index_select(&index_i64, select_dim)
         .map_err(|e| candle_err(OP, e))?;
@@ -39819,6 +39823,37 @@ fn index_copy_common(
             .reshape(source_view_dims.clone())
             .and_then(|t| t.contiguous())
             .map_err(|e| candle_err(OP, e))?;
+        #[cfg(target_vendor = "apple")]
+        if device.is_metal() && index.tensor()?.device().is_metal() && src.device().is_metal() {
+            use crate::storage::storage_identity;
+            let (ids, mut src) = (index.tensor()?.reshape(count).map_err(|e| candle_err(OP, e))?, src);
+            let mut ids = ids.contiguous().map_err(|e| candle_err(OP, e))?;
+            // In place where the kernel can write there (issue #712): a key cache takes each token
+            // this way, and a copy of it and back is most of a step.
+            let here = in_place
+                && rank != 0
+                && borrowed.tensor()?.is_contiguous() // else `base` is a copy
+                && !matches!(crate::storage::write_is_barred(&base), Some(None)); // `write_back` refuses it in words
+            let to = if here { base } else { base.copy().map_err(|e| candle_err(OP, e))? };
+            for t in [&mut src, &mut ids] {
+                if storage_identity(t) == storage_identity(&to) {
+                    *t = t.copy().map_err(|e| candle_err(OP, e))?;
+                }
+            }
+            crate::index_metal::index_copy(&to, dim, &ids, &src).map_err(|e| candle_err(OP, e))?;
+            if here {
+                drop(borrowed);
+                return Ok(receiver.into_any().unbind());
+            }
+            drop(borrowed);
+            let out = to.reshape(dims.clone()).map_err(|e| candle_err(OP, e))?;
+            if !in_place {
+                return finish(py, out, tag);
+            }
+            let replacement = if tag == TorchDType::Bool { PyTensorBase::boolean(out)? } else { PyTensorBase::new(out)? };
+            write_back(OP, &receiver, replacement)?;
+            return Ok(receiver.into_any().unbind());
+        }
         // The index, broadcast across the source's shape so that every element
         // of the source carries the index of the slice it belongs to.
         let mut broadcast_shape = vec![1usize; source_view_dims.len()];
@@ -39830,22 +39865,6 @@ fn index_copy_common(
             .and_then(|t| t.broadcast_as(source_view_dims.clone()))
             .and_then(|t| t.contiguous())
             .map_err(|e| candle_err(OP, e))?;
-        // In place where the kernel can write there (issue #712): `scatter` copies the whole
-        // receiver, and `write_back` copies it once more, for each token that a key cache takes.
-        if in_place
-            && device.is_metal()
-            && rank != 0
-            && tag != TorchDType::Bool
-            && borrowed.tensor()?.is_contiguous() // else `base` is a copy
-            && [&src, &ids].into_iter().all(|t| crate::storage::storage_identity(t) != crate::storage::storage_identity(&base))
-        {
-            let barrier = crate::storage::write_is_barred(&base);
-            if !matches!(barrier, Some(None)) { // else `write_back` refuses it in words
-                base.scatter_set(&ids, &src, dim).map_err(|e| candle_err(OP, e))?;
-                drop(borrowed);
-                return Ok(receiver.into_any().unbind());
-            }
-        }
         base.scatter(&ids, &src, dim).map_err(|e| {
             // candle reports the out-of-range index it saw; upstream reports it
             // signed, with the axis and the extent.
