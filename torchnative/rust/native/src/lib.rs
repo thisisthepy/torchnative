@@ -24,6 +24,7 @@ mod sdpa_decode;
 #[path = "../../torch_c/src/skinny_gemm.rs"]
 mod skinny_gemm;
 
+pub mod c;
 pub mod run;
 
 use std::borrow::Cow;

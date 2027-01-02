@@ -4,6 +4,7 @@
 `TORCHNATIVE_NATIVE_KERNELS` names the program, as in `test_native_kernels.py`.
 """
 
+import ctypes
 import os
 import pathlib
 import subprocess
@@ -97,6 +98,76 @@ def test_q8_0_with_a_tied_head():
 @_needs_program
 def test_q4_0_with_a_quantised_head():
     _compare(False, "q4_0")
+
+
+class _Talk:
+    """The functions of `src/c.rs` as a caller without Rust sees them."""
+
+    def __init__(self, files, room):
+        name = {"darwin": "libtn_native.dylib", "win32": "tn_native.dll"}.get(sys.platform, "libtn_native.so")
+        self.library = ctypes.CDLL(str(pathlib.Path(PROGRAM).with_name(name)))
+        for function in ("tn_native_length", "tn_native_most"):
+            getattr(self.library, function).restype = ctypes.c_int64
+        self.pointer = ctypes.c_void_p()
+        given = [x for path in files for x in (str(path).encode(), ctypes.c_int64(len(str(path).encode())))]
+        self._check(self.library.tn_native_open(*given, ctypes.c_int64(room), ctypes.byref(self.pointer)))
+
+    def _check(self, status):
+        if status != 0:
+            which, message = ctypes.c_char_p(), ctypes.c_char_p()
+            assert self.library.tn_native_last_error(ctypes.byref(which), ctypes.byref(message)) == 0
+            assert which.value == b"ValueError"
+            raise ValueError(message.value.decode())
+
+    def next(self, tokens):
+        out = ctypes.c_int64(-1)
+        given = (ctypes.c_int64 * len(tokens))(*tokens)
+        self._check(self.library.tn_native_next(self.pointer, given, ctypes.c_int64(len(tokens)), ctypes.byref(out)))
+        return out.value
+
+    def count(self, name):
+        return getattr(self.library, f"tn_native_{name}")(self.pointer)
+
+    def close(self):
+        self.library.tn_native_close(self.pointer)
+
+
+@_needs_program
+def test_the_c_functions():
+    """The tokens of Python through the library that a TypedPython program links; its errors by their text."""
+    model = _qwen(True)
+    quantize_(model, "q8_0", predicate=lambda path, _: "lm_head" not in path)
+    prompt = [(7 * i + 13) % 96 for i in range(10)]
+    said, _ = _python(model, 96, [prompt])
+    with _place(model) as (files, graphs):
+        _start(model, graphs)
+        kept = max(graphs.rglob("*.bin"), key=lambda p: p.stat().st_size)
+        both = files / "m.tnplan", files / "é.w"
+        plan.write_plan(kept, both[0])
+        weights.write_weights(model, weights.requirements(plan.describe(plan.read_kept(kept))), both[1])
+        talk, other = _Talk(both, 96), _Talk(both, 96)
+        assert talk.count("length") == 0 and talk.count("most") >= len(prompt)
+        tokens, got = prompt, []
+        for _ in range(STEPS):
+            tokens = [talk.next(tokens)]
+            got += tokens
+        assert got == said and talk.count("length") == len(prompt) + STEPS - 1
+        assert other.next(prompt) == said[0] and other.count("length") == len(prompt)      # a conversation of its own
+        for wrong, why in (([], "0 tokens after"), ([1] * 97, "do not fit into a cache of 96"), ([96], "token 96 is not in a table")):
+            try:
+                other.next(wrong)
+                raise AssertionError(f"{len(wrong)} tokens were taken")
+            except ValueError as e:
+                assert why in str(e), e
+        talk.close()
+        other.close()
+        for files_, room, why in (((files / "no", both[1]), 96, "there is no file"), (both, 0, "a cache with room for 0 tokens"),
+                                  ((both[1], both[0]), 96, "")):
+            try:
+                _Talk(files_, room)
+                raise AssertionError("it was opened")
+            except ValueError as e:
+                assert why in str(e), e
 
 
 if __name__ == "__main__":

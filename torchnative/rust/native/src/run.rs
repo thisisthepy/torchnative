@@ -92,7 +92,7 @@ fn multiply(x: &Tensor, y: &Tensor) -> Result<Tensor> {
 enum Op {
     Embedding, Unsqueeze, ToCopy, Mul, MulScalar, Cat, Cos, Sin, Neg, Rsqrt, Silu, PowScalar, MeanDim, AddScalar, Add,
     AddScalarInplace, Slice, Transpose, View, Reshape, Contiguous, Arange, IndexCopyInplace, Attention, Matmul, T,
-    ScalarTensor, WhereScalarTensor, QuantizedLinear,
+    ScalarTensor, WhereScalarTensor, QuantizedLinear, Expand,
 }
 
 fn op_of(name: &str) -> Option<Op> {
@@ -126,6 +126,7 @@ fn op_of(name: &str) -> Option<Op> {
         "scalar_tensor" => Op::ScalarTensor,
         "where_scalar_tensor" => Op::WhereScalarTensor,
         "quantized_linear" => Op::QuantizedLinear,
+        "expand" => Op::Expand,
         _ => return None,
     })
 }
@@ -286,14 +287,19 @@ impl Model {
     }
 
     /// A conversation with room for `room` tokens.
-    pub fn session(&self, room: usize) -> Session<'_> {
+    pub fn session(&self, room: usize) -> Session<&Model> {
+        Session { model: self, room, length: 0, caches: HashMap::new() }
+    }
+
+    /// The same for a caller who keeps both as one value: the model lives as long as its last conversation.
+    pub fn owned_session(self: Arc<Self>, room: usize) -> Session<Arc<Model>> {
         Session { model: self, room, length: 0, caches: HashMap::new() }
     }
 }
 
 /// The cache of one sequence, and the graphs that read and write it.
-pub struct Session<'a> {
-    model: &'a Model,
+pub struct Session<M> {
+    model: M,
     room: usize,
     length: usize,
     /// Keys and values by layer.
@@ -316,7 +322,7 @@ impl Ready {
     }
 }
 
-impl Session<'_> {
+impl<M: std::ops::Deref<Target = Model>> Session<M> {
     /// How many tokens the cache holds.
     pub fn length(&self) -> usize {
         self.length
@@ -594,6 +600,16 @@ impl Run<'_> {
                 let t = self.dense(&a[0])?;
                 let sizes = self.sizes(&a[1], t.elem_count())?;
                 t.reshape(sizes)
+            }
+            Op::Expand => {
+                let t = self.dense(&a[0])?;
+                let Value::List(values) = &a[1] else { bail!("{:?} are no sizes", a[1]) };
+                let new = values.len().checked_sub(t.rank()).ok_or_else(|| Error::Msg("expand to fewer dimensions".into()))?;
+                let sizes = values.iter().enumerate().map(|(at, v)| match self.int(v)? {
+                    -1 if at >= new => Ok(t.dims()[at - new]),
+                    d => size(Some(d)),
+                }).collect::<Result<Vec<_>>>()?;
+                t.broadcast_as(sizes)
             }
             Op::Contiguous => self.dense(&a[0])?.contiguous(),
             Op::Arange => {

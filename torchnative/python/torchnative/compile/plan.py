@@ -194,6 +194,8 @@ OPS = (
        [("condition", "tensor", REQUIRED), ("self", "scalar", REQUIRED), ("other", "tensor", REQUIRED)]),
     Op(29, "quantized_linear", "torchnative.quantized_linear",
        [("x", "tensor", REQUIRED), ("weight", "tensor", REQUIRED), ("bias", "tensor?", None)]),
+    Op(30, "expand", _A + "expand.default", [_t("self"), ("size", "ints", REQUIRED), ("implicit", "bool", False)], kwonly=1,
+       effect="view:self"),
 )
 _BY_NUMBER = {op.number: op for op in OPS}
 _BY_OVERLOAD = {op.overload: op for op in OPS}
