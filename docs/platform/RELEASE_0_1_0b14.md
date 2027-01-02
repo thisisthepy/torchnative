@@ -11,7 +11,9 @@ wheels of this version were not measured.
 
 ---
 
-## 1. Keys and values in `float16` (#638)
+## 1. Features added
+
+### Keys and values in `float16` (#638)
 
 `torchnative.compile.static_cache` keeps them in `float16` on processors that multiply
 such numbers without widening them first (FEAT_FHM, asked at run time). Nothing has to
@@ -51,7 +53,7 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
   caller chose stay in `float32`.
 - Until the compiled graphs are there, a cache is in `float32`.
 
-## 2. Mixture of experts
+### Mixture of experts
 
 - **A small Mixtral and a small Qwen3-MoE generate on MPS, with the tokens of the CPU
   (#685).** `topk`, `one_hot`, `nonzero`, `where` with one argument and `index_add` compute
@@ -62,13 +64,7 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
   through two layers with the sizes of Qwen3-30B-A3B's (32 experts, random weights) it takes
   1.0 to 1.1 ms on the Mac, where it took about 18.
 
-- `torch.cat` of tensors that do not lie in order writes its result once; it copied every entry
-  three times. transformers' rotary embedding does this to the query in every layer of an
-  uncompiled prompt. Qwen3-0.6B in `q8_0` on the Mac, 4 threads, reads 64 tokens in 113 and
-  115 ms, where it took 132 and 130, and 512 tokens in 857 and 864 ms, where it took 1,038.
-  Gemma 4 E4B gains nothing that could be measured.
-
-## 3. Gemma 4's drafter (#623)
+### Gemma 4's drafter (#623)
 
 - `torchnative.compile.drafter.table_in_file(drafter, dtype)` leaves the drafter's table in
   its file and reads only the rows that are needed. After a restart E4B with its drafter
@@ -78,7 +74,15 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
 - A request that used the drafter while the background compile drafted with it could end
   with `TypeError: _only_accepted() missing 1 required positional argument: 'kwargs'` (#699).
 
-## 4. Defects fixed
+### Uncompiled prompts (#704)
+
+- `torch.cat` of tensors that do not lie in order writes its result once; it copied every entry
+  three times. transformers' rotary embedding does this to the query in every layer of an
+  uncompiled prompt. Qwen3-0.6B in `q8_0` on the Mac, 4 threads, reads 64 tokens in 113 and
+  115 ms, where it took 132 and 130, and 512 tokens in 857 and 864 ms, where it took 1,038.
+  Gemma 4 E4B gains nothing that could be measured.
+
+## 2. Defects fixed
 
 - **`x[i]` with a tensor `i` that holds one integer is a view of `x`, as in PyTorch (#692).**
   It was a copy: `x[i].zero_()` changed nothing and said nothing, and a gradient through it
@@ -88,13 +92,36 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
   axis: `RuntimeError` with the index and the size. It was `IndexError`.
 - A compile in the background no longer moves the random seed of the caller (#701).
 
-## 5. Known limits
+## 3. Known limits
 
 - On MPS a one-dimensional index or mask that lies on the CPU is refused, and so are
   `linspace` and `arange` with a float unless they name `dtype=torch.float32` (#697).
-- On CUDA the five operators of section 2 are refused by name; they have not run there.
+- On CUDA the five operators named under "Mixture of experts" are refused by name; they have not run there.
 - The limits section 6 of [`RELEASE_0_1_0b13.md`](RELEASE_0_1_0b13.md) carries still stand
   where nothing above names them.
+
+## 4. Documentation corrected
+
+- The notes of 0.1.0b13 name two defects that were found after it, #692 and #699, and what
+  to do until the update.
+- What a hot phone does with `float16` keys and values, and what it costs a short answer
+  ([`../perf/PERF_ANDROID.md`](../perf/PERF_ANDROID.md)).
+- The dry run of the wheels now builds the tree that `main` gets, which differs from
+  `develop`'s ([`PUBLISH_CI.md`](PUBLISH_CI.md), #696).
+
+## 5. Measured but not implemented
+
+- **Apple's matrix unit for prompts of 32 to 95 tokens.** The attention product alone is faster
+  there in all 168 cases measured. In a whole model no gain was shown, and the last digits of a
+  prompt's numbers would depend on how it is split, as they do from 96 tokens on. Not in this version.
+- Carried over from 0.1.0b13, not measured again for this release:
+  - **`torch.compile` through the stock path.** The structural reason is in
+    [`../graph/COMPILE.md`](../graph/COMPILE.md): PEP 523 frame evaluation is not available to a
+    Limited-API extension. The compile this version uses goes through the engine of SPEC S1.8.
+  - **Architecture coverage.** [`../architectures/ARCH100.md`](../architectures/ARCH100.md)
+    measured 215 of 297 `transformers` architectures forwarding and 82 not. That document is a
+    frozen baseline; `docs/numerics/AGREE2.md` (2026-09-12) measured 297 of 297 forwarding and
+    288 of 290 judgeable ones agreeing numerically.
 
 ## 6. Wheels
 
