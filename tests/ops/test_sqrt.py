@@ -27,7 +27,7 @@ def _nearest(x):
 
 
 def _same(a, b):
-    return torch.equal(a.isnan(), b.isnan()) and torch.equal(a.nan_to_num(7.0), b.nan_to_num(7.0))
+    return torch.equal(a.isnan(), b.isnan()) and torch.equal(a[~a.isnan()], b[~b.isnan()])
 
 
 def test_sqrt_is_the_nearest_number():
