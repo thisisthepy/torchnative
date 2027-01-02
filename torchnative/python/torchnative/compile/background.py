@@ -400,8 +400,28 @@ def _with_room(prepare, background=None, borrows=False):
                     _start(cache, layers)
             if (new := unread(input_ids, kwargs)) is not None:
                 kwargs["next_sequence_length"] = new
-        inputs = prepare(input_ids, *args, **kwargs)
+        rows = kwargs.get("next_sequence_length")
+        away = background is not None and input_ids.device != background.model.device and bool(getattr(cache, "layers", None))
+        if away and hasattr(rows, "device"):  # what a static cache counts in
+            rows = kwargs["next_sequence_length"] = int(rows)
+        counted = away and hasattr(cache, "get_query_offset") and kwargs.get("inputs_embeds") is None and all(map(is_static, cache.layers))
+        with _counted(
+            cache, rows or input_ids.shape[-1], kwargs.get("is_first_iteration", False), kwargs.get("attention_mask"),
+        ) if counted else contextlib.nullcontext():
+            inputs = prepare(input_ids, *args, **kwargs)
         masks = inputs.get("attention_mask")
+        ids = next((inputs[name] for name in ("input_ids", "inputs_embeds") if inputs.get(name) is not None), None)
+        if away and ids is not None and inputs.get("input_ids") is ids:
+            # A quantised table is read on the CPU, and would ask the GPU for the ids.
+            _known_ids(ids, input_ids[:, -ids.shape[1]:])
+        if isinstance(masks, dict) and ids is not None:
+            # With the token ids on the CPU and the model elsewhere, transformers (5.15) makes the masks on the CPU
+            # and moves the tensors of a call to the model, but not the ones inside a dict.
+            # A view as they are there: a graph is good for a mask that is one.
+            masks = inputs["attention_mask"] = {
+                kind: mask if mask is None or mask.device == ids.device else mask.to(ids.device).expand(mask.shape)
+                for kind, mask in masks.items()
+            }
         if borrows and getattr(cache, "is_compileable", False) and isinstance(masks, dict) and None in masks.values():
             rows = next((inputs[name].shape[1] for name in ("input_ids", "inputs_embeds") if inputs.get(name) is not None), 1)
             if rows > 1:
@@ -409,6 +429,66 @@ def _with_room(prepare, background=None, borrows=False):
         return inputs
 
     return prepare_inputs_for_generation
+
+
+def _known_ids(there, here):
+    import torch
+
+    if there.device != here.device:
+        torch._C._known_ids(there, here)
+
+
+@contextlib.contextmanager
+def _counted(cache, rows, first, mask):
+    """Tell transformers how many tokens `cache` holds, for the mask of the next `rows`, without asking the GPU.
+
+    A static layer counts in a tensor beside its keys. With the mask made on the CPU each step would read it
+    back. So it is read at the start of an answer and counted here from then on. Where the 2-D mask
+    does not say the same length, or `_crop` has taken tokens back, it is read again."""
+    held = None if first else getattr(cache, "torchnative_held", None)
+    whole = mask.shape[-1] if getattr(mask, "ndim", 0) == 2 else None
+    if held is None or held + rows != whole:
+        held = int(cache.get_seq_length())
+    cache.get_query_offset = lambda *_, **__: held
+    try:
+        yield
+    finally:
+        del cache.get_query_offset
+    cache.torchnative_held = held + rows
+
+
+def _steps_on_the_cpu(model, args, kwargs):
+    """The arguments of a `generate` call with the token ids on the CPU, and where they were; or the same and None.
+
+    On a GPU everything between two steps is small integer work (the mask, the stop test, the ids so far),
+    and the GPU waited for it and for the CPU's reads: 3 of 14 ms a token (#724). transformers keeps that
+    where the ids are, and moves to the model what it needs.
+
+    Only where the caller cannot notice: not with code of theirs that gets the ids or scores. Who
+    passes ids on the CPU gets this for that too. A sampled token comes from the CPU's generator; on `mps`
+    there is no `multinomial`, so that sampling with the ids there was refused before."""
+    import torch
+
+    config = kwargs.get("generation_config") or getattr(model, "generation_config", None)
+
+    def asks(name):
+        value = kwargs.get(name)
+        return value if value is not None else getattr(config, name, None)
+
+    names = ("inputs", "input_ids", "attention_mask", "position_ids", "token_type_ids")
+    ids = next((x for x in (*args[:1], kwargs.get("inputs"), kwargs.get("input_ids")) if x is not None), None)
+    if (
+        not isinstance(ids, torch.Tensor) or ids.is_floating_point() or ids.device.type == "cpu" or ids.device != model.device
+        or len(args) > 1  # a config, processors or criteria by place
+        or asks("return_dict_in_generate") or (asks("num_beams") or 1) > 1
+        or any(kwargs.get(name) for name in (
+            "logits_processor", "stopping_criteria", "prefix_allowed_tokens_fn", "custom_generate", "synced_gpus"))
+        or any(isinstance(value, torch.Tensor) for name, value in kwargs.items() if name not in names)
+        or getattr(model.config, "is_encoder_decoder", False)
+    ):
+        return args, kwargs, None
+    cpu = lambda x: x.cpu() if isinstance(x, torch.Tensor) else x  # noqa: E731
+    return tuple(map(cpu, args)), {k: cpu(v) if k in names else v for k, v in kwargs.items()}, ids.device
 
 
 def _longest_window(config):
@@ -755,7 +835,7 @@ class BackgroundCompile:
         config = self.model.config.get_text_config(decoder=True)
         cache = static_cache(config, _longest_window(config) + room,
                              torch.float16 if self._making is half_layer() else torch.float32)
-        ids = torch.zeros((1, length), dtype=torch.long)
+        ids = torch.zeros((1, length), dtype=torch.long, device=self.model.device)
         for more in (0, length - 2):
             if self._stop.is_set():
                 return
