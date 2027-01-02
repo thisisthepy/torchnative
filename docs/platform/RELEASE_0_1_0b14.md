@@ -3,8 +3,7 @@
 **Changes since 0.1.0b13: on 64-bit Arm a conversation's keys and values take half
 the memory, mixture-of-experts models run on MPS, writes through `x[i]` with a tensor
 `i` are kept, and Gemma 4's drafter takes about 300 MB less.** The range is #698 (which
-holds #673, #690, #691 and the fix of #692), #696, #699 and the change these notes
-came with.
+holds #673, #690, #691 and the fix of #692), #696, #699, #701, #702 and #704.
 
 The numbers are from one Mac (M1) and one phone (Galaxy Z Flip4, Snapdragon 8+ Gen 1),
 not promises for other devices. They are from the builds of the single changes; the
@@ -87,7 +86,6 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
   `__index__` and 0-d masks work as an index too.
 - `index_add` with an index out of range raises PyTorch's error for a tensor of more than one
   axis: `RuntimeError` with the index and the size. It was `IndexError`.
-
 - A compile in the background no longer moves the random seed of the caller (#701).
 
 ## 5. Known limits
@@ -97,3 +95,13 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
 - On CUDA the five operators of section 2 are refused by name; they have not run there.
 - The limits section 6 of [`RELEASE_0_1_0b13.md`](RELEASE_0_1_0b13.md) carries still stand
   where nothing above names them.
+
+## 6. Wheels
+
+The same thirteen files as 0.1.0b13, for the same platforms.
+
+## 7. Gate
+
+Every change passed the full gate before it was merged: #701 and #702 together in run 53250096277,
+#704 in run 53259338967. The commit that raises the version changes no code; the wheels are built
+once in a dry run of `publish-pypi.yml` on the tree that `main` gets, before the tag.
