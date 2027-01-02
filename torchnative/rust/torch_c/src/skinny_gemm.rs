@@ -136,8 +136,6 @@
 //! turns the routing off for an A/B against the general path.
 
 use candle_core::{CpuStorage, Device, DType, Storage, Tensor};
-use pyo3::prelude::*;
-use pyo3::types::PyDict;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 /// The most activation rows this kernel takes. Eight 8-lane accumulators is
@@ -1279,39 +1277,50 @@ fn columns<const M: usize, const FMA: bool, E: Elem>(
     }
 }
 
-/// `_C._skinny_gemm_counters()` -- the runtime answer to "did the decode
-/// matmul take this kernel, and was it split?" Process-wide, never reset:
-/// a test takes a bracket. `routed` is false on a BLAS build, where `calls`
-/// stays 0 by construction; `threads` is the most participants (callers
-/// included) a split call uses, `threads_source` says which rule chose it, and
-/// `simd` is the kernel body a call is handed to now.
-#[pyfunction]
-#[pyo3(name = "_skinny_gemm_counters")]
-fn skinny_gemm_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    let d = PyDict::new(py);
-    d.set_item("built", true)?;
-    d.set_item("routed", routed())?;
-    d.set_item("enabled", ENABLED.load(Ordering::Relaxed))?;
-    d.set_item("calls", CALLS.load(Ordering::Relaxed))?;
-    d.set_item("threaded_calls", THREADED_CALLS.load(Ordering::Relaxed))?;
-    d.set_item("reduced_calls", REDUCED_CALLS.load(Ordering::Relaxed))?;
-    d.set_item("reduced_fused_calls", REDUCED_FUSED_CALLS.load(Ordering::Relaxed))?;
-    let (threads, source) = configured_threads();
-    d.set_item("threads", threads)?;
-    d.set_item("threads_source", source)?;
-    d.set_item("thread_bytes", THREAD_BYTES.load(Ordering::Relaxed))?;
-    d.set_item("share_bytes", SHARE_BYTES.load(Ordering::Relaxed))?;
-    d.set_item("max_rows", MAX_ROWS)?;
-    d.set_item("min_depth", MIN_DEPTH)?;
-    d.set_item("lanes", LANES)?;
-    d.set_item("simd", simd_name())?;
-    d.set_item("simd_best_available", simd_best_available())?;
-    Ok(d.into_any().unbind())
-}
+#[cfg(not(tn_native))]
+pub use python::register;
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(skinny_gemm_counters, m)?)?;
-    Ok(())
+/// What Python asks this file; a program without Python is compiled without it (issue #710).
+#[cfg(not(tn_native))]
+mod python {
+    use super::*;
+    use pyo3::prelude::*;
+    use pyo3::types::PyDict;
+
+    /// `_C._skinny_gemm_counters()` -- the runtime answer to "did the decode
+    /// matmul take this kernel, and was it split?" Process-wide, never reset:
+    /// a test takes a bracket. `routed` is false on a BLAS build, where `calls`
+    /// stays 0 by construction; `threads` is the most participants (callers
+    /// included) a split call uses, `threads_source` says which rule chose it, and
+    /// `simd` is the kernel body a call is handed to now.
+    #[pyfunction]
+    #[pyo3(name = "_skinny_gemm_counters")]
+    fn skinny_gemm_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let d = PyDict::new(py);
+        d.set_item("built", true)?;
+        d.set_item("routed", routed())?;
+        d.set_item("enabled", ENABLED.load(Ordering::Relaxed))?;
+        d.set_item("calls", CALLS.load(Ordering::Relaxed))?;
+        d.set_item("threaded_calls", THREADED_CALLS.load(Ordering::Relaxed))?;
+        d.set_item("reduced_calls", REDUCED_CALLS.load(Ordering::Relaxed))?;
+        d.set_item("reduced_fused_calls", REDUCED_FUSED_CALLS.load(Ordering::Relaxed))?;
+        let (threads, source) = configured_threads();
+        d.set_item("threads", threads)?;
+        d.set_item("threads_source", source)?;
+        d.set_item("thread_bytes", THREAD_BYTES.load(Ordering::Relaxed))?;
+        d.set_item("share_bytes", SHARE_BYTES.load(Ordering::Relaxed))?;
+        d.set_item("max_rows", MAX_ROWS)?;
+        d.set_item("min_depth", MIN_DEPTH)?;
+        d.set_item("lanes", LANES)?;
+        d.set_item("simd", simd_name())?;
+        d.set_item("simd_best_available", simd_best_available())?;
+        Ok(d.into_any().unbind())
+    }
+
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(skinny_gemm_counters, m)?)?;
+        Ok(())
+    }
 }
 
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "x86")))]

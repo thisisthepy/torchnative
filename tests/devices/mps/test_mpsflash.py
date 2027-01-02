@@ -19,9 +19,10 @@ What this file asserts, each case in fresh subprocesses (the shim's with
 * *placement*: the call opens **exactly one** compute encoder and downloads
   nothing. The unfused path opens at least seven for the same call, so this
   is what separates the fused kernel from the old one; agreement alone cannot.
-* *the fallbacks stay*: an explicit mask, and a causal call with `L != S`
+* *a mask*: a call with one, for a prompt or for one row, takes the fused kernel too.
+* *the fallbacks stay*: a causal call with `L != S`
   (where the kernel's bottom-right causal mask is not upstream's top-left
-  one), still agree and open more than one encoder.
+  one) still agrees and opens more than one encoder.
 * *logsumexp refuses*: the second result of the aten op is a meta tensor on
   the fused path, so reading it raises instead of returning numbers nobody
   computed.
@@ -200,6 +201,18 @@ def test_an_explicit_mask_on_prefill_takes_the_fused_kernel_and_agrees():
     got, worst, bound = _check(_case(1781, 1, 4, 2, 6, 6, 64, "float32", False, mask=True), "explicit mask")
     assert got["encoders"] <= 3, got["encoders"]
     print(f"    mpsflash: an explicit-mask prefill is fused ({got['encoders']} encoders) and agrees")
+
+
+def test_one_row_with_a_mask_takes_the_fused_kernel_and_agrees():
+    """A step on a static cache (#712): one row, keys as long as the room, and a mask that drops
+    those not written yet. Without the fused kernel it was more than twenty encoders."""
+    for dtype in ("float32", "float16"):
+        for h, hkv, s, d in ((16, 8, 64, 128), (9, 3, 37, 64), (4, 2, 300, 32)):
+            req = _case(7120 + s, 1, h, hkv, 1, s, d, dtype, False, mask=True)
+            req["mask"] = [[[[0.0 if i < s // 2 else -60000.0 for i in range(s)]]]]
+            got, worst, bound = _check(req, f"{dtype} one row, {s} keys")
+            assert got["encoders"] == 1, (dtype, s, got["encoders"])
+    print("    mpsflash: one row with a mask is fused (1 encoder) and agrees")
 
 
 def test_offset_causal_and_odd_head_dim_calls_keep_the_unfused_path_and_agree():

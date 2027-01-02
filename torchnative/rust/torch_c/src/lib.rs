@@ -53,11 +53,14 @@ mod libcxx_sort;
 mod libstdcxx_sort;
 mod msvc_sort;
 mod packed;
+mod product;
 mod quant;
 mod reduced;
 mod rng;
 #[cfg(target_vendor = "apple")]
 mod fused_metal;
+#[cfg(target_vendor = "apple")]
+mod index_metal;
 #[cfg(target_vendor = "apple")]
 mod select_metal;
 #[cfg(target_vendor = "apple")]

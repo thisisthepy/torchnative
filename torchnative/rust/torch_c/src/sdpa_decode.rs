@@ -101,8 +101,6 @@
 
 use candle_core::{CpuStorage, Device, DType, Storage, Tensor};
 use half::{f16, slice::HalfFloatSliceExt};
-use pyo3::prelude::*;
-use pyo3::types::PyDict;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Partial sums of the dot product over the head dimension: one AVX2
@@ -157,7 +155,7 @@ const BLAS_ROWS: usize = 64;
 
 /// Query rows of one sequence from which `try_attend` takes `blas_block` on
 /// Apple. From as many rows on, the products of a quantised prompt are float
-/// GEMMs there (`quant::interleaved_dense_rows`).
+/// GEMMs there (`product::interleaved_dense_rows`).
 const PROMPT_ROWS: usize = 96;
 
 /// Output columns a tile keeps in registers across the keys (four NEON or
@@ -211,6 +209,11 @@ pub(crate) struct NarrowMasks(bool);
 impl NarrowMasks {
     pub(crate) fn allow() -> Self {
         NarrowMasks(NARROW_MASKS.with(|c| c.replace(true)))
+    }
+
+    /// Held now: attention on `mps` may then also be given the boolean mask itself.
+    pub(crate) fn allowed() -> bool {
+        NARROW_MASKS.with(|c| c.get())
     }
 }
 
@@ -1231,7 +1234,7 @@ fn tile_sums<const FMA: bool, const N: usize, T: Kept>(p: &Problem<'_, T>, tile:
 #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
 fn blas_block<T: Kept>(p: &Problem<'_, T>, u: usize) {
     extern "C" {
-        // The BLAS symbol, by reference and by columns, as in `quant::multiply_tiles`.
+        // The BLAS symbol, by reference and by columns, as in `product::multiply_tiles`.
         fn sgemm_(
             transa: *const u8, transb: *const u8, m: *const i32, n: *const i32, k: *const i32, alpha: *const f32,
             a: *const f32, lda: *const i32, b: *const f32, ldb: *const i32, beta: *const f32, c: *mut f32, ldc: *const i32,
@@ -1780,35 +1783,46 @@ fn rows<const FMA: bool, T: Kept>(p: &Problem<'_, T>, row_start: usize, row_end:
     }
 }
 
-/// `_C._sdpa_decode_counters()`: the runtime answer to "did the decode
-/// attention take this kernel, and was it split?" Process-wide, never reset:
-/// a test takes a bracket. `routed` is true on every build since #466.
-#[pyfunction]
-#[pyo3(name = "_sdpa_decode_counters")]
-fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
-    let d = PyDict::new(py);
-    d.set_item("built", true)?;
-    d.set_item("routed", routed())?;
-    d.set_item("enabled", ENABLED.load(Ordering::Relaxed))?;
-    d.set_item("calls", CALLS.load(Ordering::Relaxed))?;
-    d.set_item("threaded_calls", THREADED_CALLS.load(Ordering::Relaxed))?;
-    d.set_item("threads", candle_core::utils::barrier_pool().n_workers() + 1)?;
-    d.set_item("thread_madds", THREAD_MADDS.load(Ordering::Relaxed))?;
-    d.set_item("lanes", LANES)?;
-    d.set_item("simd", simd_name())?;
-    d.set_item("prefill_rows", PREFILL_ROWS)?;
-    d.set_item("multiplies_float16", multiplies_float16())?;
-    d.set_item("exp", "polynomial (Cephes expf, Cody-Waite), one op sequence for vector lanes and scalar")?;
-    d.set_item("tile_rows", TILE_ROWS)?;
-    d.set_item("blas_calls", BLAS_CALLS.load(Ordering::Relaxed))?;
-    d.set_item("prefill_tiles", PREFILL_TILES.load(Ordering::Relaxed))?;
-    d.set_item("prefill_blocks", PREFILL_BLOCKS.load(Ordering::Relaxed))?;
-    Ok(d.into_any().unbind())
-}
+#[cfg(not(tn_native))]
+pub use python::register;
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(sdpa_decode_counters, m)?)?;
-    Ok(())
+/// What Python asks this file; a program without Python is compiled without it (issue #710).
+#[cfg(not(tn_native))]
+mod python {
+    use super::*;
+    use pyo3::prelude::*;
+    use pyo3::types::PyDict;
+
+    /// `_C._sdpa_decode_counters()`: the runtime answer to "did the decode
+    /// attention take this kernel, and was it split?" Process-wide, never reset:
+    /// a test takes a bracket. `routed` is true on every build since #466.
+    #[pyfunction]
+    #[pyo3(name = "_sdpa_decode_counters")]
+    fn sdpa_decode_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let d = PyDict::new(py);
+        d.set_item("built", true)?;
+        d.set_item("routed", routed())?;
+        d.set_item("enabled", ENABLED.load(Ordering::Relaxed))?;
+        d.set_item("calls", CALLS.load(Ordering::Relaxed))?;
+        d.set_item("threaded_calls", THREADED_CALLS.load(Ordering::Relaxed))?;
+        d.set_item("threads", candle_core::utils::barrier_pool().n_workers() + 1)?;
+        d.set_item("thread_madds", THREAD_MADDS.load(Ordering::Relaxed))?;
+        d.set_item("lanes", LANES)?;
+        d.set_item("simd", simd_name())?;
+        d.set_item("prefill_rows", PREFILL_ROWS)?;
+        d.set_item("multiplies_float16", multiplies_float16())?;
+        d.set_item("exp", "polynomial (Cephes expf, Cody-Waite), one op sequence for vector lanes and scalar")?;
+        d.set_item("tile_rows", TILE_ROWS)?;
+        d.set_item("blas_calls", BLAS_CALLS.load(Ordering::Relaxed))?;
+        d.set_item("prefill_tiles", PREFILL_TILES.load(Ordering::Relaxed))?;
+        d.set_item("prefill_blocks", PREFILL_BLOCKS.load(Ordering::Relaxed))?;
+        Ok(d.into_any().unbind())
+    }
+
+    pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(sdpa_decode_counters, m)?)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

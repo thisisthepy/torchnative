@@ -1,0 +1,30 @@
+[package]
+name = "tn_native"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The CPU kernels of `torch_c` in a program without Python (issue #710, step 2). The files are `torch_c`'s own, named
+# by path in `src/lib.rs`, so that there is one text of each kernel and its bits. `build.rs` sets `tn_native`, which
+# leaves out what those files say to Python. Not in a workspace with `torch_c`; the versions are that crate's.
+[lib]
+name = "tn_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tn-kernels"
+path = "src/main.rs"
+
+[dependencies]
+candle-core = { version = "0.11.0", default-features = false }
+gemm = "0.19.0"
+rayon = "1.12"
+half = "2.7"
+
+# The same key as in `torch_c`: Apple's BLAS, whose bits a long prompt has there.
+[target.'cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))'.dependencies]
+candle-core = { version = "0.11.0", default-features = false, features = ["accelerate"] }
+
+# The same patched crate (written by `sh scripts/vendor/vendor_candle.sh`).
+[patch.crates-io]
+candle-core = { path = "../vendor/candle-core" }
