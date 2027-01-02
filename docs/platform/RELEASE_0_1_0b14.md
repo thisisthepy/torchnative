@@ -61,7 +61,7 @@ everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=to
   `device_map="auto"` therefore leaves such a model on the CPU; MPS has to be named.
 - On the CPU `index_add_` adds rows of `float32` where they are. In a prompt of 64 tokens
   through two layers with the sizes of Qwen3-30B-A3B's (32 experts, random weights) it takes
-  1.3 to 2.6 ms on the Mac, where it took 18.
+  1.0 to 1.1 ms on the Mac, where it took about 18.
 
 ## 3. Gemma 4's drafter (#623)
 
