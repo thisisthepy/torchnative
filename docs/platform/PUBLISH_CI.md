@@ -13,7 +13,7 @@ wheels and uploads nothing.
 > `backend=ppp` dry run 44684775348 was green through `collect`. Since
 > 0.1.0b10 the release path builds with pypackpack, §9.
 
-Tests: **40** in `tests/release/test_cipub.py`.
+Tests: **42** in `tests/release/test_cipub.py`.
 
 ---
 
@@ -298,6 +298,11 @@ recorded one cannot notice a regression.
 A dispatch with `dry_run: true` runs preflight, vendor, gate, all nine builds
 and all of `collect`; `publish` is skipped by its `if:`. A tag push always
 sets `dry_run=false`.
+
+The jobs that make wheels (vendor, both build jobs, collect) first remove the Markdown files that `main` does
+not get, by the rule of `sync-release.sh`. So a dry run of develop builds the tree a tag builds. Before that the
+dry run of 0.1.0b13 was green and its tag's run 52190849799 failed in every build. The gate keeps the whole tree,
+as its suites read those files.
 
 ---
 

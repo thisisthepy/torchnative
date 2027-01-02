@@ -20,7 +20,8 @@ import threading
 import time
 
 from .drafter import _HELD, CompiledDrafter
-from .drafting import cache_argument, cache_name, let_crop, unread
+from .drafting import cache_argument, cache_name, let_crop, on_this_thread, unread
+from .half import half_layer, is_static, kept_type, settle
 
 logger = logging.getLogger(__name__)
 
@@ -194,11 +195,38 @@ def _compiling_for_itself():
     torch.compiler._compile_session_context = of_this_thread
 
 
+@functools.cache
+def _leaving_the_seed():
+    """Let a compiling thread leave torch's random state alone. Dynamo saves it before each trace and puts it back
+    after it, and a `torch.manual_seed` or a draw of a caller in between was undone (#688). This thread's own calls
+    are greedy, so there is nothing to put back.
+
+    Dynamo asks for `torch.random.set_rng_state` by that name each time. `torch.set_rng_state` stays torch's own."""
+    import torch
+
+    put_back = torch.random.set_rng_state
+
+    @functools.wraps(put_back)
+    def set_rng_state(new_state):
+        if threading.get_ident() not in _resting:
+            put_back(new_state)
+
+    torch.random.set_rng_state = set_rng_state
+
+
 # The room a cache starts with; it doubles from there.
 _FIRST_ROOM = 1024
 
 
-def static_cache(config, max_cache_len):
+def _layer_class(config, dtype=None):
+    """What a `static_cache` is made of."""
+    import torch
+    from transformers.cache_utils import StaticLayer
+
+    return half_layer() if kept_type(config, dtype) == torch.float16 else StaticLayer
+
+
+def static_cache(config, max_cache_len, dtype=None):
     """transformers' `StaticCache` for `generate` with a compiled model, with room for
     `max_cache_len` tokens and at least for a sliding window.
 
@@ -217,14 +245,21 @@ def static_cache(config, max_cache_len):
     A model whose last layers share keys and values (Gemma 4) computes those layers for
     the last token of a prompt only, but not in a prompt that starts an empty static
     cache. `generate` of a model from `in_background` does it there too (`_spell_out`); for
-    another model, feed the first token of such a prompt in a call of its own."""
+    another model, feed the first token of such a prompt in a call of its own.
+
+    **float32 keys and values are kept in float16** on 64-bit ARM, which halves the memory of a
+    conversation and what attention reads of it. A cache that `generate` of a model from
+    `in_background` uses before the graphs are there is in float32 until then. `dtype=torch.float32` or `TORCHNATIVE_KV_FLOAT16=0`
+    keeps them as they are; `half.kept_type` has the whole rule."""
     from transformers.cache_utils import StaticCache, StaticLayer, StaticSlidingWindowLayer
 
     limit = max(max_cache_len, _longest_window(config))
     room = min(limit, max(_FIRST_ROOM, _longest_window(config)))
     cache = StaticCache(config=config, max_cache_len=room)
-    cache.layers = [StaticLayer(room) if type(layer) is StaticSlidingWindowLayer else layer for layer in cache.layers]
+    kind = _layer_class(config, dtype)
+    cache.layers = [kind(room) if type(layer) in (StaticLayer, StaticSlidingWindowLayer) else layer for layer in cache.layers]
     cache.torchnative_most = limit
+    cache.torchnative_settles = dtype is None
     let_crop(cache)
     return cache
 
@@ -233,10 +268,9 @@ def _make_room(cache, length):
     """Let a `static_cache` have room for `length` tokens in all, and for one more if it may grow so far:
     the graph is not good for a prompt that is exactly as long as the room (#622)."""
     import torch
-    from transformers.cache_utils import StaticLayer
 
     most = getattr(cache, "torchnative_most", 0)
-    layers = [layer for layer in getattr(cache, "layers", ()) if type(layer) is StaticLayer]
+    layers = [layer for layer in getattr(cache, "layers", ()) if is_static(layer)]
     if not layers or not layers[0].max_cache_len < min(length + 1, most):
         return
     room = layers[0].max_cache_len
@@ -268,7 +302,6 @@ def _note_sizes(seen, layers):
     Two short prompts that run uncompiled show it the sizes beforehand."""
     import torch
     from torch._dynamo.pgo import CodeId, FrameStateSizeEntry
-    from transformers.cache_utils import StaticLayer
 
     def note(code, closure, frame_locals):
         state = seen[CodeId.make(code, closure)].automatic_dynamic
@@ -280,7 +313,7 @@ def _note_sizes(seen, layers):
             held += [(key, item) for key, item in inside.items() if type(item) in (dict, tuple)]
         for name, value in list(found.items()):
             for i, layer in enumerate(getattr(value, "layers", ()) if hasattr(value, "get_seq_length") else ()):
-                if type(layer) is StaticLayer and layer.is_initialized:
+                if is_static(layer) and layer.is_initialized:
                     found.update({f"{name}.layers[{i}].{part}": getattr(layer, part) for part in ("keys", "values", "max_cache_len")})
                     layers[i] = [(*x.shape[:2], 0, x.shape[3], x.dtype, x.device) for x in (layer.keys, layer.values)]
         for name, value in found.items():
@@ -298,9 +331,8 @@ def _start(cache, layers):
     """Give an unused cache its keys and values before the first call, as that call would. So a
     prompt that starts a cache runs from the graph of one that goes on in it."""
     import torch
-    from transformers.cache_utils import StaticLayer
 
-    mine = [(i, layer) for i, layer in enumerate(getattr(cache, "layers", ())) if type(layer) is StaticLayer]
+    mine = [(i, layer) for i, layer in enumerate(getattr(cache, "layers", ())) if is_static(layer)]
     if not mine or [i for i, _ in mine] != sorted(layers) or any(layer.is_initialized for _, layer in mine):
         return
     for i, layer in mine:
@@ -324,9 +356,9 @@ def _spell_out(masks, rows, room):
     return {kind: whole if mask is None else mask for kind, mask in masks.items()}
 
 
-def _with_room(prepare, layers=None, borrows=False):
+def _with_room(prepare, background=None, borrows=False):
     """`prepare_inputs_for_generation`, which makes the mask, after the cache has room for the coming tokens
-    and, once `layers` says how they look, its keys and values. `borrows`: the model has layers without keys
+    and, once `background` knows how they look, its keys and values. `borrows`: the model has layers without keys
     and values of their own (`_spell_out`).
     Not in the cache's class: a graph is good for the classes it was traced with, and a plain
     `StaticCache` is to find the same graphs."""
@@ -337,8 +369,12 @@ def _with_room(prepare, layers=None, borrows=False):
             mask = kwargs.get("attention_mask")
             length = mask.shape[-1] if getattr(mask, "ndim", 0) == 2 else 0
             _make_room(cache, max(input_ids.shape[-1], length))
-            if layers and input_ids.shape[0] == 1:
-                _start(cache, layers)
+            if background is not None:
+                layers = background.layers_for(cache) if input_ids.shape[0] == 1 else None
+                compiled = bool(layers) and background.serves(cache)
+                settle(cache, compiled)
+                if compiled:
+                    _start(cache, layers)
             if (new := unread(input_ids, kwargs)) is not None:
                 kwargs["next_sequence_length"] = new
         inputs = prepare(input_ids, *args, **kwargs)
@@ -388,7 +424,12 @@ def _eager(drafter):
 
 
 class BackgroundCompile:
-    """The state of one `in_background` call: `ready`, `error`, `wait()`, `busy()`, `stop()`."""
+    """The state of one `in_background` call: `ready`, `error`, `wait()`, `busy()`, `stop()`.
+
+    A graph is good for one class of cache layers. The thread makes the set of graphs for the caches
+    of `static_cache`. When `generate` is given a cache in the other type, as a `StaticCache` of transformers is
+    beside float16, a second set is made in the same way (`layers_for`), and one that no call has
+    used by then is let go. So a program pays for the types it uses."""
 
     def __init__(self, model, engine, assistant_model=None, cache_dir=None):
         self.model, self.engine, self.assistant_model, self.cache_dir = model, engine, assistant_model, cache_dir
@@ -396,15 +437,47 @@ class BackgroundCompile:
         self.compiled_drafter = None  # `drafter.CompiledDrafter` of a drafter that has one
         self.kept = False  # whether the graphs were read from `cache_dir`
         self.error = None
-        self.layers = {}  # layer -> the shape, dtype and device of its keys and values (`_note_sizes`)
-        self._gate = engine.gate = _GiveWay()
+        # The class of the layers -> layer -> the shape, dtype and device of its keys and values (`_note_sizes`).
+        self.sets = {}
+        self._making = _layer_class(model.config.get_text_config(decoder=True))  # the set the thread is at
+        self._asked = [self._making]  # those it comes to next
+        self._made, self._used, self._failed = {}, set(), set()  # class -> its entries in the engine; classes
+        self._lock = threading.Lock()  # of the above
         self._done, self._stop = threading.Event(), threading.Event()
+        self._new_thread()
+
+    def serves(self, cache):
+        """Whether there are graphs for such a cache now, or this thread is making them."""
+        kind = next((type(layer) for layer in cache.layers if is_static(layer)), None)
+        return self.engine.translator == threading.get_ident() or (self.ready and kind in self._made)
+
+    def _new_thread(self):
+        self._gate = self.engine.gate = _GiveWay()
         self._thread = threading.Thread(target=self._run, name="torchnative-compile", daemon=True)
+
+    def layers_for(self, cache):
+        """What is known of the keys and values of such a cache, or None. A call from outside with a cache
+        that no graphs are for has them made."""
+        if self.engine.translator == threading.get_ident():
+            return self.sets.get(self._making)
+        held = [layer for layer in getattr(cache, "layers", ()) if type(layer).__name__ != "DummyLayer"]
+        if len(kinds := {type(layer) for layer in held}) != 1 or not is_static(held[0]):
+            return None
+        (kind,) = kinds
+        with self._lock:
+            self._used.add(kind)
+            if not (kind in self.sets or kind in self._asked or kind in self._failed or self._stop.is_set()):
+                self._asked.append(kind)
+                if self._done.is_set():
+                    self._done.clear()
+                    self._new_thread()
+                    self._thread.start()
+            return self.sets.get(kind)
 
     @property
     def ready(self):
-        """Whether the graphs are there. False after a failure, which `error` holds."""
-        return self._done.is_set() and self.error is None and not self._stop.is_set()
+        """Whether there are graphs. False after a failure, which `error` holds."""
+        return bool(self._made) and not self._stop.is_set()
 
     def wait(self, timeout=None):
         """Wait for the end of the compile; whether the graphs are there."""
@@ -438,40 +511,96 @@ class BackgroundCompile:
         return [self.engine] + ([self.compiled_drafter.engine] if self.compiled_drafter is not None else [])
 
     def _run(self):
-        import torch
-
-        self.engine.translator = me = threading.get_ident()
+        me = threading.get_ident()
         try:
             _rest_between_steps()
             _compiling_for_itself()
+            _leaving_the_seed()
             _resting[me] = self._gate
-            folder = self._folder()
-            if folder is not None and self._read(folder):
-                return
-            with torch.no_grad():
-                self._watch(torch)
-                for at, (length, room) in enumerate(_PROMPTS):
-                    self._converse(torch, length, room, 3 if at < 2 else 2)
-                if self.assistant_model is not None:
-                    # The plain calls leave no room for these graphs. The setting is this thread's own.
-                    torch._dynamo.config.recompile_limit += 8
-                    for at, (length, room) in enumerate(_PROMPTS):
-                        for steps in (*_DRAFTED, 2) if at in (0, 1, 3) else _DRAFTED:
-                            self._converse(torch, length, room, steps, assistant_model=self.drafter)
-                    if self.compiled_drafter is not None:
-                        self._with_drafter(torch, self.compiled_drafter.compile)
-                if folder is not None and not self._stop.is_set():
-                    self._keep(torch, folder)
-        except Exception as error:  # the model goes on uncompiled
-            self.error = error
-            logger.warning("compiling in the background failed; the model runs uncompiled: %s", error)
+            self.engine.translator = me
+            while self._next():
+                self._make()
+        except BaseException:
+            self._finish()
+            raise
         finally:
             _resting.pop(me, None)
-            for engine in self._engines():
-                engine.translator, engine.gate = -1, None  # no thread has this id
-            self._done.set()
-            if self._stop.is_set():
-                self._drop()
+
+    def _next(self):
+        """Go to the next set that is asked for; without one, the thread ends."""
+        with self._lock:
+            if self._asked and not self._stop.is_set():
+                self._making = self._asked.pop(0)
+                self.sets[self._making] = {}
+                return True
+            self._finish()
+            return False
+
+    def _finish(self):
+        for engine in self._engines():
+            engine.translator, engine.gate = -1, None  # no thread has this id
+        self._done.set()
+        if self._stop.is_set():
+            self._drop()
+
+    def _make(self):
+        """The graphs for one class of layers: from their file, or compiled."""
+        import torch
+
+        kind = self._making
+        before = {id(entry) for entry in self._entries()}
+        try:
+            folder = self._folder()
+            if folder is None or not self._read(folder):
+                if self._made:
+                    torch._dynamo.config.recompile_limit += 8  # for this thread: the first set stays beside it
+                with torch.no_grad():
+                    self._compile(torch)
+                    if folder is not None and not self._stop.is_set():
+                        self._keep(torch, folder, before)
+        except Exception as error:  # the model goes on uncompiled
+            logger.warning("compiling in the background failed; the model runs uncompiled%s: %s",
+                           f" with a cache of {kind.__name__}" if self._made else "", error)
+            with self._lock:
+                self.error = None if self._made else error
+                self._failed.add(kind)
+                self._forget(kind, [entry for entry in self._entries() if id(entry) not in before])
+            return
+        with self._lock:
+            self._made[kind] = [entry for entry in self._entries() if id(entry) not in before]
+            for other in [k for k in self._made if k is not kind and k not in self._used]:
+                self._forget(other, self._made.pop(other))
+
+    def _forget(self, kind, entries):
+        """Let a set of graphs go. Its file stays, and it is made again when a call needs it."""
+        gone = {id(entry) for entry in entries}
+        with self.engine._ordering:
+            for code, held in self.engine.entries.items():
+                held[:] = [entry for entry in held if id(entry) not in gone]
+        if self.engine.kept is not None:
+            self.engine.kept.sets.pop(kind, None)
+        self.sets.pop(kind, None)
+
+    def _entries(self):
+        return [entry for held in list(self.engine.entries.values()) for entry in tuple(held)]
+
+    def _compile(self, torch):
+        self._watch(torch)
+        for at, (length, room) in enumerate(_PROMPTS):
+            self._converse(torch, length, room, 3 if at < 2 else 2)
+        if self.assistant_model is not None:
+            # The plain calls leave no room for these graphs. The setting is this thread's own.
+            torch._dynamo.config.recompile_limit += 8
+            for at, (length, room) in enumerate(_PROMPTS):
+                for steps in (*_DRAFTED, 2) if at in (0, 1, 3) else _DRAFTED:
+                    self._converse(torch, length, room, steps, assistant_model=self.drafter)
+            if self.compiled_drafter is not None and not self._drafter_is_made():
+                self._with_drafter(torch, self.compiled_drafter.compile)
+
+    def _drafter_is_made(self):
+        """The drafter computes in float32 with either set, so its graphs are made once."""
+        engine = self.compiled_drafter.engine
+        return engine.kept is not None or any(engine.entries.values())
 
     def _folder(self):
         """`cache_dir` for this model, or None: without one, or for a model whose files are not known."""
@@ -480,7 +609,8 @@ class BackgroundCompile:
         if self.cache_dir is None:
             return None
         try:
-            return kept.Folder(self.cache_dir, self.model, self.assistant_model, [_PROMPTS, _DRAFTED, _HELD])
+            return kept.Folder(self.cache_dir, self.model, self.assistant_model, [_PROMPTS, _DRAFTED, _HELD],
+                               self._making.__name__)
         except Exception as error:
             logger.warning("the compiled graphs are not kept: %s", error)
 
@@ -496,9 +626,11 @@ class BackgroundCompile:
                 return False
             graphs = [kept.KeptGraph(graph, self.model) for graph in data["graphs"]]
             for layer, held in data["cache"]:
-                self.layers[layer] = [(*shape, getattr(torch, dtype), torch.device(device)) for *shape, dtype, device in held]
-            self.engine.kept = kept.KeptGraphs(graphs, type(self.model).forward)
-            if self.compiled_drafter is not None:
+                self.sets[self._making][layer] = [(*shape, getattr(torch, dtype), torch.device(device)) for *shape, dtype, device in held]
+            if self.engine.kept is None:
+                self.engine.kept = kept.KeptSets()
+            self.engine.kept.sets[self._making] = kept.KeptGraphs(graphs, type(self.model).forward)
+            if self.compiled_drafter is not None and not self._drafter_is_made():
                 inner = self.compiled_drafter.inner
                 self.compiled_drafter.engine.kept = kept.KeptGraphs(
                     [kept.KeptGraph(graph, inner) for graph in data["drafter"]], type(inner).forward)
@@ -506,38 +638,42 @@ class BackgroundCompile:
             # and not in the first answer: for Gemma 4 E4B its first step took four times as long.
             with torch.no_grad():
                 self._converse(torch, *_PROMPTS[0], 1)
-                if not self.engine.kept.met and not self._stop.is_set():
+                if not self.engine.kept.sets[self._making].met and not self._stop.is_set():
                     raise kept.NotKept("none of them takes a prompt")
-                if (drafter := self.compiled_drafter) is not None:
+                if (drafter := self.compiled_drafter) is not None and drafter.engine.kept is not None and not self._made:
                     self._with_drafter(torch, lambda call, stopped: drafter.run(call, _HELD[1], stopped), None)
                     if not drafter.engine.kept.met and not self._stop.is_set():
                         raise kept.NotKept("none of them takes a call of the drafter")
         except Exception as error:
-            for engine in self._engines():
-                engine.kept = None
-            self.layers.clear()
+            if self.engine.kept is not None:
+                self.engine.kept.sets.pop(self._making, None)
+            if self.compiled_drafter is not None and not self._made:
+                self.compiled_drafter.engine.kept = None
+            self.sets[self._making].clear()
             logger.warning("the kept graphs in %s are not used, the model is compiled: %s", folder.path, error)
             return False
         self.kept = True
         return True
 
-    def _keep(self, torch, folder):
+    def _keep(self, torch, folder, before):
         """Let every graph answer once more beside its copy read back from data, and write them."""
         from . import kept
 
+        if self.compiled_drafter is not None and self.compiled_drafter.engine.kept is not None:
+            return  # the drafter's graphs came from the file of the other set, and are not written twice
         keeping = self.engine.keeping = kept.Keeping(self.model)
         try:
             for drafter in ({}, {"assistant_model": self.drafter}) if self.assistant_model is not None else ({},):
                 for steps in (*_DRAFTED, 2) if drafter else (3,):
                     self._converse(torch, *_PROMPTS[1], steps, **drafter)
-            made = sum(map(len, self.engine.entries.values()))
+            made = sum(id(entry) not in before for entry in self._entries())
             if len(keeping.graphs) != made:
                 raise kept.NotKept(f"{made} graphs, of which {len(keeping.graphs)} were seen again")
             folder.write({
                 "graphs": list(keeping.graphs.values()),
                 "drafter": self._keep_drafter(torch, kept),
                 "cache": [[layer, [(*held[:4], str(held[4]).removeprefix("torch."), str(held[5])) for held in pair]]
-                          for layer, pair in self.layers.items()],
+                          for layer, pair in self.sets[self._making].items()],
             })
         except Exception as error:  # the graphs of this start are fine
             logger.warning("the compiled graphs are not kept: %s", error)
@@ -547,7 +683,8 @@ class BackgroundCompile:
     def _with_drafter(self, torch, work, translator=threading.get_ident):
         """`work` with what the drafter is called with and whether to stop, while this thread compiles for it."""
         calls, drafter = [], self.compiled_drafter
-        hook = self.drafter.register_forward_pre_hook(lambda _, args, kwargs: calls.append(kwargs), with_kwargs=True)
+        hook = self.drafter.register_forward_pre_hook(
+            on_this_thread(lambda _, args, kwargs: calls.append(kwargs)), with_kwargs=True)
         try:
             self._converse(torch, *_PROMPTS[0], 4, assistant_model=self.drafter)
         finally:
@@ -579,7 +716,7 @@ class BackgroundCompile:
         from torch._dynamo.pgo import CodeState
 
         self.engine.seen = collections.defaultdict(CodeState)
-        self.engine.watching = _note_sizes(self.engine.seen, self.layers)
+        self.engine.watching = _note_sizes(self.engine.seen, self.sets[self._making])
         try:
             for length, room in _PROMPTS[:2]:
                 self._converse(torch, length, room, 1)
@@ -593,7 +730,8 @@ class BackgroundCompile:
     def _converse(self, torch, length, room, steps, **drafter):
         """A prompt, steps, and a second turn on the same cache."""
         config = self.model.config.get_text_config(decoder=True)
-        cache = static_cache(config, _longest_window(config) + room)
+        cache = static_cache(config, _longest_window(config) + room,
+                             torch.float16 if self._making is half_layer() else torch.float32)
         ids = torch.zeros((1, length), dtype=torch.long)
         for more in (0, length - 2):
             if self._stop.is_set():
@@ -610,8 +748,10 @@ def in_background(model, *, assistant_model=None, backend="replay", cache_dir=No
 
     `model` is left as it is. The result's `torchnative_compile["background"]` is
     the `BackgroundCompile`. The graphs are for `generate` on one unpadded
-    sequence with a `static_cache`, which is a `StaticCache` for a model without sliding
-    windows; any other call runs uncompiled.
+    sequence with a `static_cache`, which `generate` makes where the call brings no cache, or, for a
+    model without sliding windows, with a `StaticCache` of transformers. That one keeps float32: where
+    `static_cache` keeps float16, the first such call runs uncompiled and has graphs made for its
+    kind. Any other call runs uncompiled.
 
     With `assistant_model`, transformers' name for a drafter, the check of its tokens is
     compiled as well, for `generate(assistant_model=...)`. So is the drafter itself if it reads
@@ -632,7 +772,7 @@ def in_background(model, *, assistant_model=None, backend="replay", cache_dir=No
     background = BackgroundCompile(twin, engine, assistant_model, cache_dir)
     background.compiled_drafter = CompiledDrafter.of(assistant_model, backend, background._gate)
     twin.prepare_inputs_for_generation = _with_room(
-        twin.prepare_inputs_for_generation, background.layers,
+        twin.prepare_inputs_for_generation, background,
         borrows=bool(getattr(model.config.get_text_config(), "num_kv_shared_layers", 0)),
     )
     twin.torchnative_compile["background"] = background

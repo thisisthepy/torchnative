@@ -38,7 +38,9 @@ available accelerator (cuda, then mps, then npu when the backend exposes
 `max_memory[accelerator]` if given, else a probe of the device times 0.8, which
 leaves room for activations and the cache; an accelerator whose size cannot be
 probed (npu) refuses by name unless `max_memory` names it. With no accelerator
-everything is on `cpu`.
+everything is on `cpu`. A mixture of experts does not go to mps by itself, where
+it is slower than on `cpu`; `max_memory={"mps": bytes}`, a device or expert tiers
+put it there.
 
 **Tied weights.** Units that share a parameter (tied embedding and head) go
 to one device, and an explicit map that separates them is refused by name.
@@ -222,8 +224,14 @@ def infer_device_map(model, max_memory=None, size_of=None):
     `size_of(name, tensor)` overrides the bytes a tensor counts for (expert tiers
     count only the hot experts of a block).
     """
-    size_of = size_of or (lambda n, t: _nbytes(t))
     accs = _accelerators(max_memory)
+    if size_of is None and not any(str(k).startswith("mps") for k in max_memory or ()):
+        # A mixture of experts is slower on mps than on the CPU (issue #685): only
+        # a caller who names mps, or asks for expert tiers, gets it there.
+        from .expert_tiers import _experts_modules
+        if any(_experts_modules(model)):
+            accs = [a for a in accs if a[0].type != "mps"]
+    size_of = size_of or (lambda n, t: _nbytes(t))
     if not accs:
         return {"": "cpu"}
     dev, budget = accs[0]

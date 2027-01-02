@@ -109,7 +109,6 @@ _HOST_COMPUTED_ON_MPS = {
     "aten.scatter_.src": ("int64",),
     "aten.scatter_.value": ("int64",),
     "aten.sort.default": ("int64", "bool"),
-    "aten.topk.default": ("int64",),
 }
 
 # The two the deepened derivation added that §7.14 had not named. They are
@@ -125,7 +124,8 @@ _EXEMPT = ("aten._local_scalar_dense.default", "aten.uniform_.default")
 # readback (docs/devices/matrix.md §7.20): `index_put_` reads back each index
 # tensor's on-device min and max, one download per call, and nothing else.
 # Exactly that count is allowed; any other count is still a finding.
-_VALIDATION_DOWNLOADS = {"aten.index_put_.default": 1}
+# `index_add_` reads its index's min and max the same way (#685).
+_VALIDATION_DOWNLOADS = {"aten.index_put_.default": 1, "aten.index_add_.default": 1}
 
 
 def _counters():
@@ -517,7 +517,6 @@ _PROBES = {
     "aten.argsort.default": lambda T, d: ((0,), {}),
     "aten.argsort.stable": lambda T, d: ((True, 0), {}),
     "aten.sort.default": lambda T, d: ((0,), {}),
-    "aten.topk.default": lambda T, d: ((2,), {}),
     "aten.floor_divide.default": lambda T, d: ((T(_OTHER, d),), {}),
     "aten.floor_divide.Scalar": lambda T, d: ((2,), {}),
 }
@@ -594,7 +593,8 @@ def test_eight_operators_answer_an_mps_dispatch_from_the_host():
             "downloaded (%r) -- the gate is firing after the round trip it "
             "exists to prevent." % (op, dtype, d))
 
-    assert len(seen) == len(_HOST_COMPUTED_ON_MPS) == 8, sorted(seen)
+    # The eighth, `topk`, computes on Metal since #685 (test_mpsmoe.py).
+    assert len(seen) == len(_HOST_COMPUTED_ON_MPS) == 7, sorted(seen)
 
     # And the two the *source* derivation added on its own are on the list
     # too. They are asserted here rather than in the loop because no counter

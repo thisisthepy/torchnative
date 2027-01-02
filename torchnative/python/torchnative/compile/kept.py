@@ -33,7 +33,7 @@ import zlib
 
 logger = logging.getLogger("torchnative.compile")
 
-_FORMAT = 2
+_FORMAT = 3
 _MAGIC = b"torchnative graphs\n"
 _PREFIX = "torchnative-graphs-"
 #: What a file may hold at most, packed and unpacked. Gemma 4 E4B with a drafter is far below both.
@@ -454,10 +454,12 @@ def _kinds(cache):
     """The classes of a cache's layers; None for a layer that a graph cannot be sure of."""
     from transformers import cache_utils
 
+    from .half import is_static
+
     empty = getattr(cache_utils, "DummyLayer", None)
     return [
         type(layer).__name__
-        if (type(layer) is cache_utils.StaticLayer and layer.is_initialized and not vars(layer).keys() & _METHODS)
+        if (is_static(layer) and layer.is_initialized and not vars(layer).keys() & _METHODS)
         or (type(layer) is empty and vars(layer) == {"is_initialized": True, "keys": None, "values": None}) else None
         for layer in getattr(cache, "layers", ())]
 
@@ -522,7 +524,8 @@ class KeptGraph:
                 self.always.append(read.read(text))
         self.answer = _read_answer(data["answer"])
         records = []
-        for r in data["records"]:
+        for text in data["records"]:
+            r = json.loads(text)
             trace, numbers = _unpack_trace(r["trace"], model), {i: n for i, n in r["numbers"]}
             key = tuple((i, n) for i, n in r["key"])
             records.append((key, _Record(trace, r["many"], numbers, r["width"]) if numbers else (trace, r["many"])))
@@ -542,7 +545,7 @@ class KeptGraph:
         self.inside = self.modules[1:]  # the model's own hooks run around its forward, and with it
         if self.process[0] or self.process[1] or self.process[3]:
             raise NotKept("hooks on all modules, or attention functions of the user's own")
-        self.known = {}  # the sizes of a call -> its record, or why there is none
+        self.known = {}  # the sizes of a call and the types of its cache -> its record, or why there is none
 
     def fits(self, loc):
         """The inputs and the record for a call, or None when this graph is not for it."""
@@ -602,7 +605,10 @@ class KeptGraph:
                 return f"condition {[holds(loc) for holds in self.always].index(False)} of the others"
             args = self._inputs(loc, getattr(cache, "layers", ()))
             sizes = (*[a for a in args if type(a) is int], *[layer.max_cache_len for layer in _holding(cache)],
-                     *[t.shape for t in tensors])
+                     *[t.shape for t in tensors],
+                     # A cache of `static_cache` is in float32 until its graphs are there, also in the call
+                     # that they arrive in.
+                     *[layer.keys.dtype for layer in _holding(cache)])
             held = self.known.get(sizes)
             if held is None:
                 if len(self.known) >= _REPLAY_BLENDED:
@@ -688,6 +694,19 @@ class KeptGraphs:
         return None
 
 
+class KeptSets:
+    """The kept graphs for each class of cache layers. A set may come or go while another thread asks."""
+
+    def __init__(self):
+        self.sets = {}
+
+    def __call__(self, fn, loc):
+        for graphs in tuple(self.sets.values()):
+            if (answer := graphs(fn, loc)) is not None:
+                return answer
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Making the data
 # ---------------------------------------------------------------------------
@@ -759,8 +778,9 @@ class Keeping:
     def _data(self, manager, state, places, kwargs, cache, inputs, outs, answer):
         def record(key, held):
             trace, many, numbers, width = held if len(held) == 4 else (*held, {}, None)
-            return {"key": [list(k) for k in key], "many": many, "numbers": [list(n) for n in numbers.items()],
-                    "width": width, "trace": _pack_trace(trace, self.names)}
+            # Text of its own, read when its turn comes: E4B's with a drafter, 9 MB together, are 70 MB of objects.
+            return json.dumps({"key": [list(k) for k in key], "many": many, "numbers": [list(n) for n in numbers.items()],
+                               "width": width, "trace": _pack_trace(trace, self.names)}, separators=(",", ":"), allow_nan=False)
 
         def parts(held):
             return held if type(held) is tuple else (held.trace, held.many, held.numbers, held.width)
@@ -868,18 +888,18 @@ def _build():
 class Folder:
     """Where the graphs of one model, compiled one way, are kept."""
 
-    def __init__(self, folder, model, assistant_model, plan):
+    def __init__(self, folder, model, assistant_model, plan, kind):
         import torch
 
         self.folder = pathlib.Path(folder)
         where, files = _files_of(model)
         key = [_build(), torch.get_num_threads(), str(torch.get_default_dtype()), files, model.config.to_dict(),
-               model.generation_config.to_dict() if getattr(model, "generation_config", None) else None, _shape_of(model), plan]
+               model.generation_config.to_dict() if getattr(model, "generation_config", None) else None, _shape_of(model), plan, kind]
         if assistant_model is not None:
             key += [type(assistant_model).__qualname__, assistant_model.config.to_dict(), assistant_model.generation_config.to_dict(),
                     _shape_of(assistant_model)]
-        # One file for each model and way to compile it: a second model does not remove the first one's.
-        self.mine = _PREFIX + _digest([where, assistant_model is not None])[:12] + "-"
+        # One file for each model, way to compile it and class of cache layers: none removes another's.
+        self.mine = _PREFIX + _digest([where, assistant_model is not None, kind])[:12] + "-"
         self.key = _digest(key)
         self.path = self.folder / f"{self.mine}{self.key[:24]}.bin"
 

@@ -68,6 +68,12 @@ fn host_f32<'a>(t: &'a PyTensorBase) -> Option<&'a Tensor> {
     ok.then_some(inner)
 }
 
+/// A dense host tensor of a cache, `float32` or `float16`, or `None`.
+fn host_cache(t: &PyTensorBase) -> Option<&Tensor> {
+    let half = || t.tensor().ok().filter(|inner| inner.dtype() == DType::F16 && inner.device().is_cpu());
+    host_f32(t).or_else(half)
+}
+
 pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Result<Py<PyAny>, String>> {
     let no = |why: &str| Ok(Err(why.to_owned()));
     if crate::tensor::grad_enabled_flag() {
@@ -80,8 +86,8 @@ pub(crate) fn decoder_layer_f32(py: Python<'_>, a: &Operands<'_>) -> PyResult<Re
         host_f32(a.x),
         host_f32(a.cos),
         host_f32(a.sin),
-        host_f32(a.key),
-        host_f32(a.value),
+        host_cache(a.key),
+        host_cache(a.value),
         host_f32(a.norms[0].0),
         host_f32(a.norms[1].0),
     ) else {

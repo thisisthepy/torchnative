@@ -59,6 +59,8 @@ mod rng;
 #[cfg(target_vendor = "apple")]
 mod fused_metal;
 #[cfg(target_vendor = "apple")]
+mod select_metal;
+#[cfg(target_vendor = "apple")]
 mod sdpa_metal;
 mod sdpa_decode;
 mod host_alloc;

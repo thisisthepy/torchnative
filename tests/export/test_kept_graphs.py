@@ -145,7 +145,7 @@ def test_no_module_is_looked_up_by_its_path_for_every_token():
             kept._Reader.read = read
         assert background.kept and texts
         assert not [text for text in texts if text.count("._modules[") > 2], "a condition walks down to a module"
-        numbers = [name for graph in background.engine.kept.graphs for _, name, _ in graph.equal if name == "_handle"]
+        numbers = [name for graph in next(iter(background.engine.kept.sets.values())).graphs for _, name, _ in graph.equal if name == "_handle"]
         assert numbers, "no condition on the number of a weight: this test sees nothing"
 
         # And it still holds the graph back.
@@ -317,7 +317,12 @@ def _rewrite(path, change):
     """The file with other data in it and a checksum that is right."""
     head = len(kept._MAGIC) + 32
     data = json.loads(zlib.decompress(path.read_bytes()[head:]))
+    graphs = data["graphs"]
+    for graph in graphs:  # each record is text of its own
+        graph["records"] = [json.loads(text) for text in graph["records"]]
     change(data)
+    for graph in graphs:
+        graph["records"] = [json.dumps(record) for record in graph["records"]]
     body = zlib.compress(json.dumps(data).encode())
     path.write_bytes(kept._MAGIC + kept.hashlib.sha256(body).digest() + body)
 
@@ -440,7 +445,7 @@ def test_a_chat_of_many_lengths_holds_few_records():
         assert background.kept
         for n in range(5, 45):
             _ask(fast, n, past_key_values=static_cache(model.config, 128))
-        held = [len(graph.known) for graph in background.engine.kept.graphs]
+        held = [len(graph.known) for graph in next(iter(background.engine.kept.sets.values())).graphs]
         assert max(held) == 16, held
         assert torch.equal(_ask(fast, 5, past_key_values=static_cache(model.config, 128)), _ask(model, 5))  # dropped, made again
         background.stop()

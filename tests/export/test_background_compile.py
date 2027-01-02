@@ -24,7 +24,7 @@ import torch
 
 import _skip
 from _memory import charged
-from torchnative.compile import _all_engines, attach_to_module, in_background, replay_stats
+from torchnative.compile import _all_engines, attach_to_module, in_background, replay_stats, static_cache
 from transformers import LlamaConfig, LlamaForCausalLM
 from transformers.cache_utils import DynamicCache, StaticCache
 
@@ -41,10 +41,13 @@ def _model(fmt=None):
     return model
 
 
-def _ask(model, ids, new=8, cache=None, **kw):
-    cache = cache if cache is not None else StaticCache(config=model.config, max_cache_len=ids.shape[1] + new)
+def _ask(model, ids, new=8, cache=None, sampled=False, **kw):
+    if cache is None:
+        cache = static_cache(model.config, ids.shape[1] + new)
+        for layer in cache.layers:  # `in_background` lets it grow, a plain model does not
+            layer.max_cache_len = max(layer.max_cache_len, ids.shape[1] + new)
     return model.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=new,
-                          do_sample=False, eos_token_id=None, pad_token_id=0, **kw)
+                          do_sample=sampled, eos_token_id=None, pad_token_id=0, **kw)
 
 
 def _state(model):
@@ -58,16 +61,27 @@ def _prompts():
 
 
 def test_answers_before_during_and_after_are_those_of_the_plain_model():
+    """With float32 throughout. A cache that turns to float16 when the graphs are there (#638) rounds from then on, so
+    before that an answer is the one of either type: they part in q4_0 here, at two tokens 0.000007 apart."""
+    for asked in ("0", "1"):
+        with _float16(asked):
+            _before_during_and_after(both=asked == "1")
+
+
+def _before_during_and_after(both):
     for fmt in (None, "q4_0"):
         plain = _model(fmt)
         prompts = _prompts()
         want = [_ask(plain, ids) for ids in prompts]
+        with _float16("0"):
+            also = [_ask(plain, ids) for ids in prompts] if both else want
         with _patience(2.0):
             fast = in_background(plain)
         background, engine = _state(fast)
         asked = 0
         while not background._done.is_set() or not asked:
-            assert torch.equal(_ask(fast, prompts[asked % 4]), want[asked % 4]), f"{fmt}: another answer during the compile"
+            answer = _ask(fast, prompts[asked % 4])
+            assert any(torch.equal(answer, x[asked % 4]) for x in (want, also)), f"{fmt}: another answer during the compile"
             asked += 1
         assert background.ready, background.error
         made, hits = engine.stats["translate"], engine.stats["hit"]
@@ -97,6 +111,41 @@ def test_only_the_compiling_thread_is_compiling():
     assert seen == {True: {False}, False: {True}}, seen
     assert not torch.compiler.is_compiling()
     background.stop()
+
+
+def test_a_seed_set_during_the_compile_stays(seconds=90):
+    """Dynamo saves torch's random state before each trace and puts it back after it. A trace beside a caller undid the
+    caller's `torch.manual_seed` and the numbers it had drawn (#688)."""
+    def sampled():
+        torch.manual_seed(5)
+        return _ask(model, ids, sampled=True).tolist()
+
+    plain = _model()
+    ids = _prompts()[1]
+    torch.manual_seed(5)
+    first, second = torch.rand(4), torch.rand(4)
+    model = plain
+    want = sampled()
+    model = in_background(plain)
+    background, _ = _state(model)
+    looks, undone, answers, other = 0, 0, 0, 0
+    until = time.monotonic() + seconds
+    try:
+        while not background._done.is_set() and time.monotonic() < until:
+            for _ in range(40):  # a call would make the compile rest: these only draw
+                torch.manual_seed(5)
+                time.sleep(0.003)
+                one = torch.rand(4)
+                time.sleep(0.003)
+                undone += not (torch.equal(one, first) and torch.equal(torch.rand(4), second))
+                looks += 1
+            other += sampled() != want
+            answers += 1
+        assert background.ready, background.error
+    finally:
+        background.stop()
+    assert looks >= 40 and answers, (looks, answers)
+    assert (undone, other) == (0, 0), f"{undone} of {looks} looks, {other} of {answers} answers"
 
 
 def test_a_torch_without_the_private_name_still_compiles():
@@ -158,7 +207,24 @@ def _kept_by_the_c_library():
     return f"{(held - charged()) / 2**20:.0f} MB of the process went with malloc_trim"
 
 
+@contextlib.contextmanager
+def _float16(asked):
+    before = os.environ.get("TORCHNATIVE_KV_FLOAT16")
+    os.environ["TORCHNATIVE_KV_FLOAT16"] = asked
+    try:
+        yield
+    finally:
+        os.environ.pop("TORCHNATIVE_KV_FLOAT16")
+        if before is not None:
+            os.environ["TORCHNATIVE_KV_FLOAT16"] = before
+
+
 def test_a_large_room_costs_nothing_and_no_size_is_recorded_for_a_caller():
+    with _float16("0"):  # with the caches of transformers, which have all their room from the start
+        _a_large_room()
+
+
+def _a_large_room():
     # A session without a token limit has room for the whole context. When such a call
     # was recorded, it took a copy of the room for every layer: 18 GB in Qwen3-0.6B (#586).
     if sys.platform not in ("darwin", "linux", "android"):
@@ -275,7 +341,7 @@ def test_the_compile_rests_while_a_call_runs_and_finishes_under_calls_that_never
         rest = background._gate.rest
         background._gate.rest = lambda: (rest(), steps.append(time.monotonic()))
         while len(steps) < 100:
-            time.sleep(0.001)
+            time.sleep(0.003)
         with background.busy():
             time.sleep(0.5)  # what was going on between two rests ends
             seen = len(steps)
@@ -306,7 +372,7 @@ def test_models_of_one_class_compiled_after_and_beside_each_other_do_not_disturb
             ready.append((m, fast))
     ids = torch.arange(1, 12)[None]
     for m, fast in ready:
-        room = lambda: StaticCache(config=m.config, max_cache_len=40)  # noqa: E731
+        room = lambda: static_cache(m.config, 40)  # noqa: E731
         torch._C._capture_replay_counters(reset=True)
         assert torch.equal(_ask(fast, ids, cache=room()), _ask(m, ids))
         counts = torch._C._capture_replay_counters()
@@ -351,7 +417,7 @@ def test_a_resting_compile_does_not_hold_up_a_compile_in_the_foreground():
         while compile_lock.acquire(blocking=False):  # until the thread rests inside a trace
             compile_lock.release()
             assert time.monotonic() < limit and not background._done.is_set()
-            time.sleep(0.001)
+            time.sleep(0.003)
         time.sleep(0.2)
         assert not compile_lock.acquire(blocking=False), "the thread did not rest inside a trace"
         started = time.monotonic()

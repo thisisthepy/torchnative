@@ -723,7 +723,7 @@ fn shim_same_device(left: PyDevice, right: PyDevice) -> bool {
 /// third category. It would create a state `_metal_counters()` cannot tell
 /// from a real fallback -- the instrument §7.14 was built on -- and
 /// `MPS_READBACK_BUT_ALLOWED` is deliberately two names for that reason.
-pub const MPS_HOST_READBACK_OPS: [&str; 93] = [
+pub const MPS_HOST_READBACK_OPS: [&str; 87] = [
     // **Ten left on 2026-10-03 by being rewritten onto the device** (issue
     // #29, greedy `generate` on mps): `argmax.default`, `max.default`,
     // `min.default`, `max.dim`, `min.dim` (through `first_extremum_index`,
@@ -787,8 +787,6 @@ pub const MPS_HOST_READBACK_OPS: [&str; 93] = [
     "aten.histc.default",
     "aten.i0.default",
     "aten.im2col.default",
-    "aten.index_add.default",
-    "aten.index_add_.default",
     // `aten.index_put_.default` left on 2026-10-17 for its integer-index
     // paths: `aten.rs::index_put_on_device` writes with candle device ops
     // (`index_add` for accumulate, a last-wins position `scatter` plus
@@ -815,10 +813,8 @@ pub const MPS_HOST_READBACK_OPS: [&str; 93] = [
     "aten.multinomial.default",
     "aten.native_dropout.default",
     "aten.nll_loss_forward.default",
-    "aten.nonzero.default",
     // §7.16: norm_scalaropt_dim -> norm_pow_walk -> read_flat
     "aten.norm.ScalarOpt_dim",
-    "aten.one_hot.default",
     "aten.pow.Scalar",
     "aten.pow.Tensor_Tensor",
     "aten.prod.default",
@@ -844,7 +840,6 @@ pub const MPS_HOST_READBACK_OPS: [&str; 93] = [
     "aten.stft.center",
     "aten.stft.default",
     // §7.16: topk_default -> order_along -> read_flat
-    "aten.topk.default",
     "aten.upsample_bicubic2d.default",
     "aten.upsample_bilinear2d.default",
     "aten.upsample_linear1d.default",
@@ -859,7 +854,6 @@ pub const MPS_HOST_READBACK_OPS: [&str; 93] = [
     "aten.var_mean.correction",
     "aten.var_mean.default",
     "aten.var_mean.dim",
-    "aten.where.default",
 ];
 
 /// The two ops that read device bytes back and are **not** refused, with the
@@ -916,7 +910,7 @@ pub const MPS_READBACK_BUT_ALLOWED: [&str; 2] = [
 /// mps". For all ten it does not: `read_flat` widens to `f64` and Metal has
 /// no double, so `sort` on `float32`/`mps` raises from inside candle. Writing
 /// the comforting sentence would have been the §7.9 `clamp` mistake in prose.
-pub const MPS_HOST_READBACK_NOTES: [(&str, &str); 10] = [
+pub const MPS_HOST_READBACK_NOTES: [(&str, &str); 9] = [
     ("aten.argsort.default", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
     ("aten.argsort.stable", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
     ("aten.floor_divide.Scalar", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
@@ -926,7 +920,6 @@ pub const MPS_HOST_READBACK_NOTES: [(&str, &str); 10] = [
     ("aten.scatter_.src", "int64, int32"),
     ("aten.scatter_.value", "int64, int32"),
     ("aten.sort.default", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
-    ("aten.topk.default", "float32, float16, bfloat16, float64, int64, int32, int8"),
 ];
 
 /// The note for an op, or `None` when it has none.

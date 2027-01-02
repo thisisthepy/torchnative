@@ -37,9 +37,11 @@ through (`v0.1.0-beta3` against `0.1.0b3`, which normalise to the same release
 and are not the same text).
 """
 
+import ast
 import importlib.util
 import pathlib
 import re
+import subprocess
 
 REPO = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())
 WORKFLOW = REPO / ".github/workflows/publish-pypi.yml"
@@ -517,6 +519,40 @@ def test_the_vendored_tree_is_built_once_and_shared():
     assert "vendor_torch.sh" not in build_steps, (
         "a build job re-vendors, so the nine wheels can disagree about the "
         "tree they carry")
+
+
+def test_every_job_that_makes_wheels_works_on_the_tree_that_main_gets():
+    """The tag of 0.1.0b13 failed in every build where the dry run of the same commit was green."""
+    doc = _yaml()
+    if doc is None:
+        return _skip("pyyaml is not installed in this interpreter")
+    for job in ("vendor", "build", "build-ft", "collect"):
+        steps = doc["jobs"][job]["steps"]
+        assert str(steps[0].get("uses", "")).startswith("actions/checkout"), (job, steps[0])
+        command = steps[1].get("run", "")
+        assert "sync-release.sh --source HEAD --dry-run" in command and "rm " in command, (job, steps[1])
+
+
+def test_no_build_script_goes_by_a_file_that_main_does_not_have():
+    """Mentions in comments and messages are fine: only a string that is such a path, or a shell test for one, counts."""
+    listed = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "*.md"], capture_output=True, text=True, check=True).stdout
+    absent = {path for path in listed.split("\0") if re.fullmatch(r"[^/]+\.md|docs/[^/]+\.md", path) and path != "README.md"}
+    absent |= {"AGENTS.md", "PROJECT.md", "docs/SPEC.md"}  # also where this runs on main's own tree
+    names = absent | {pathlib.PurePath(path).name for path in absent if path != "docs/README.md"}
+    found = []
+    scripts = [*(REPO / "scripts/vendor").rglob("*"), *(REPO / "scripts/wheel").rglob("*"), *(REPO / "torchnative/rust").glob("*/build.rs")]
+    for path in scripts:
+        if path.suffix == ".py":
+            tree = ast.parse(path.read_text())
+            found += [(path.name, node.lineno, node.value) for node in ast.walk(tree)
+                      if isinstance(node, ast.Constant) and node.value in names]
+        elif path.suffix in (".sh", ".rs"):
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                code = re.sub(r"(^|\s)(#|//).*", "", line)
+                if not re.match(r"\s*(echo|printf)\b", code):
+                    found += [(path.name, number, name) for name in names if re.search(rf"(?<![\w.]){re.escape(name)}\b", code)]
+    assert len(scripts) > 20, "the scripts are elsewhere now"
+    assert not found, found
 
 
 def test_the_reference_comparison_runs_with_a_real_reference():
