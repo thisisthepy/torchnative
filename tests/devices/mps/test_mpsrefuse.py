@@ -52,12 +52,11 @@ import dtypes as dt_utils  # noqa: E402
 REPO = os.path.join(os.path.join(str(next(p for p in __import__("pathlib").Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())), "tests"),
                     "..")
 
-# The ten, as data, less `topk`, which computes on Metal since #685
+# The ten, as data, less those that compute on Metal since (#685, #730)
 # (test_mpsmoe.py), and less `sort`, `argsort` and `scatter_`, which do since
 # #730 (test_mpsgenerate.py). Grown only by a visible edit here, and asserted in both
 # directions against the artefact's own table.
 NEWLY_REFUSED = (
-    "aten.floor_divide.Scalar",
     "aten.floor_divide.default",
     "aten.linalg_vector_norm.default",
     "aten.norm.ScalarOpt_dim",
@@ -299,7 +298,7 @@ def test_no_newly_refused_op_answers_any_mps_dtype():
                 raise AssertionError(
                     "%s answered on mps at %s -- the host-readback gate is "
                     "name-based and must fire for every dtype" % (op, dtype))
-    assert checked >= 40, (
+    assert checked >= 8 * len(NEWLY_REFUSED) - 6, (
         "only %d (op, dtype) pairs reached the gate; the operands stopped "
         "building on Metal and this test has quietly become empty" % checked)
 
@@ -340,7 +339,7 @@ def test_every_dtype_a_refusal_note_advertises_agrees_on_the_cpu():
                 "index": _INDEX,
             }
             plan.append((key, op, dtype))
-    assert len(plan) >= 40, len(plan)
+    assert len(plan) >= 15, len(plan)
 
     upstream = _oracle(payload)
     bad = []

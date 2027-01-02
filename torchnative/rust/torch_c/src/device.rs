@@ -723,7 +723,7 @@ fn shim_same_device(left: PyDevice, right: PyDevice) -> bool {
 /// third category. It would create a state `_metal_counters()` cannot tell
 /// from a real fallback -- the instrument §7.14 was built on -- and
 /// `MPS_READBACK_BUT_ALLOWED` is deliberately two names for that reason.
-pub const MPS_HOST_READBACK_OPS: [&str; 68] = [
+pub const MPS_HOST_READBACK_OPS: [&str; 67] = [
     // **Ten left on 2026-10-03 by being rewritten onto the device** (issue
     // #29, greedy `generate` on mps): `argmax.default`, `max.default`,
     // `min.default`, `max.dim`, `min.dim` (through `first_extremum_index`,
@@ -766,7 +766,6 @@ pub const MPS_HOST_READBACK_OPS: [&str; 68] = [
     "aten.expm1.default",
     "aten.expm1_.default",
     // §7.16: floor_divide_scalar -> floor_divide_impl -> read_flat
-    "aten.floor_divide.Scalar",
     // §7.16: floor_divide_default -> floor_divide_impl -> read_flat
     "aten.floor_divide.default",
     "aten.fmod.Scalar",
@@ -887,7 +886,7 @@ pub const MPS_READBACK_BUT_ALLOWED: [&str; 3] = [
 /// computed in a separate subprocess -- so a note that drifts away from what
 /// the build does turns the gate red rather than misdirecting a user.
 ///
-/// It covers four of the ten names the deepened derivation added
+/// It covers three of the ten names the deepened derivation added
 /// (docs/devices/matrix.md §7.16; the others compute on the device since) and
 /// no others. The other entries
 /// predate the note mechanism and carry the generic wording; extending the
@@ -897,8 +896,7 @@ pub const MPS_READBACK_BUT_ALLOWED: [&str; 3] = [
 /// mps". It does not: `read_flat` widens to `f64` and Metal has no double, so
 /// without the refusal `norm` on `float32`/`mps` raises from inside candle. Writing
 /// the comforting sentence would have been the §7.9 `clamp` mistake in prose.
-pub const MPS_HOST_READBACK_NOTES: [(&str, &str); 4] = [
-    ("aten.floor_divide.Scalar", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
+pub const MPS_HOST_READBACK_NOTES: [(&str, &str); 3] = [
     ("aten.floor_divide.default", "float32, float16, bfloat16, float64, int64, int32, int8"),
     ("aten.linalg_vector_norm.default", "float32, float16, bfloat16, float64"),
     ("aten.norm.ScalarOpt_dim", "float32, float16, bfloat16, float64"),

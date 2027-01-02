@@ -162,6 +162,12 @@ SCATTER(8, ulong)
 kernel void tn_bitwise(
     device const long *a [[buffer(0)]], device const long *b [[buffer(1)]], device long *out [[buffer(2)]],
     constant uint &kind [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (kind == 3) {  // a / b towards minus infinity; b is not 0, and the smallest number by -1 is itself
+        if (b[i] == -1) { out[i] = long(0ul - ulong(a[i])); return; }
+        const long q = a[i] / b[i], r = a[i] - q * b[i];
+        out[i] = r != 0 && (r < 0) != (b[i] < 0) ? q - 1 : q;
+        return;
+    }
     out[i] = kind == 0 ? a[i] & b[i] : kind == 1 ? a[i] | b[i] : a[i] ^ b[i];
 }
 
