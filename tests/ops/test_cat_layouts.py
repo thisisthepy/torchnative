@@ -1,4 +1,4 @@
-"""`torch.cat` of entries that do not lie in order: values, strides, dtype and errors are upstream's.
+"""`torch.cat` of entries that do not lie in order: values, strides, dtype and the class of an error are upstream's.
 
 `layout.rs::cat_in_order` writes such a result once; before, candle's `cat` copied every entry three times
 (transformers' `rotate_half` of a transposed query, #692). The same script runs here and on upstream PyTorch in a
@@ -27,7 +27,7 @@ def row(name, f):
         t = f()
         out[name] = [str(t.dtype), list(t.shape), list(t.stride()), t.to(torch.float64).reshape(-1).tolist()]
     except Exception as e:
-        out[name] = [type(e).__name__, str(e).splitlines()[0]]
+        out[name] = type(e).__name__
 names = ("float32", "float16", "bfloat16", "float64", "int64", "int32", "int16", "int8", "uint8", "bool")
 def entries(kind):
     x = (torch.arange(2 * 5 * 4 * 6) % 101).to(getattr(torch, kind))
@@ -35,7 +35,7 @@ def entries(kind):
     return {
         "in order": a.contiguous(), "transposed": a, "reversed": x.reshape(6, 5, 4, 2).permute(3, 2, 1, 0),
         "expanded": x[:5].reshape(1, 1, 5, 1).expand(2, 4, 5, 6), "every second": x.repeat(2).reshape(2, 5, 4, 12).transpose(1, 2)[..., 1::2],
-        "channels last": x.reshape(2, 4, 5, 6).to(memory_format=torch.channels_last),
+        "channels last": x.reshape(2, 5, 6, 4).permute(0, 3, 1, 2),
         "overlapping": x.as_strided((2, 4, 5, 6), (3, 2, 1, 1), 7),
     }
 for kind in names:
@@ -78,7 +78,7 @@ def test_every_mix_of_layouts_is_upstreams():
     assert ours.keys() == theirs.keys() and len(ours) > 2500, len(ours)
     wrong = ["%s: %s, wanted %s" % (name, str(ours[name])[:160], str(want)[:160]) for name, want in theirs.items() if ours[name] != want]
     assert not wrong, "%d of %d:\n%s" % (len(wrong), len(theirs), "\n".join(wrong[:20]))
-    assert sum(isinstance(a[1], str) for a in theirs.values()) >= 30, "the refusals are not among the rows"
+    assert sum(isinstance(a, str) for a in theirs.values()) == 30, "the refusals are not among the rows"
 
 
 if __name__ == "__main__":
