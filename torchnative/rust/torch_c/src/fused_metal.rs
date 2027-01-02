@@ -213,7 +213,7 @@ METAL_FUNC void attend_half(
     for (int i = first; i < D; i += groups * 32) {
         float x = 0.0f;
         for (int g = 0; g < groups; g++) x += parts[g * D + i] * exp(bests[g] - top);
-        out[head * D + i] = x / all;
+        out[head * D + i] = all == 0.0f ? 0.0f : x / all;  // 0 if every key is masked (#729)
     }
 }
 #define ATTEND_HALF(D, G) \

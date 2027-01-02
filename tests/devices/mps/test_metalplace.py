@@ -575,7 +575,7 @@ def test_eight_operators_answer_an_mps_dispatch_from_the_host():
             "exists to prevent." % (op, dtype, d))
 
     # The others compute on Metal since #685 (test_mpsmoe.py) and #730.
-    assert len(seen) == len(_HOST_COMPUTED_ON_MPS) == 2, sorted(seen)
+    assert len(seen) == len(_HOST_COMPUTED_ON_MPS) == 1, sorted(seen)
 
     # And the two the *source* derivation added on its own are on the list
     # too. They are asserted here rather than in the loop because no counter
