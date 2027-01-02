@@ -164,9 +164,11 @@ for t, v in types.items():
         for n in (0, 1, 2, -3):
             put("and %s %d" % (t, n), lambda: x & n); put("or %s %d" % (t, n), lambda: x | n); put("xor %s %d" % (t, n), lambda: x ^ n)
         for n in (1, 2, -3, -1): put("floor %s %d" % (t, n), lambda: torch.floor_divide(x, n))
+        if t != "bool":
+            for n in (1, 2, -3, -1): put("rest %s %d" % (t, n), lambda: x % n)
         put("or a bool %s" % t, lambda: x | True)
         put("and tensor %s" % t, lambda: x & other); put("xor tensor %s" % t, lambda: x ^ other)
-put("floor of the smallest", lambda: torch.floor_divide(T([-2**63, -7, 7], "int64"), -1)); put("floor by 0", lambda: torch.floor_divide(T([1], "int64"), 0))
+put("floor of the smallest", lambda: torch.floor_divide(T([-2**63, -7, 7], "int64"), -1)); put("rest of the smallest", lambda: T([-2**63, -7, 7], "int64") % -1); put("floor by 0", lambda: torch.floor_divide(T([1], "int64"), 0))
 put("numpy names", lambda: (torch.any(T(B, "bool"), axis=1), T(B, "bool").all(axis=0, keepdims=True), torch.sum(T(S, "int64"), axis=1)))
 for t in ("int64", "bool"): put("flip %s" % t, lambda: (T(I if t == "int64" else B, t).flip(1), T(B, t).t().flip([0, 1])))
 put("wrap", lambda: T([2**62, 3, 5, 7], "int64").prod()); put("wrap8", lambda: T([100, 3], "int8").prod(dim=0, dtype=torch.int8))
@@ -284,13 +286,14 @@ def test_the_operators_compute_on_the_device():
     moved = {"aten." + n for n in (
         "sort.default sort.stable argsort.default argsort.stable scatter.src scatter.value scatter_.src scatter_.value "
         "prod.default prod.dim_int _log_softmax.default max.other min.other maximum.default minimum.default "
-        "bitwise_and.Scalar bitwise_or.Scalar bitwise_xor.Scalar floor_divide.Scalar multinomial.default").split()}
+        "bitwise_and.Scalar bitwise_or.Scalar bitwise_xor.Scalar floor_divide.Scalar remainder.Scalar multinomial.default").split()}
     assert not refused & moved, sorted(refused & moved)
     mods = test_shim._all_rs_modules()
     if mods is not None:
         bodies = mods["aten"][0]
         for half, routers in {"sort_on_host": {"sort_default", "sort_stable"}, "argsort_on_host": {"argsort_core"},
-                              "bitwise_scalar_on_host": {"bitwise_scalar"}, "floor_divide_scalar_on_host": {"floor_divide_scalar"}, "extremum_other_on_host": {"extremum_other"},
+                              "bitwise_scalar_on_host": {"bitwise_scalar"}, "floor_divide_scalar_on_host": {"floor_divide_scalar"},
+                              "remainder_scalar_on_host": {"remainder_scalar"}, "extremum_other_on_host": {"extremum_other"},
                               "log_softmax_on_host": {"log_softmax_default"}, "prod_on_host": {"prod"},
                               "scatter_src_on_host": {"scatter_src"}, "scatter_value_on_host": {"scatter_value"}}.items():
             callers = {fn for fn, body in bodies.items() if half in test_shim._CALL_IN_MODULE.findall(body)}
@@ -304,7 +307,7 @@ def test_the_operators_compute_on_the_device():
     i = _C._tensor_from_flat([0, 1, 1, 0], [2, 2], _C.int64, mps)
     for op, args in (("sort.default", (x, 1)), ("argsort.default", (x, 1)), ("scatter.src", (x, 1, i, x)), ("scatter.value", (x, 1, i, 2.0)),
                      ("prod.dim_int", (x, 1)), ("_log_softmax.default", (x, 1, False)), ("max.other", (x, x)), ("minimum.default", (x, x)),
-                     ("bitwise_or.Scalar", (i, 4)), ("floor_divide.Scalar", (i, 2)), ("multinomial.default", (x, 1))):
+                     ("bitwise_or.Scalar", (i, 4)), ("floor_divide.Scalar", (i, 2)), ("remainder.Scalar", (i, 2)), ("multinomial.default", (x, 1))):
         before = dict(_C._metal_counters())
         _C._aten_dispatch("aten." + op, *args)
         after = _C._metal_counters()
