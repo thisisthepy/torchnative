@@ -247,6 +247,59 @@ def test_index_copy_on_mps_writes_the_slices_and_copies_nothing_else():
         assert torch.equal(here, there.cpu())
 
 
+def test_a_step_s_boolean_mask_reaches_attention_as_it_is_and_agrees_with_the_cpu():
+    """A static cache has a key for all there is room for. A step gave attention the additive mask, and
+    the kernel for it reads every key: half the GPU's time of a token (#712)."""
+    torch = _need()
+    attend = torch.nn.functional.scaled_dot_product_attention
+    torch.manual_seed(0)
+
+    def two_layers(q, k, v, keep):
+        return attend(q, k, v, attn_mask=keep) + attend(q * 0.5, k, v, attn_mask=keep)
+
+    for batch, kv, d, room, rows in ((1, 4, 32, 200, 1), (1, 2, 64, 1024, 1), (2, 2, 64, 200, 1), (1, 4, 48, 200, 1), (1, 4, 32, 200, 3)):
+        q, k, v = (torch.randn(batch, h, n, d) for h, n in ((4, rows), (kv, room), (kv, room)))
+        # The first sequence holds 70 keys, the second 70 with 9 of padding before them, per head a hole.
+        keep = torch.zeros(batch, 4, rows, room, dtype=torch.bool)
+        for b in range(batch):
+            keep[b, :, :, 9 * b:70] = True
+        for name, mask in (("shared", keep[:, :1]), ("by head", torch.cat([keep[:, :3], keep[:, 3:] & (torch.arange(room) != 20)], 1)),
+                           ("nothing", keep[:, :1] & False)):
+            args = [t.to("mps") for t in (q, k.repeat_interleave(4 // kv, 1), v.repeat_interleave(4 // kv, 1), mask)]
+            with torch.no_grad():
+                want = two_layers(q, k.repeat_interleave(4 // kv, 1), v.repeat_interleave(4 // kv, 1), mask)
+                torch._C._capture_begin(args, in_place=True)
+                trace = torch._C._capture_end([two_layers(*args)])
+                torch._C._capture_replay_counters(reset=True)
+                before = torch._C._metal_counters()["compute_encoders"]
+                (have,) = trace.replay(args)
+                after = torch._C._metal_counters()["compute_encoders"]
+            assert torch._C._capture_replay_counters()["narrow_masks"] == (rows == 1), (name, rows)
+            # A product, two attentions and a sum; a second sequence's mask is made dense first.
+            # A head of 48 has no kernel for one row and gets the additive mask.
+            assert rows > 1 or d == 48 or after - before <= 4 + 2 * (batch > 1), (name, batch, after - before)
+            have = have.cpu()
+            assert torch.equal(have.isnan(), want.isnan()), (name, batch, d, rows)
+            if name != "nothing":
+                assert (have - want).abs().max().item() < 2e-5, (name, batch, d, rows)
+
+
+def test_a_small_result_is_written_in_place_without_a_blit():
+    """A static cache counts its tokens with `add_(1)`; the blit ended the encoder in every layer (#712)."""
+    torch = _need()
+    for dtype in (torch.int64, torch.float32, torch.float16, torch.bool):
+        whole = (torch.arange(12) % 5).to(dtype)
+        here, there = whole.clone(), whole.to("mps")
+        before = torch._C._metal_counters()["blit_encoders"]
+        for t in (here, there):
+            t[3:4].copy_(t[7:8] if dtype == torch.bool else t[7:8] * 2)
+            if dtype != torch.bool:
+                t[5:9].add_(1)
+        after = torch._C._metal_counters()["blit_encoders"]
+        assert after - before <= 1, (dtype, after - before)  # a source of the same storage is copied first
+        assert torch.equal(here, there.cpu()), dtype
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_mpscompile")
