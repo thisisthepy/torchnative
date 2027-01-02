@@ -95,7 +95,8 @@ pub fn eligible(
     if l == 1 {
         !is_causal && VECTOR_HEAD_DIMS.contains(&d)
     } else {
-        (!is_causal || l == s) && FULL_HEAD_DIMS.contains(&d)
+        // No pipeline can be made of the float32 kernel for a head of 256 (#727).
+        (!is_causal || l == s) && FULL_HEAD_DIMS.contains(&d) && !(d == 256 && q.dtype() == DType::F32)
     }
 }
 
