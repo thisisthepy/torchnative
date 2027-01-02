@@ -117,6 +117,20 @@ def test_a_model_that_stays_uncompiled_says_so_once():
     finally:
         logger.removeHandler(handler)
         background.stop()
+def test_a_quantised_model_is_compiled_though_the_original_is_gone():
+    """`model = in_background(model)`. The copy's layers used to find their weights through the original's (#741)."""
+    with _float16("0"):
+        for fmt in ("q4_0", "q8_0"):
+            model, ids = _model(fmt), _prompts()[1]
+            want = _ask(model, ids)
+            model = in_background(model)
+            gc.collect()
+            assert torch.equal(_ask(model, ids), want)
+            background, engine = _state(model)
+            assert background.wait(300), background.error
+            hits = engine.stats["hit"]
+            assert torch.equal(_ask(model, ids), want) and engine.stats["hit"] == hits + 8, engine.stats
+            background.stop()
 
 
 def test_only_the_compiling_thread_is_compiling():

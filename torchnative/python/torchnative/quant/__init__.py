@@ -111,6 +111,23 @@ _LAYERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count(1)
 
 
+def _take_handle(layer):
+    layer._handle = next(_HANDLES)
+    _LAYERS[layer._handle] = layer
+
+
+class _ByHandle:
+    """A layer that a compiled forward finds by its handle. A copy, or one that was pickled, takes a handle of its own:
+    with the original's it would find the original's weight, and nothing once the original is gone."""
+
+    __slots__ = ()
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if "_handle" in vars(self):
+            _take_handle(self)
+
+
 @torch.library.custom_op("torchnative::quantized_linear", mutates_args=())
 def _quantized_linear_op(x: torch.Tensor, handle: int) -> torch.Tensor:
     layer = _LAYERS[handle]
@@ -136,7 +153,7 @@ def _(x, handle):
     return x.new_empty((*x.shape[:-1], _LAYERS[handle].out_features))
 
 
-class QuantizedLinear(torch.nn.Module):
+class QuantizedLinear(_ByHandle, torch.nn.Module):
     """`nn.Linear` with a block-quantised weight.
 
     Interface-compatible with what a transformer actually calls: `forward`,
@@ -175,8 +192,7 @@ class QuantizedLinear(torch.nn.Module):
         # returns a plain `torch.Tensor` and never a `Parameter`.
         self.qweight = qweight
         self.bias = bias
-        self._handle = next(_HANDLES)
-        _LAYERS[self._handle] = self
+        _take_handle(self)
 
     @classmethod
     def from_linear(cls, mod, fmt):
@@ -305,7 +321,7 @@ def _(ids, handle):
     return ids.new_empty((*ids.shape, _LAYERS[handle].embedding_dim), dtype=torch.float32)
 
 
-class QuantizedEmbedding(torch.nn.Embedding):
+class QuantizedEmbedding(_ByHandle, torch.nn.Embedding):
     """`nn.Embedding` that reads its rows from a block-quantised weight.
 
     A tied model needs its table once: `lm_head` multiplies by the blocks and
@@ -340,8 +356,7 @@ class QuantizedEmbedding(torch.nn.Embedding):
         module.qweight = None
         module._adopted = False
         module._pending = (fmt, tuple(readers))
-        module._handle = next(_HANDLES)
-        _LAYERS[module._handle] = module
+        _take_handle(module)
         return module
 
     @classmethod
