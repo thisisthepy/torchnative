@@ -9,10 +9,6 @@ use crate::sha256::sha256;
 const FIXTURE: &[u8] = include_bytes!("../tests/tiny.tnweights");
 const PLAN: &[u8] = include_bytes!("../tests/tiny.tnplan");
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
-}
-
 fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }

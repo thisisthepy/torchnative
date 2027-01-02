@@ -104,7 +104,7 @@ pub enum Dtype {
 }
 
 impl Dtype {
-    fn from_code(code: u8) -> Option<Dtype> {
+    pub(crate) fn from_code(code: u8) -> Option<Dtype> {
         Some(match code {
             1 => Dtype::Float16,
             2 => Dtype::BFloat16,
