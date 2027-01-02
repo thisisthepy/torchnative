@@ -26829,6 +26829,7 @@ _HOST_HALF = ("the CPU half of a kernel, reached only from the router `%s` when 
               "caller and counts an mps call's downloads (#685).")
 
 _MPS_READBACK_EXEMPT = {
+    "half_power_on_host": _HOST_HALF % "pow_tensor_scalar",
     "rms_norm_rows": "the host branch of the replay's fused RMSNorm; its only "
                      "caller, `rms_norm_f32_fused`, returns before it unless "
                      "both operands are on the CPU (Metal takes "
