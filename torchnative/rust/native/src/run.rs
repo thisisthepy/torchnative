@@ -2,7 +2,7 @@
 //! sequence, CPU. Each operation is the computation that `torch._C` does for it, so the logits have the bits of a
 //! compiled call in Python.
 //!
-//! A graph runs only for the lengths that its plan names. What this file does not know is an error with its
+//! A graph runs only for the lengths for which Python runs it, which its plan names. What this file does not know is an error with its
 //! name, when the model is opened and not in the middle of an answer.
 
 use std::collections::HashMap;
@@ -219,8 +219,7 @@ impl Ready {
     }
 
     fn takes(&self, rows: usize, room: usize) -> bool {
-        let [l0, l1, r0, r1] = self.graph.valid;
-        (l0..=l1).contains(&(rows as i64)) && (r0..=r1).contains(&(room as i64))
+        self.graph.serves(rows as i64, room as i64)
     }
 }
 
@@ -233,9 +232,8 @@ impl Session<'_> {
     /// The most tokens that one `step` takes now; 0 where no graph of the plan fits.
     pub fn max_rows(&self) -> usize {
         let fits = |g: &&Ready| g.has_mask() || self.length == 0;
-        let room = (self.room - self.length) as i64;
-        self.model.graphs.iter().filter(fits).filter(|g| (g.graph.valid[2]..=g.graph.valid[3]).contains(&(self.room as i64)))
-            .filter(|g| g.graph.valid[0] <= room).map(|g| g.graph.valid[1].min(room) as usize).max().unwrap_or(0)
+        let graphs: Vec<&Ready> = self.model.graphs.iter().filter(fits).collect();
+        (1..=self.room - self.length).rev().find(|&rows| graphs.iter().any(|g| g.takes(rows, self.room))).unwrap_or(0)
     }
 
     /// Appends `tokens` to the sequence and gives the logits after the last one.

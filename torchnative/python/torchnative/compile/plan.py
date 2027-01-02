@@ -26,8 +26,10 @@ What is proved, and what is not
     `NotAffine`. The kept file proves the fit at these records, and at the recorded call once
     more (it answers it with the same bits before anything is written); that is all. So a plan
     is valid for the L and R it records and, for a line or plane, for the closed range between
-    the smallest and the largest recorded value, and it says so; a wider range is a claim that
-    a later step has to prove. L and R of a record are read off its inputs (`input_ids` size 1 and
+    the smallest and the largest recorded value, and it says so. Python itself uses such a graph
+    beyond them, wherever the conditions of the kept file hold, and the plan says that too (section
+    `LIMT`): the conditions on sizes, each as `c + a*L + b*R >= 0`. Where one of them has a form that
+    this file does not read, the plan has no such section and only the recorded range is left. L and R of a record are read off its inputs (`input_ids` size 1 and
     the keys of the cache of layer 0 size 2), not guessed.
 
 What the kept file does not say, and a plan therefore does not
@@ -516,6 +518,48 @@ def _typed(value, type_, op, name, where):
     return value
 
 
+_SIZE_TERM = re.compile(r"(L\[.+)\.size\(\)\[(\d+)\]|(-?\d+)")
+_COMPARED = re.compile(r"(.+?) (<=|>=|==|<|>) (.+)")
+
+
+def _limits(graph, tensor_places, g, points):
+    """The sizes for which Python uses the graph, as integers `(c, a, b)` that must not be negative, or None where
+    a condition is not understood. Conditions on a weight's size hold for the weights the plan names."""
+    shapes = {place: entry[4] for place, entry in zip(tensor_places, g.inputs)}
+
+    def term(text):
+        found = _SIZE_TERM.fullmatch(text)
+        if found is None:
+            return None
+        if found[3] is not None:
+            return (int(found[3]), 0, 0)
+        shape = shapes.get(found[1])
+        return shape[int(found[2])] if shape is not None and int(found[2]) < len(shape) else None
+
+    limits = [(-1, 1, 0), (-1, 0, 1)]
+    ls, rs = {p[0] for p in points}, {p[1] for p in points}
+    for axis, seen in (((1, 0), ls), ((0, 1), rs)):
+        if len(seen) == 1:   # no record says what another length would change
+            at, = seen
+            limits += [(-at, *axis), (at, *(-x for x in axis))]
+    for text in graph["conditions"]:
+        # The strides are those of a cache laid out row after row, which is the only one a program makes.
+        if ".size()" not in text and ".shape" not in text and ".numel()" not in text or ".stride()" in text:
+            continue
+        found = _COMPARED.fullmatch(text)
+        left, right = (term(found[1]), term(found[3])) if found else (None, None)
+        if left is None or right is None:
+            return None
+        less = tuple(r - l for l, r in zip(left, right))
+        more = tuple(-d for d in less)
+        below = lambda d: (d[0] - 1, d[1], d[2])
+        limits += {"<=": [less], "<": [below(less)], ">=": [more], ">": [below(more)], "==": [less, more]}[found[2]]
+    limits = sorted({d for d in limits if d[1] or d[2] or d[0] < 0})
+    if any(evaluate(d, *point) < 0 for d in limits for point in points):
+        raise RecordsDiffer("RecordsDiffer: a record is outside the conditions of its own graph")
+    return limits
+
+
 class _Graph:
     pass
 
@@ -598,6 +642,7 @@ def _build_graph(index, graph, data):
         dtype, shape = check_meta([t["constants"][at][1:] for t in traces], f"{name} constant {at}")
         g.consts.append((f"{module}.{attr}", QUANTISED if attr == "qweight" else DENSE, dtype, shape))
 
+    g.limits = _limits(graph, tensor_places, g, points)
     g.nodes = []
     for at in range(len(t0["nodes"])):
         where = f"{name} node {at}"
@@ -776,6 +821,9 @@ def build_plan(data):
     used = sorted({op.number for g in graphs for op, _, _ in g.nodes})
     versions = _u32(len(used)) + b"".join(struct.pack("<HH", n, _BY_NUMBER[n].version) for n in used)
     payload = _section(b"OPVR", versions) + b"".join(_section(b"GRPH", _graph_bytes(g)) for g in graphs)
+    for at, g in enumerate(graphs):
+        if g.limits is not None:
+            payload += _section(b"LIMT", _u32(at) + _u32(len(g.limits)) + b"".join(_affine(d) for d in g.limits))
     head = MAGIC + struct.pack("<IIQ", FORMAT, MIN_READER, len(payload)) + hashlib.sha256(payload).digest()
     return head + payload
 
