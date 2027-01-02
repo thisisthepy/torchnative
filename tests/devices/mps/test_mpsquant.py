@@ -103,7 +103,7 @@ if req["case"] == "move":
     out["encoders"] = torch._C._metal_counters()["compute_encoders"] - c0
     out["out_device"] = str(got.device)
     out["exact"] = f32(got.cpu()) == f32(want)
-    out["slices"] = [torch.equal(model(xm[a:b]), got[a:b]) for a, b in ((0, 2), (1, 3), (1, 2), (2, 3))]
+    out["slices"] = [f32(model(xm[a:b]).cpu()) == f32(want[a:b]) for a, b in ((0, 2), (1, 3), (1, 2), (2, 3))]
     model.to("cpu")
     out["device_back"] = str(layer.qweight.device)
     out["blob_back"] = bytes(torch._C._quantized_blob(layer.qweight)) == blob
