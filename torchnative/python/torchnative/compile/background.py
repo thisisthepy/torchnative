@@ -21,7 +21,7 @@ import time
 
 from .drafter import _HELD, CompiledDrafter
 from .drafting import cache_argument, cache_name, let_crop, on_this_thread, unread
-from .half import half_layer, is_static, kept_type, settle
+from .half import asked_type, half_layer, is_static, kept_type, plain_on, settle
 
 logger = logging.getLogger(__name__)
 
@@ -218,12 +218,12 @@ def _leaving_the_seed():
 _FIRST_ROOM = 1024
 
 
-def _layer_class(config, dtype=None):
+def _layer_class(config, dtype=None, device=None):
     """What a `static_cache` is made of."""
     import torch
     from transformers.cache_utils import StaticLayer
 
-    return half_layer() if kept_type(config, dtype) == torch.float16 else StaticLayer
+    return half_layer() if kept_type(config, dtype, device) == torch.float16 else StaticLayer
 
 
 def static_cache(config, max_cache_len, dtype=None):
@@ -247,7 +247,8 @@ def static_cache(config, max_cache_len, dtype=None):
     cache. `generate` of a model from `in_background` does it there too (`_spell_out`); for
     another model, feed the first token of such a prompt in a call of its own.
 
-    **float32 keys and values are kept in float16** on 64-bit ARM, which halves the memory of a
+    **float32 keys and values are kept in float16** on the CPU of 64-bit ARM (on `mps` only if you ask, with
+    `dtype=torch.float16` or `TORCHNATIVE_KV_FLOAT16=1`), which halves the memory of a
     conversation and what attention reads of it. A cache that `generate` of a model from
     `in_background` uses before the graphs are there is in float32 until then. `dtype=torch.float32` or `TORCHNATIVE_KV_FLOAT16=0`
     keeps them as they are; `half.kept_type` has the whole rule."""
@@ -258,6 +259,10 @@ def static_cache(config, max_cache_len, dtype=None):
     cache = StaticCache(config=config, max_cache_len=room)
     kind = _layer_class(config, dtype)
     cache.layers = [kind(room) if type(layer) in (StaticLayer, StaticSlidingWindowLayer) else layer for layer in cache.layers]
+    if dtype is None and asked_type() is None:
+        for layer in cache.layers:
+            if type(layer) is half_layer():
+                layer.unasked = True
     cache.torchnative_most = limit
     cache.torchnative_settles = dtype is None
     let_crop(cache)
@@ -393,6 +398,7 @@ def _with_room(prepare, background=None, borrows=False):
             _make_room(cache, max(input_ids.shape[-1], length))
             check_room(cache, input_ids.shape[-1], whole=True)
             if background is not None:
+                plain_on(cache, background.model.device)
                 layers = background.layers_for(cache) if input_ids.shape[0] == 1 else None
                 compiled = bool(layers) and background.serves(cache)
                 settle(cache, compiled)
@@ -542,7 +548,7 @@ class BackgroundCompile:
         self.error = None
         # The class of the layers -> layer -> the shape, dtype and device of its keys and values (`_note_sizes`).
         self.sets = {}
-        self._making = _layer_class(model.config.get_text_config(decoder=True))  # the set the thread is at
+        self._making = _layer_class(model.config.get_text_config(decoder=True), device=model.device)  # the set the thread is at
         self._asked = [self._making]  # those it comes to next
         self._made, self._used, self._failed = {}, set(), set()  # class -> its entries in the engine; classes
         self._lock = threading.Lock()  # of the above
