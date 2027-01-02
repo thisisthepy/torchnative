@@ -697,7 +697,41 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
     if a.len() < (m - 1) * lhs_rs + k {
         return None;
     }
+    Some(multiply(a, lhs_rs, b, rhs_cs, m, k, n))
+}
 
+/// `try_mm` for a weight that is no tensor: `n` columns of `k` values each, one after the other, where they lie (a
+/// mapped file). `lhs` is `float32`. The bits are those of the same weight as a `float32` tensor.
+#[cfg(tn_native)]
+pub fn try_mm_lying(lhs: &Tensor, weight: Lying<'_>, n: usize) -> Option<candle_core::Result<Tensor>> {
+    let (m, k) = lhs.dims2().ok()?;
+    let b = match weight {
+        Lying::F32(v) => Weight::F32(v),
+        Lying::Bf16(v) => Weight::Bf16(v),
+    };
+    let on = ENABLED.load(Ordering::Relaxed) && routed() && matches!(lhs.device(), Device::Cpu);
+    if !on || m == 0 || n == 0 || m > MAX_ROWS || k < MIN_DEPTH || b.len() != n * k || lhs.layout().stride()[1] != 1 {
+        return None;
+    }
+    let (guard, layout) = lhs.storage_and_layout();
+    let Storage::Cpu(CpuStorage::F32(v)) = &*guard else { return None };
+    let (a, lhs_rs) = (v.get(layout.start_offset()..)?, layout.stride()[0]);
+    if a.len() < (m - 1) * lhs_rs + k {
+        return None;
+    }
+    Some(multiply(a, lhs_rs, b, k, m, k, n))
+}
+
+/// The weight of `try_mm_lying`.
+#[cfg(tn_native)]
+pub enum Lying<'a> {
+    F32(&'a [f32]),
+    Bf16(&'a [half::bf16]),
+}
+
+/// The product itself; the callers have checked that every row and column read exists.
+#[allow(clippy::too_many_arguments)]
+fn multiply(a: &[f32], lhs_rs: usize, b: Weight<'_>, rhs_cs: usize, m: usize, k: usize, n: usize) -> candle_core::Result<Tensor> {
     let mut dst = vec![0f32; m * n];
     // The split is sized by the `float32` weight the bodies read: a reduced
     // weight streams half the bytes but is widened first, so its work per
@@ -749,7 +783,7 @@ pub fn try_mm(lhs: &Tensor, rhs: &Tensor) -> Option<candle_core::Result<Tensor>>
             });
         }
     }
-    Some(Tensor::from_vec(dst, (m, n), &Device::Cpu))
+    Tensor::from_vec(dst, (m, n), &Device::Cpu)
 }
 
 /// Columns `col_start..col_end` against the weight as stored. `float32` goes
