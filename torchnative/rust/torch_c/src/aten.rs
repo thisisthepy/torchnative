@@ -29724,7 +29724,7 @@ fn index_add_on_device(
                 })
                 .map_err(e)?;
             let first = index_extremes(op, &[&places])?[0] as usize;
-            let bad = index_validation_readback(op, &picks.narrow(0, first, 1).map_err(e)?)?[0];
+            let bad = index_extremes(op, &[&picks.narrow(0, first, 1).map_err(e)?])?[0];
             return Err(index_add_out_of_range(bad, dims.len(), dim, extent));
         }
     }
