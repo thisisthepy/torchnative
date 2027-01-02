@@ -5,7 +5,7 @@
 //! A graph runs only for the lengths for which Python runs it, which its plan names. What this file does not know is an error with its
 //! name, when the model is opened and not in the middle of an answer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -36,6 +36,55 @@ impl AsRef<[u8]> for Piece {
 enum Held {
     Dense(Tensor),
     Blocks(Arc<QTensor>),
+    Table(Arc<Table>),
+}
+
+/// The table of words, which stays in the file: the rows that a call looks up are converted, and the output layer that
+/// shares it multiplies with it where it lies. It is the largest dense tensor of a model.
+struct Table {
+    piece: Piece,
+    stored: DType,
+    seen: DType,
+    rows: usize,
+    columns: usize,
+}
+
+impl Table {
+    fn rows(&self, ids: &[i64]) -> Result<Tensor> {
+        let (all, row) = (self.piece.as_ref(), self.columns * self.stored.size_in_bytes());
+        let mut bytes = Vec::with_capacity(ids.len() * row);
+        for &id in ids {
+            match usize::try_from(id) {
+                Ok(id) if id < self.rows => bytes.extend_from_slice(&all[id * row..][..row]),
+                _ => bail!("token {id} is not in a table of {} rows", self.rows),
+            }
+        }
+        reduced::to_dtype(&Tensor::from_raw_buffer(&bytes, self.stored, &[ids.len(), self.columns], &Device::Cpu)?, self.seen)
+    }
+
+    /// `x` (a few rows of `float32`) times the turned table. Without the kernel for a few rows, the table is copied for the call.
+    fn times(&self, x: &Tensor) -> Result<Tensor> {
+        let bytes = self.piece.as_ref();
+        // SAFETY: every bit pattern is a number of these types; `align_to` takes care of the alignment.
+        let lying = unsafe {
+            match self.stored {
+                DType::BF16 => skinny_gemm::Lying::Bf16(bytes.align_to().1),
+                _ => skinny_gemm::Lying::F32(bytes.align_to().1),
+            }
+        };
+        if let Some(made) = skinny_gemm::try_mm_lying(x, lying, self.rows) {
+            return made;
+        }
+        let whole = Tensor::from_raw_buffer(bytes, self.stored, &[self.rows, self.columns], &Device::Cpu)?;
+        multiply(x, &reduced::to_dtype(&whole, self.seen)?.t()?)
+    }
+}
+
+fn multiply(x: &Tensor, y: &Tensor) -> Result<Tensor> {
+    match skinny_gemm::try_mm(x, y) {
+        Some(made) => made,
+        None => x.matmul(y),
+    }
 }
 
 /// The operations of `ops.txt` by their names; a plan with another one is refused when it is opened.
@@ -116,8 +165,45 @@ fn references(value: &Value, each: &mut impl FnMut(usize)) {
     }
 }
 
-/// What a tensor of the weights file is for a graph that sees `seen`.
-fn weight(map: &Arc<Mmap>, file: &weights::Weights<'_>, name: &str) -> Result<Held> {
+/// The weights that the graphs look rows up in and read in no other way than as the matrix of a product, as the output
+/// layer does that shares the table of words. `true`: there is such a product.
+fn tables(plan: &Plan) -> HashMap<String, bool> {
+    let (mut looked_up, mut turned, mut read) = (HashSet::new(), HashSet::new(), HashSet::new());
+    fn names(graph: &Graph, value: &Value, to: &mut HashSet<String>) {
+        match value {
+            Value::Input(i) => drop(to.insert(graph.inputs[*i as usize].name.clone())),
+            Value::Const(i) => drop(to.insert(graph.consts[*i as usize].name.clone())),
+            Value::List(values) => values.iter().for_each(|v| names(graph, v, to)),
+            _ => {}
+        }
+    }
+    let name_of = |op: u16| ops::get(op).map_or("", |op| &op.name);
+    for graph in &plan.graphs {
+        // The nodes that something else than a product reads, and not as its matrix.
+        let mut elsewhere = HashSet::from([graph.logits.0 as usize]);
+        for node in &graph.nodes {
+            for (at, arg) in node.args.iter().enumerate() {
+                if !(name_of(node.op) == "matmul" && at == 1) {
+                    references(arg, &mut |n| drop(elsewhere.insert(n)));
+                }
+            }
+        }
+        for (n, node) in graph.nodes.iter().enumerate() {
+            for (at, arg) in node.args.iter().enumerate() {
+                let to = match name_of(node.op) {
+                    "embedding" if at == 0 => &mut looked_up,
+                    "t" if !elsewhere.contains(&n) => &mut turned,
+                    _ => &mut read,
+                };
+                names(graph, arg, to);
+            }
+        }
+    }
+    looked_up.into_iter().filter(|name| !read.contains(name)).map(|name| { let t = turned.contains(&name); (name, t) }).collect()
+}
+
+/// What a tensor of the weights file is for a graph that sees `seen`; `table`: what `tables` says of it.
+fn weight(map: &Arc<Mmap>, file: &weights::Weights<'_>, name: &str, table: Option<bool>) -> Result<Held> {
     let Some(t) = file.get(name) else { bail!("{name:?} is not in the weights file") };
     let dims: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
     let bytes = file.data(t);
@@ -126,9 +212,9 @@ fn weight(map: &Arc<Mmap>, file: &weights::Weights<'_>, name: &str) -> Result<He
         Stored::Q4_0 => Some(GgmlDType::Q4_0),
         _ => None,
     };
+    let from = bytes.as_ptr() as usize - map.as_ptr() as usize;
+    let piece = Piece { map: map.clone(), from, to: from + bytes.len() };
     if let Some(format) = format {
-        let from = bytes.as_ptr() as usize - map.as_ptr() as usize;
-        let piece = Piece { map: map.clone(), from, to: from + bytes.len() };
         let blocks = match t.layout {
             Layout::Plain => shared(format, piece)?,
             Layout::Packed(pack) => {
@@ -148,9 +234,15 @@ fn weight(map: &Arc<Mmap>, file: &weights::Weights<'_>, name: &str) -> Result<He
         Stored::I64 => DType::I64,
         _ => DType::U8,
     };
-    // Dense tensors are copied; only the blocks are read where they are (the tied embedding is the large one).
+    let seen = candle_dtype(t.seen)?;
+    if let (Some(turned), &[rows, columns]) = (table, &dims[..]) {
+        if !turned || (seen == DType::F32 && matches!(stored, DType::F32 | DType::BF16)) {
+            return Ok(Held::Table(Arc::new(Table { piece, stored, seen, rows, columns })));
+        }
+    }
+    // The other dense tensors are copied.
     let tensor = Tensor::from_raw_buffer(bytes, stored, &dims, &Device::Cpu)?;
-    Ok(Held::Dense(reduced::to_dtype(&tensor, candle_dtype(t.seen)?)?))
+    Ok(Held::Dense(reduced::to_dtype(&tensor, seen)?))
 }
 
 impl Model {
@@ -162,12 +254,13 @@ impl Model {
         let map = Arc::new(unsafe { Mmap::map(&std::fs::File::open(weights)?)? });
         let file = weights::parse(&map).map_err(Error::wrap)?;
         file.check(&plan).map_err(Error::wrap)?;
+        let tables = tables(&plan);
         let mut held: HashMap<String, Held> = HashMap::new();
         let mut find = |name: &str| -> Result<Held> {
             if let Some(found) = held.get(name) {
                 return Ok(found.clone());
             }
-            let found = weight(&map, &file, name)?;
+            let found = weight(&map, &file, name, tables.get(name).copied())?;
             held.insert(name.to_string(), found.clone());
             Ok(found)
         };
@@ -336,10 +429,24 @@ impl Run<'_> {
         }
     }
 
+    /// The table that the node `value` turns.
+    fn turned(&self, value: &Value) -> Result<Option<Arc<Table>>> {
+        let Value::Node(n, 0) = value else { return Ok(None) };
+        let (n, ready) = (*n as usize, self.ready);
+        if !matches!(ready.ops[n], Op::T) {
+            return Ok(None);
+        }
+        Ok(match self.held(&ready.graph.nodes[n].args[0]) {
+            Ok(Held::Table(table)) => Some(table),
+            _ => None,
+        })
+    }
+
     fn dense(&self, value: &Value) -> Result<Tensor> {
         match self.held(value)? {
             Held::Dense(t) => Ok(t),
             Held::Blocks(_) => bail!("a quantised weight where the operation reads a dense tensor"),
+            Held::Table(_) => bail!("a table of rows where the operation reads a dense tensor"),
         }
     }
 
@@ -391,10 +498,15 @@ impl Run<'_> {
         let only_f32 = |t: Tensor| if t.dtype() == DType::F32 { Ok(t) } else { bail!("{:?} where only float32 is known", t.dtype()) };
         match op {
             Op::Embedding => {
-                let (weight, ids) = (self.dense(&a[0])?, self.dense(&a[1])?);
-                let mut dims = ids.dims().to_vec();
-                dims.push(weight.dim(1)?);
-                weight.index_select(&ids.flatten_all()?.contiguous()?, 0)?.reshape(dims)
+                let ids = self.dense(&a[1])?;
+                let (mut dims, flat) = (ids.dims().to_vec(), ids.flatten_all()?.contiguous()?);
+                let found = match self.held(&a[0])? {
+                    Held::Table(table) => table.rows(&flat.to_vec1::<i64>()?)?,
+                    Held::Dense(weight) => weight.index_select(&flat, 0)?,
+                    Held::Blocks(_) => bail!("a lookup in a quantised table is not in a program without Python yet"),
+                };
+                dims.push(found.dim(1)?);
+                found.reshape(dims)
             }
             Op::Unsqueeze => {
                 let t = self.dense(&a[0])?;
@@ -506,7 +618,16 @@ impl Run<'_> {
                 }
             }
             Op::Matmul => {
-                let (x, y) = (only_f32(self.dense(&a[0])?)?, only_f32(self.dense(&a[1])?)?);
+                let x = only_f32(self.dense(&a[0])?)?;
+                if let Some(table) = self.turned(&a[1])? {
+                    let mut dims = x.dims().to_vec();
+                    if dims.pop() != Some(table.columns) {
+                        bail!("a product of {:?} and a table of {} columns", x.dims(), table.columns)
+                    }
+                    dims.push(table.rows);
+                    return table.times(&x.reshape(((), table.columns))?)?.reshape(dims);
+                }
+                let y = only_f32(self.dense(&a[1])?)?;
                 if y.rank() != 2 || x.rank() < 2 {
                     bail!("a product of {:?} and {:?}", x.dims(), y.dims())
                 }
@@ -514,12 +635,10 @@ impl Run<'_> {
                 let k = dims.pop().unwrap_or(1);
                 let folded = x.reshape(((), k))?;
                 dims.push(y.dim(1)?);
-                let made = match skinny_gemm::try_mm(&folded, &y) {
-                    Some(made) => made?,
-                    None => folded.matmul(&y)?,
-                };
-                made.reshape(dims)
+                multiply(&folded, &y)?.reshape(dims)
             }
+            // Only a product reads a turned table, and it takes the table itself.
+            Op::T if matches!(self.held(&a[0])?, Held::Table(_)) => Tensor::zeros((0, 0), DType::F32, &Device::Cpu),
             Op::T => self.dense(&a[0])?.t(),
             Op::ScalarTensor => match a[1] {
                 Value::Dtype(Dtype::Float32) => Tensor::new(self.float(&a[0])? as f32, &Device::Cpu),
