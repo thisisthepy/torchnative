@@ -411,6 +411,94 @@ pub fn copy_into_stride(t: &candle_core::Tensor, stride: &[usize]) -> candle_cor
     ))
 }
 
+/// The entries of a `cat` along `dim`, written once in the result's own order.
+///
+/// For entries that do not lie in order candle's `cat` transposes each of them,
+/// joins those and answers a transposed result, which then has to be copied
+/// again: three passes element by element. transformers' `rotate_half` joins
+/// two halves of a transposed query in every layer. `None` where that `cat` is
+/// the right one: every entry in order, another device, a dtype not listed, or
+/// shapes that it has to refuse.
+pub fn cat_in_order(entries: &[candle_core::Tensor], dim: usize) -> candle_core::Result<Option<candle_core::Tensor>> {
+    use candle_core::{CpuStorage, DType, Device, Storage, Tensor, WithDType};
+    /// Axis by axis down to what lies in one piece, `whole` axes from the end.
+    fn push<T: Copy>(data: &[T], at: usize, dims: &[usize], strides: &[usize], whole: usize, out: &mut Vec<T>) {
+        if dims.len() <= whole {
+            out.extend_from_slice(&data[at..at + dims.iter().product::<usize>()]);
+        } else if dims.len() == 1 {
+            out.extend((0..dims[0]).map(|i| data[at + i * strides[0]]));
+        } else {
+            for i in 0..dims[0] {
+                push(data, at + i * strides[0], &dims[1..], &strides[1..], whole, out);
+            }
+        }
+    }
+    fn join<T: WithDType>(
+        entries: &[Tensor],
+        dim: usize,
+        shape: Vec<usize>,
+        slice: impl Fn(&CpuStorage) -> Option<&[T]>,
+    ) -> candle_core::Result<Option<Tensor>> {
+        let held: Vec<_> = entries.iter().map(|t| t.storage_and_layout()).collect();
+        let mut parts = Vec::with_capacity(held.len());
+        for (guard, layout) in &held {
+            let Storage::Cpu(storage) = &**guard else { return Ok(None) };
+            let Some(data) = slice(storage) else { return Ok(None) };
+            let (dims, strides) = (layout.dims(), layout.stride());
+            let (mut whole, mut size) = (0, 1);
+            for (&d, &s) in dims.iter().zip(strides).rev() {
+                if d != 1 && s != size {
+                    break;
+                }
+                (whole, size) = (whole + 1, size * d);
+            }
+            parts.push((data, layout.start_offset(), dims, strides, whole));
+        }
+        let outer = &shape[..dim];
+        let mut out = Vec::with_capacity(shape.iter().product());
+        for block in 0..outer.iter().product::<usize>() {
+            for (data, start, dims, strides, whole) in &parts {
+                let (mut at, mut rest) = (*start, block);
+                for axis in (0..dim).rev() {
+                    at += rest % outer[axis] * strides[axis];
+                    rest /= outer[axis];
+                }
+                push(data, at, &dims[dim..], &strides[dim..], *whole, &mut out);
+            }
+        }
+        drop(parts);
+        drop(held);
+        Tensor::from_vec(out, shape, &Device::Cpu).map(Some)
+    }
+    let Some(first) = entries.first() else { return Ok(None) };
+    let (dtype, rank) = (first.dtype(), first.rank());
+    let fits = |t: &Tensor| {
+        t.device().is_cpu()
+            && t.dtype() == dtype
+            && t.rank() == rank
+            && t.elem_count() > 0
+            && t.dims().iter().zip(first.dims()).enumerate().all(|(axis, (a, b))| axis == dim || a == b)
+    };
+    if entries.len() < 2 || dim >= rank || !entries.iter().all(fits) || entries.iter().all(|t| t.is_contiguous()) {
+        return Ok(None);
+    }
+    let mut shape = first.dims().to_vec();
+    shape[dim] = entries.iter().map(|t| t.dims()[dim]).sum();
+    macro_rules! of {
+        ($kind:ident) => {
+            join(entries, dim, shape, |s| if let CpuStorage::$kind(data) = s { Some(&data[..]) } else { None })
+        };
+    }
+    match dtype {
+        DType::F32 => of!(F32),
+        DType::F16 => of!(F16),
+        DType::BF16 => of!(BF16),
+        DType::F64 => of!(F64),
+        DType::I64 => of!(I64),
+        _ => Ok(None),
+    }
+}
+
 /// Counts of the extra copies issue #383's layouts cost (docs/kernels/VIEWS.md
 /// section 8.7), read by `torch._C._shim_layout_counters()`. Process-wide and
 /// monotonic. **Only a path that already does extra work touches an atomic**:
@@ -673,6 +761,39 @@ mod tests {
         let ones = Tensor::ones(12, candle_core::DType::F32, &Device::Cpu).unwrap();
         base.slice_set(&ones, 0, 0).unwrap();
         assert_eq!(grown.to_vec1::<f32>().unwrap(), vec![1f32; 10]);
+    }
+
+    /// Every mix of entries in order, transposed, sliced, expanded and with an
+    /// offset holds what joining copies in order holds, along every axis.
+    #[test]
+    fn cat_in_order_is_the_cat_of_copies() {
+        use candle_core::{DType, Device, Tensor};
+        let base = Tensor::arange(0f32, 240f32, &Device::Cpu).unwrap().reshape((2, 5, 4, 6)).unwrap();
+        let turned = base.transpose(1, 2).unwrap();
+        let plain = turned.force_contiguous().unwrap();
+        let (left, right) = (turned.narrow(3, 0, 3).unwrap(), turned.narrow(3, 3, 3).unwrap());
+        let wide = Tensor::arange(0f32, 6f32, &Device::Cpu).unwrap().reshape((1, 1, 1, 6)).unwrap().broadcast_as((2, 4, 5, 6)).unwrap();
+        let back = Tensor::arange(0f32, 240f32, &Device::Cpu).unwrap().reshape((6, 5, 4, 2)).unwrap().permute((3, 2, 1, 0)).unwrap();
+        for dtype in [DType::F32, DType::F16, DType::BF16, DType::F64, DType::I64] {
+            for entries in [vec![&right, &left], vec![&left.neg().unwrap(), &right], vec![&turned, &plain, &wide], vec![&back, &turned]] {
+                let entries: Vec<Tensor> = entries.into_iter().map(|t| t.to_dtype(dtype).unwrap()).collect();
+                // `to_dtype` may lay its result out anew: turn one entry by hand.
+                let mut entries = entries;
+                entries[0] = entries[0].transpose(1, 2).unwrap().force_contiguous().unwrap().transpose(1, 2).unwrap();
+                let copies: Vec<Tensor> = entries.iter().map(|t| t.force_contiguous().unwrap()).collect();
+                for dim in 0..4 {
+                    let want = Tensor::cat(&copies, dim).unwrap();
+                    let got = cat_in_order(&entries, dim).unwrap().expect("an entry is not in order");
+                    assert!(got.is_contiguous());
+                    assert_eq!(got.dims(), want.dims());
+                    let all = |t: &Tensor| t.to_dtype(DType::F64).unwrap().flatten_all().unwrap().to_vec1::<f64>().unwrap();
+                    assert_eq!(all(&got), all(&want), "{dtype:?} dim {dim}");
+                }
+                assert!(cat_in_order(&copies, 3).unwrap().is_none());
+            }
+        }
+        // Shapes that do not fit are `cat`'s to refuse.
+        assert!(cat_in_order(&[turned.clone(), left.clone()], 1).unwrap().is_none());
     }
 
     /// Issue #383: a fresh result re-laid in its operands' permutation holds

@@ -12968,7 +12968,10 @@ fn cat_default(
 
     let rank = kept[0].rank();
     let dim = normalise_dim(OP, dim_arg(args, kwargs, 1, "dim")?.unwrap_or(0), rank)?;
-    let tensor = Tensor::cat(&kept, dim).map_err(|err| candle_err(OP, err))?;
+    let tensor = match crate::layout::cat_in_order(&kept, dim).map_err(|err| candle_err(OP, err))? {
+        Some(joined) => joined,
+        None => Tensor::cat(&kept, dim).map_err(|err| candle_err(OP, err))?,
+    };
     // Upstream's `compute_output_memory_format` for `cat`: channels-last only
     // when every input tensor (including skipped 1-D empty ones) suggests
     // channels-last, and contiguous otherwise (issue #301; same rule the meta
