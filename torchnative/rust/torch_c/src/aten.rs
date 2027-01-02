@@ -11879,8 +11879,7 @@ pub(crate) fn rms_norm_into(x: &[f32], w: &[f32], eps: f64, power: bool, roots: 
         }
     });
     // The square roots by candle's own `sqrt` over the column of row values,
-    // as the chain takes them: on Apple that is Accelerate's `vvsqrtf`, which
-    // is not `f32::sqrt` in the last bit.
+    // as the chain takes them.
     if power {
         for (inverse, &v) in inverses.iter_mut().zip(shifted.iter()) {
             *inverse = (v as f64).powf(-0.5) as f32;
