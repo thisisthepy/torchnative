@@ -2393,7 +2393,8 @@ pub(crate) enum Kind {
     /// run with the caches themselves, which the kernel indexes by group.
     GqaSdpa(GqaSdpa),
     /// `where(keep, 0.0, -inf)` read only as attention's mask: made up to the
-    /// last column any row keeps (`sdpa_decode::mask_from_bool`), from `.0`.
+    /// last column any row keeps (`sdpa_decode::mask_from_bool`), from `.0`;
+    /// on `mps`, for one row, `.0` itself, which the kernel reads as it is.
     MaskFromBool(Ref),
     /// The same pure call as node `.0` (`CSE_OPS`, same operands, no write
     /// reaching either): its results are node `.0`'s, and nothing runs.
@@ -3369,8 +3370,13 @@ fn build_plan(py: Python<'_>, trace: &PyCaptureTrace) -> Plan {
             continue;
         }
         let zero = matches!(arg_at(node, 1, "self"), Some(Arg::Literal(v)) if v.bind(py).extract::<f64>().is_ok_and(|v| v == 0.0));
+        // On `mps` a step's mask goes to attention as the boolean it is (`aten::attention_mask`).
         let host = |r: Ref, dtype: TorchDType, rank: usize| {
-            trace.meta_of(r).is_some_and(|m| m.dtype == dtype && m.device.starts_with("cpu") && m.shape.len() == rank)
+            trace.meta_of(r).is_some_and(|m| {
+                let like = m.dtype == dtype || (dtype == TorchDType::Float32 && matches!(m.dtype, TorchDType::Float16 | TorchDType::BFloat16));
+                let fits = (m.device.starts_with("cpu") && m.dtype == dtype) || (m.device.starts_with("mps") && like && m.shape.get(2) == Some(&1));
+                fits && m.shape.len() == rank
+            })
         };
         let (Some(keep), Some(other)) = (value_of(arg_at(node, 0, "condition")), value_of(arg_at(node, 2, "other"))) else { continue };
         if !zero || !host(keep, TorchDType::Bool, 4) || !host(Ref::Node { node: at, output: 0 }, TorchDType::Float32, 4)

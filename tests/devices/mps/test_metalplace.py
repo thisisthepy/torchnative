@@ -289,7 +289,7 @@ _CASES = (
     ("aten.exp_.default", (), _FLOAT_DTYPES),
 )
 
-# Correctly blit-only: nothing is computed, so no compute encoder is due.
+# Nothing is computed: blits, and for a result up to 4 KB one kernel that copies its bytes.
 # `zero_` sets a constant on the device (`const_set`) and copies it in;
 # `copy_` is the copy alone. Demanding a kernel from them would be the
 # widening §7.14 refuses.
@@ -372,8 +372,9 @@ def test_the_in_place_family_on_mps_computes_on_the_device():
                 "Scalar overload is allowed, so an operand-sized buffer came "
                 "from the host: %r" % (op, name, d["host_upload_bytes"], d))
             if op in _BLIT_ONLY:
-                assert d["compute_encoders"] == 0 and d["blit_encoders"] >= 1, (
-                    "%s %s is a copy on the device and should be blits only: %r"
+                # A few bytes are written by `tn_write_bytes`, which shares the encoder (#712).
+                assert d["compute_encoders"] <= 1 and d["compute_encoders"] + d["blit_encoders"] >= 1, (
+                    "%s %s is a copy on the device and should compute nothing: %r"
                     % (op, name, d))
             else:
                 assert d["compute_encoders"] >= 1, (

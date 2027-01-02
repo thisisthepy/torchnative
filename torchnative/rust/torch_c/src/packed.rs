@@ -105,7 +105,7 @@ impl PackedIntegers {
         let (parts, width) = (8 / self.bits, self.cols * self.bits / 8);
         let count = x.len() / self.cols;
         #[cfg(all(target_vendor = "apple", not(torch_c_no_accelerate)))]
-        if crate::quant::dense_rows(GEMM_FROM).is_some_and(|rows| rows != 0 && count >= rows) && self.exact_in_floats(x) {
+        if crate::product::dense_rows(GEMM_FROM).is_some_and(|rows| rows != 0 && count >= rows) && self.exact_in_floats(x) {
             RAN.store(4, Ordering::Relaxed);
             return self.multiply_as_floats(x, finish);
         }
@@ -209,7 +209,7 @@ impl PackedIntegers {
         crate::host_rows::split_out(&mut floats, self.cols, SPLIT_FROM, |row, out| {
             out.iter_mut().zip(&x[row * self.cols..]).for_each(|(out, &x)| *out = x as f32);
         });
-        let mut out = crate::quant::multiply_tiles(&floats, self.rows, self.cols, |row, from, width, tile| {
+        let mut out = crate::product::multiply_tiles(&floats, self.rows, self.cols, |row, from, width, tile| {
             for (row, out) in (row..).zip(tile.chunks_exact_mut(width)) {
                 self.unpack(row, from, out);
             }
