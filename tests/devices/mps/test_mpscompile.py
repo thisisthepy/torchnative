@@ -219,6 +219,34 @@ def test_a_model_on_mps_is_compiled_in_the_background_and_every_step_has_a_graph
     print("    mpscompile: a model on mps answers from its background graphs, step by step")
 
 
+def test_index_copy_on_mps_writes_the_slices_and_copies_nothing_else():
+    """A static key cache takes each token with `index_copy_` (#712). The receiver was copied as a whole, twice."""
+    torch = _need()
+    for dtype in (torch.float32, torch.float16):
+        for shape, dim, at in (((1, 4, 64, 8), 2, [5]), ((1, 4, 64, 8), 2, [60, 3, 61]), ((7, 5), 0, [6, 0]), ((7, 5), -1, [4])):
+            start = torch.arange(float(torch.Size(shape).numel())).reshape(shape).to(dtype)
+            rows = list(shape)
+            rows[dim] = len(at)
+            source = -1 - torch.arange(float(torch.Size(rows).numel())).reshape(rows).to(dtype)
+            index, wanted = torch.tensor(at), start.clone()
+            wanted.index_copy_(dim, index, source)
+            cache, index, source = start.to("mps"), index.to("mps"), source.to("mps")
+            alias = cache.view(-1)
+            before = torch._C._metal_counters()
+            assert cache.index_copy_(dim, index, source) is cache
+            after = torch._C._metal_counters()
+            assert after["blit_encoders"] == before["blit_encoders"], (shape, at, "the receiver was copied")
+            assert torch.equal(cache.cpu(), wanted) and torch.equal(alias.cpu(), wanted.view(-1)), (dtype, shape, at)
+    # A part of a larger tensor, a receiver that is not in one piece, and a source out of the receiver.
+    whole = torch.arange(24.0).reshape(4, 6)
+    for take in (lambda t: t[1:3], lambda t: t[:, 1:4], lambda t: t.t()):
+        here, there = whole.clone(), whole.to("mps")
+        for t in (here, there):
+            part = take(t)
+            part.index_copy_(0, torch.tensor([1], device=t.device), part[:1])
+        assert torch.equal(here, there.cpu())
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_mpscompile")

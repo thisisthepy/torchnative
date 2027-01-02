@@ -39802,6 +39802,22 @@ fn index_copy_common(
             .and_then(|t| t.broadcast_as(source_view_dims.clone()))
             .and_then(|t| t.contiguous())
             .map_err(|e| candle_err(OP, e))?;
+        // In place where the kernel can write there (issue #712): `scatter` copies the whole
+        // receiver, and `write_back` copies it once more, for each token that a key cache takes.
+        if in_place
+            && device.is_metal()
+            && rank != 0
+            && tag != TorchDType::Bool
+            && borrowed.tensor()?.is_contiguous() // else `base` is a copy
+            && [&src, &ids].into_iter().all(|t| crate::storage::storage_identity(t) != crate::storage::storage_identity(&base))
+        {
+            let barrier = crate::storage::write_is_barred(&base);
+            if !matches!(barrier, Some(None)) { // else `write_back` refuses it in words
+                base.scatter_set(&ids, &src, dim).map_err(|e| candle_err(OP, e))?;
+                drop(borrowed);
+                return Ok(receiver.into_any().unbind());
+            }
+        }
         base.scatter(&ids, &src, dim).map_err(|e| {
             // candle reports the out-of-range index it saw; upstream reports it
             // signed, with the axis and the extent.
