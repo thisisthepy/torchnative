@@ -302,6 +302,11 @@ trait Kept: Copy + Send + Sync + 'static {
     fn all<'a>(data: &'a [Self], rows: usize, d: usize, stride: usize, held: &'a mut Vec<f32>) -> (&'a [f32], usize);
     /// The query rows in the type of the keys, which they are multiplied with. `dims` and `q` as in `Query`.
     fn query<'a>(q: Operand<'a>, dims: [usize; 4], held: &'a mut Vec<Self>) -> Operand<'a, Self>;
+    /// Whether `query_row` writes to `held`.
+    const ROUNDS: bool;
+    /// One row of `query`. `held` is as long as `row` where `ROUNDS`.
+    fn query_row<'a>(row: &'a [f32], held: &'a mut [Self]) -> &'a [Self];
+    const ZERO: Self;
     /// SAFETY: `at` must be valid for reading four numbers.
     #[cfg(target_arch = "aarch64")]
     unsafe fn load(at: *const Self) -> std::arch::aarch64::float32x4_t;
@@ -328,6 +333,11 @@ impl Kept for f32 {
     fn query<'a>(q: Operand<'a>, _: [usize; 4], _: &'a mut Vec<f32>) -> Operand<'a> {
         q
     }
+    const ROUNDS: bool = false;
+    fn query_row<'a>(row: &'a [f32], _: &'a mut [f32]) -> &'a [f32] {
+        row
+    }
+    const ZERO: f32 = 0.0;
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     unsafe fn load(at: *const f32) -> std::arch::aarch64::float32x4_t {
@@ -374,6 +384,12 @@ impl Kept for f16 {
         }
         Operand { data: held, s0: h * l * d, s1: l * d, s2: d }
     }
+    const ROUNDS: bool = true;
+    fn query_row<'a>(row: &'a [f32], held: &'a mut [f16]) -> &'a [f16] {
+        crate::reduced::narrow_f16_within(row, held);
+        held
+    }
+    const ZERO: f16 = f16::ZERO;
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     unsafe fn load(at: *const f16) -> std::arch::aarch64::float32x4_t {
@@ -701,8 +717,8 @@ fn attend_kept<T: Kept>(
     };
     let given = || Operand { data: q_data, s0: qs[0], s1: qs[1], s2: qs[2] };
     let mut held = Vec::new();
-    // `blas_block` does not look at it.
-    let q = if tile == BLAS_ROWS { Operand { data: &[][..], s0: 0, s1: 0, s2: 0 } } else { T::query(given(), [b, h, l, d], &mut held) };
+    // `blas_block` does not look at it, and `block` makes its own rows: on every thread, and in the first cache.
+    let q = if tile > 0 { Operand { data: &[][..], s0: 0, s1: 0, s2: 0 } } else { T::query(given(), [b, h, l, d], &mut held) };
     let problem = Problem {
         heads: h,
         q_len: l,
@@ -958,9 +974,10 @@ fn tiles<const FMA: bool, T: Kept>(p: &Problem<'_, T>, start: usize, end: usize)
         if scores.len() < p.unit * p.kv_len {
             scores.resize(p.unit * p.kv_len, 0.0);
         }
+        let mut held = vec![T::ZERO; if T::ROUNDS { p.unit * p.head_dim } else { 0 }];
         for u in start..end {
             let g0 = (u % per_group) * p.unit;
-            block::<FMA, T>(p, u / per_group, g0, p.unit.min(group - g0), &mut scores);
+            block::<FMA, T>(p, u / per_group, g0, p.unit.min(group - g0), &mut scores, &mut held);
         }
     })
 }
@@ -1011,8 +1028,18 @@ macro_rules! by_rows {
 /// and logsumexp are formed by exactly the operations `rows` performs for that row, in the same
 /// order; which rows go together decides when, not what.
 #[inline(always)]
-fn block<const FMA: bool, T: Kept>(p: &Problem<'_, T>, bk: usize, g0: usize, n: usize, scores: &mut [f32]) {
+fn block<const FMA: bool, T: Kept>(p: &Problem<'_, T>, bk: usize, g0: usize, n: usize, scores: &mut [f32], mut held: &mut [T]) {
     let width = p.kv_len;
+    let d = p.head_dim;
+    let all = Tile { bk, g0, n, s: 0 };
+    let bi = all.head(p).0;
+    let mut q: [&[T]; BLOCK_ROWS] = [&[]; BLOCK_ROWS];
+    for (t, row) in q[..n].iter_mut().enumerate() {
+        let (hi, i) = all.at(p, t);
+        let here;
+        (here, held) = held.split_at_mut(if T::ROUNDS { d } else { 0 });
+        *row = T::query_row(&p.q_given.data[bi * p.q_given.s0 + hi * p.q_given.s1 + i * p.q_given.s2..][..d], here);
+    }
     let mut tiles = [(Tile { bk, g0, n: 0, s: 0 }, [0f32; TILE_ROWS], [0f32; TILE_ROWS]); BLOCK_ROWS / 2];
     let count = n.div_ceil(p.tile);
     let mut longest = 0;
@@ -1029,7 +1056,7 @@ fn block<const FMA: bool, T: Kept>(p: &Problem<'_, T>, bk: usize, g0: usize, n: 
         for (c, (tile, ..)) in tiles[..count].iter().enumerate() {
             let keys = j0..tile.s.min(j0 + part);
             if !keys.is_empty() {
-                by_rows!(tile.n, tile_scores::<FMA>(p, tile, keys, &mut scores[c * p.tile * width..]));
+                by_rows!(tile.n, tile_scores::<FMA>(p, tile, &q[c * p.tile..n], keys, &mut scores[c * p.tile * width..]));
             }
         }
     }
@@ -1059,14 +1086,11 @@ fn block<const FMA: bool, T: Kept>(p: &Problem<'_, T>, bk: usize, g0: usize, n: 
 /// The dot products of a tile's rows with `keys`, from a multiple of four on: every row against
 /// four or two key rows at a time.
 #[inline(always)]
-fn tile_scores<const FMA: bool, const N: usize, T: Kept>(p: &Problem<'_, T>, tile: &Tile, keys: std::ops::Range<usize>, scores: &mut [f32]) {
+fn tile_scores<const FMA: bool, const N: usize, T: Kept>(p: &Problem<'_, T>, tile: &Tile, q: &[&[T]], keys: std::ops::Range<usize>, scores: &mut [f32]) {
     let (width, d, n) = (p.kv_len, p.head_dim, tile.n);
     let (bi, kh) = tile.head(p);
     let k_base = bi * p.k.s0 + kh * p.k.s1;
-    let q_rows: [&[T]; N] = std::array::from_fn(|t| {
-        let (hi, i) = tile.at(p, t);
-        &p.q.data[bi * p.q.s0 + hi * p.q.s1 + i * p.q.s2..][..d]
-    });
+    let q_rows: [&[T]; N] = std::array::from_fn(|t| q[t.min(n - 1)]);
     let std::ops::Range { start: mut j, end } = keys;
     #[cfg(target_arch = "aarch64")]
     if d % LANES == 0 {

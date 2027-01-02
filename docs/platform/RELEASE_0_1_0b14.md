@@ -1,0 +1,91 @@
+# 0.1.0b14: release notes
+
+**Changes since 0.1.0b13: on 64-bit Arm a conversation's keys and values take half
+the memory, mixture-of-experts models run on MPS, writes through `x[i]` with a tensor
+`i` are kept, and Gemma 4's drafter takes about 300 MB less.** The range is #698 (which
+holds #673, #690, #691 and the fix of #692), #696, #699 and the change these notes
+came with.
+
+The numbers are from one Mac (M1) and one phone (Galaxy Z Flip4, Snapdragon 8+ Gen 1),
+not promises for other devices. They are from the builds of the single changes; the
+wheels of this version were not measured.
+
+---
+
+## 1. Keys and values in `float16` (#638)
+
+`torchnative.compile.static_cache` keeps them in `float16` on processors that multiply
+such numbers without widening them first (FEAT_FHM, asked at run time). Nothing has to
+be changed in a program.
+
+Qwen3-0.6B in `q4_0` on the phone, 4 threads, whole answers through `generate`, two runs
+of each type:
+
+| tokens in the cache | | `float16`, tok/s | `float32`, tok/s |
+|---|---|---|---|
+| 512 | from rest | 58.1 / 58.6 | 52.8 / 54.0 |
+| 512 | after 90 s without a pause | 27.7 / 27.9 | 27.4 / 27.5 |
+| 2,048 | from rest | 38.5 / 39.8 | 31.0 / 30.6 |
+| 2,048 | after 90 s without a pause | 19.1 / 19.1 | 18.5 / 18.4 |
+
+At 2,048 tokens the process held about 230 MB less.
+
+**On a hot phone a short answer to a new prompt gets slower.** Reading the prompt takes
+longer with `float16`, and a hot phone gains little for each token of the answer. After
+95 s of work, both types in turn:
+
+| prompt | `float16` | `float32` |
+|---|---|---|
+| 512 tokens | 4.35 to 4.46 s | 4.15 to 4.20 s, twice 4.41 and 4.54 |
+| 2,048 tokens | 29.04 to 29.10 s | 28.89 to 29.01 s |
+
+That is about 0.2 s at 512 tokens and 0.1 s at 2,048. By the table above, an answer after
+512 tokens makes up for it only after some 450 tokens, one after 2,048 after some 65.
+
+**To turn it off:** set `TORCHNATIVE_KV_FLOAT16=0` in the environment for `float32`
+everywhere, or ask for one cache with `static_cache(model.config, 4096, dtype=torch.float32)`.
+
+- Quality, Qwen3-0.6B in `q8_0` over 7,159 tokens: the loss changes by -0.00004 (standard
+  error 0.00003), the same top token in 99.93 %. Where two tokens are practically tied an
+  answer may differ from `float32`'s: 5 of 8 greedy answers of 32 tokens were the same.
+- Gemma 4, other processors, calls with several sequences, and a cache or type that the
+  caller chose stay in `float32`.
+- Until the compiled graphs are there, a cache is in `float32`.
+
+## 2. Mixture of experts
+
+- **A small Mixtral and a small Qwen3-MoE generate on MPS, with the tokens of the CPU
+  (#685).** `topk`, `one_hot`, `nonzero`, `where` with one argument and `index_add` compute
+  on the device. **This is not a gain in speed.** A Qwen3-MoE with random weights (8 layers,
+  16 experts) gave 2.6 tokens a second on MPS and 12.4 on the CPU; PyTorch gave 5.7 and 19.6.
+  `device_map="auto"` therefore leaves such a model on the CPU; MPS has to be named.
+- On the CPU `index_add_` adds rows of `float32` where they are. In a prompt of 64 tokens
+  through two layers with the sizes of Qwen3-30B-A3B's (32 experts, random weights) it takes
+  1.0 to 1.1 ms on the Mac, where it took about 18.
+
+## 3. Gemma 4's drafter (#623)
+
+- `torchnative.compile.drafter.table_in_file(drafter, dtype)` leaves the drafter's table in
+  its file and reads only the rows that are needed. After a restart E4B with its drafter
+  takes about 300 MB less memory of its own, with the same answers.
+- Kept graphs are read one record at a time. The format of their file is a new one, so **the
+  first start after the update compiles once more**.
+- A request that used the drafter while the background compile drafted with it could end
+  with `TypeError: _only_accepted() missing 1 required positional argument: 'kwargs'` (#699).
+
+## 4. Defects fixed
+
+- **`x[i]` with a tensor `i` that holds one integer is a view of `x`, as in PyTorch (#692).**
+  It was a copy: `x[i].zero_()` changed nothing and said nothing, and a gradient through it
+  was refused. Every version up to 0.1.0b13 has this fault. numpy integers, objects with
+  `__index__` and 0-d masks work as an index too.
+- `index_add` with an index out of range raises PyTorch's error for a tensor of more than one
+  axis: `RuntimeError` with the index and the size. It was `IndexError`.
+
+## 5. Known limits
+
+- On MPS a one-dimensional index or mask that lies on the CPU is refused, and so are
+  `linspace` and `arange` with a float unless they name `dtype=torch.float32` (#697).
+- On CUDA the five operators of section 2 are refused by name; they have not run there.
+- The limits section 6 of [`RELEASE_0_1_0b13.md`](RELEASE_0_1_0b13.md) carries still stand
+  where nothing above names them.

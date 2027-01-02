@@ -330,6 +330,20 @@ pub(crate) const MOST_F16: f32 = 65504.0;
 /// cache of `float16`. A larger number becomes the largest there is, not an infinity; NaN stays NaN.
 pub(crate) fn narrow_f16_within(src: &[f32], dst: &mut [f16]) {
     assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "aarch64")]
+    let (src, dst) = {
+        let whole = src.len() / 8 * 8;
+        let ((src, src_rest), (dst, dst_rest)) = (src.split_at(whole), dst.split_at_mut(whole));
+        for (from, to) in src.chunks_exact(8).zip(dst.chunks_exact_mut(8)) {
+            // SAFETY: eight numbers are read from `from` and written to `to`. `fmin` and `fmax` give NaN for NaN.
+            unsafe {
+                let most = vdupq_n_f32(MOST_F16);
+                let [low, high] = [0, 4].map(|at| vmaxq_f32(vminq_f32(vld1q_f32(from.as_ptr().add(at)), most), vnegq_f32(most)));
+                vst1q_u16(to.as_mut_ptr().cast(), vreinterpretq_u16_f16(vcvt_high_f16_f32(vcvt_f16_f32(low), high)));
+            }
+        }
+        (src_rest, dst_rest)
+    };
     let mut part = [0f32; 64];
     for (src, dst) in src.chunks(part.len()).zip(dst.chunks_mut(part.len())) {
         let part = &mut part[..src.len()];
@@ -718,6 +732,21 @@ mod tests {
     /// Every `float16` bit pattern, and every `bfloat16` one, through the
     /// widening kernels. `half` is the reference because it is what the
     /// numbers in docs/numerics/BF16.md were pinned against.
+    #[test]
+    fn keys_go_into_float16_as_clamp_and_convert_do() {
+        let mut x: Vec<f32> = (0..=u16::MAX).map(|bits| f16::from_bits(bits).to_f32() * 1.0003).collect();
+        x.extend([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 65504.0, 65519.9, 65520.0, -65520.0, 1e30, -1e30, 1e-8, -0.0]);
+        for n in [x.len(), 1, 7, 8, 9, 15, 17] {
+            let from = &x[x.len() - n..];
+            let mut got = vec![f16::ZERO; n];
+            narrow_f16_within(from, &mut got);
+            for (x, got) in from.iter().zip(got) {
+                let want = f16::from_f32(x.clamp(-MOST_F16, MOST_F16));
+                assert!(got.to_bits() == want.to_bits() || (got.is_nan() && x.is_nan()), "{x}: {got} {want}");
+            }
+        }
+    }
+
     #[test]
     fn reduced_kernels_agree_with_half_on_every_f16_bit_pattern() {
         let all: Vec<f16> = (0..=u16::MAX).map(f16::from_bits).collect();

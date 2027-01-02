@@ -29481,9 +29481,9 @@ fn floor_inplace(
 ///     `TypeError: index_add_() takes 3 positional arguments but 4 were
 ///     given`; only `alpha=3` binds. The schema's `*` is load-bearing.
 ///   * **Negative indices do NOT wrap.** Unlike `index_put_`, which wraps,
-///     this raises `IndexError: index out of range in self` for `-1` -- the
-///     same message an out-of-range positive index gets, with no index or
-///     extent in it.
+///     this raises for `-1` as for an index past the end: `IndexError: index
+///     out of range in self` for one axis, `RuntimeError: index -1 is out of
+///     bounds for dimension 0 with size 3` for more.
 ///   * **`index` must be `int32`/`int64`** (`index_add_(): Expected dtype
 ///     int32/int64 for index but got: Float`) and may be 0-d or 1-d; a 2-d
 ///     index raises `index_add_(): Index is supposed to be a vector, but got
@@ -29664,6 +29664,19 @@ fn index_add_common(
     index_add_on_host(py, OP, &receiver, dim, &index, &source, alpha, in_place)
 }
 
+/// What upstream's cpu raises for an index outside the axis. For one axis the
+/// message carries neither the index nor the extent; for more, it is another
+/// class, with both.
+fn index_add_out_of_range(value: i64, rank: usize, dim: usize, extent: i64) -> PyErr {
+    if rank > 1 {
+        pyo3::exceptions::PyRuntimeError::new_err(format!(
+            "index {value} is out of bounds for dimension {dim} with size {extent}"
+        ))
+    } else {
+        pyo3::exceptions::PyIndexError::new_err("index out of range in self")
+    }
+}
+
 /// `index_add` on Metal (issue #685): candle's `index_add`, which adds the
 /// rows in index order in the storage dtype, as the host loop does. The
 /// integers add in `int64` and wrap when narrowed; `bool` is a logical or.
@@ -29701,7 +29714,18 @@ fn index_add_on_device(
         let extent = if dims.is_empty() { 1 } else { dims[dim] } as i64;
         let ends = index_extremes(op, &[&picks])?;
         if ends[0] < 0 || ends[1] >= extent {
-            return Err(pyo3::exceptions::PyIndexError::new_err("index out of range in self"));
+            // The first one in the index's order is named. Its place is found on
+            // the device, so that single numbers are read and not the index.
+            let count = picks.elem_count() as i64;
+            let places = Tensor::arange(0i64, count, picks.device())
+                .and_then(|at| {
+                    let outside = (picks.lt(0i64)?.to_dtype(DType::U8)? + picks.ge(extent)?.to_dtype(DType::U8)?)?;
+                    outside.where_cond(&at, &at.affine(0.0, count as f64)?)
+                })
+                .map_err(e)?;
+            let first = index_extremes(op, &[&places])?[0] as usize;
+            let bad = index_extremes(op, &[&picks.narrow(0, first, 1).map_err(e)?])?[0];
+            return Err(index_add_out_of_range(bad, dims.len(), dim, extent));
         }
     }
     if picks.elem_count() == 0 || base.elem_count() == 0 {
@@ -29741,6 +29765,63 @@ fn index_add_on_device(
     Ok(receiver.clone().into_any().unbind())
 }
 
+/// `index_add_` along dim 0 in `float32`, row by row where the numbers are: how a mixture of
+/// experts puts each expert's output back, where the walk of `index_add_on_host` over single numbers
+/// took a seventh of a prompt. False, with nothing written, for operands it does not take. The sums
+/// are the walk's bits: a product or a sum of two `float32` numbers, rounded from `float64`, is the
+/// one rounded directly.
+fn add_rows_f32(
+    op: &str,
+    receiver: &Bound<'_, PyTensorBase>,
+    rows: &[i64],
+    source: &PyTensorBase,
+    alpha: Option<Scalar>,
+) -> PyResult<bool> {
+    use candle_core::{CpuStorage, DType, Storage};
+    struct AddRows<'a> {
+        rows: &'a [i64],
+        source: &'a [f32],
+        alpha: f32,
+    }
+    impl candle_core::InplaceOp1 for AddRows<'_> {
+        fn name(&self) -> &'static str {
+            "torch._C shim: index_add_ of rows"
+        }
+        fn cpu_fwd(&self, storage: &mut CpuStorage, layout: &candle_core::Layout) -> candle_core::Result<()> {
+            let CpuStorage::F32(data) = storage else { candle_core::bail!("not float32 host storage") };
+            let Some((from, to)) = layout.contiguous_offsets() else { candle_core::bail!("not contiguous") };
+            let (data, width) = (&mut data[from..to], self.source.len() / self.rows.len());
+            for (&row, source) in self.rows.iter().zip(self.source.chunks_exact(width)) {
+                let sums = &mut data[row as usize * width..][..width];
+                if self.alpha == 1.0 {
+                    sums.iter_mut().zip(source).for_each(|(sum, x)| *sum += x);
+                } else {
+                    sums.iter_mut().zip(source).for_each(|(sum, x)| *sum += self.alpha * x);
+                }
+            }
+            Ok(())
+        }
+    }
+    let base = receiver.borrow().tensor()?.clone();
+    let source = source.tensor()?;
+    if base.dtype() != DType::F32 || source.dtype() != DType::F32 || base.rank() == 0 || source.elem_count() == 0
+        || !base.is_contiguous() || !source.is_contiguous()
+        || crate::storage::storage_identity(&base) == crate::storage::storage_identity(source)
+    {
+        return Ok(false);
+    }
+    let _barrier = match crate::storage::write_is_barred(&base) {
+        Some(None) => return Ok(false), // `write_back` says why
+        Some(Some(guard)) => Some(guard),
+        None => None,
+    };
+    let (guard, layout) = source.storage_and_layout();
+    let (Storage::Cpu(CpuStorage::F32(data)), Some((from, to))) = (&*guard, layout.contiguous_offsets()) else { return Ok(false) };
+    let add = AddRows { rows, source: &data[from..to], alpha: alpha.map_or(1.0, |s| s.as_f64() as f32) };
+    base.inplace_op1(&add).map_err(|e| candle_err(op, e))?;
+    Ok(true)
+}
+
 /// The CPU half of `index_add_common`, reached only from there once every
 /// check on shapes and dtypes has passed.
 #[allow(clippy::too_many_arguments, non_snake_case)]
@@ -29766,13 +29847,14 @@ fn index_add_on_host(
         Flat::Float(_) => unreachable!("the index dtype was matched above"),
     };
     for value in &raw {
-        // No negative wrap here -- upstream raises for `-1`, unlike
-        // `index_put_`. The message carries neither the index nor the extent.
+        // No negative wrap here -- upstream raises for `-1`, unlike `index_put_`.
         if *value < 0 || *value >= extent {
-            return Err(pyo3::exceptions::PyIndexError::new_err(
-                "index out of range in self",
-            ));
+            return Err(index_add_out_of_range(*value, rank, dim, extent));
         }
+    }
+
+    if in_place && dim == 0 && add_rows_f32(OP, receiver, &raw, source, alpha)? {
+        return Ok(receiver.clone().into_any().unbind());
     }
 
     if raw.is_empty() || dims.iter().product::<usize>() == 0 {
@@ -39286,16 +39368,39 @@ impl candle_core::InplaceOp1 for PutRow<'_> {
     }
 }
 
-/// Rows for a `float16` cache, as `narrow_f16_within` makes them.
-fn narrowed_rows(rows: &Tensor) -> candle_core::Result<Tensor> {
-    let rows = rows.contiguous()?;
-    let (guard, layout) = rows.storage_and_layout();
-    let (candle_core::Storage::Cpu(candle_core::CpuStorage::F32(data)), Some((from, to))) = (&*guard, layout.contiguous_offsets()) else {
-        candle_core::bail!("the rows are not float32 host storage")
-    };
-    let mut half = vec![half::f16::ZERO; to - from];
-    crate::reduced::narrow_f16_within(&data[from..to], &mut half);
-    Tensor::from_vec(half, rows.dims(), &candle_core::Device::Cpu)
+/// Rows `(b, heads, count, d)` of `float32` at position `at` of a contiguous `float16` cache
+/// `(b, heads, room, d)`, as `narrow_f16_within` makes them, the heads on all threads and without a
+/// tensor in between: on one thread and through a second buffer this was most of what a prompt took
+/// longer than with `float32` (issue #638).
+struct NarrowRows<'a> {
+    data: &'a [f32],
+    layout: &'a candle_core::Layout,
+    at: usize,
+}
+
+impl candle_core::InplaceOp1 for NarrowRows<'_> {
+    fn name(&self) -> &'static str {
+        "torch._C shim: static cache rows in float16"
+    }
+
+    fn cpu_fwd(&self, storage: &mut candle_core::CpuStorage, layout: &candle_core::Layout) -> candle_core::Result<()> {
+        let (b, heads, room, d) = layout.shape().dims4()?;
+        let (count, stride, from) = (self.layout.dims()[2], self.layout.stride(), layout.start_offset());
+        let candle_core::CpuStorage::F16(cache) = storage else { candle_core::bail!("the cache is not float16 host storage") };
+        let cache = &mut cache[from..from + b * heads * room * d];
+        let put = |unit: usize, head: &mut [half::f16]| {
+            let start = self.layout.start_offset() + unit / heads * stride[0] + unit % heads * stride[1];
+            for (i, row) in head[self.at * d..].chunks_exact_mut(d).take(count).enumerate() {
+                crate::reduced::narrow_f16_within(&self.data[start + i * stride[2]..][..d], row);
+            }
+        };
+        if b * heads * count * d >= crate::host_rows::split_from(1 << 15) {
+            crate::host_rows::split_out_of(cache, room * d, put);
+        } else {
+            cache.chunks_exact_mut(room * d).enumerate().for_each(|(unit, head)| put(unit, head));
+        }
+        Ok(())
+    }
 }
 
 /// A static cache's append (issue #536): `count` rows of each source go to
@@ -39394,10 +39499,11 @@ pub(crate) fn kv_append_f32(
                 continue;
             }
         };
-        let narrowed;
-        let source = if cache.dtype() == candle_core::DType::F16 {
-            narrowed = narrowed_rows(source).map_err(|e| candle_err(OP, e))?;
-            &narrowed
+        let whole;
+        let half = cache.dtype() == candle_core::DType::F16;
+        let source = if half && source.layout().stride()[3] != 1 {
+            whole = source.contiguous().map_err(|e| candle_err(OP, e))?;
+            &whole
         } else {
             source
         };
@@ -39405,6 +39511,10 @@ pub(crate) fn kv_append_f32(
         let candle_core::Storage::Cpu(storage) = &*guard else {
             return Err(not_implemented(format!("{OP}: a host tensor without host storage")));
         };
+        if let (true, candle_core::CpuStorage::F32(data)) = (half, storage) {
+            cache.inplace_op1(&NarrowRows { data, layout, at: at as usize }).map_err(|e| candle_err(OP, e))?;
+            continue;
+        }
         let copy = IndexCopyCpuOp { src_storage: storage, src_layout: layout, dim: 2, indices: &indices };
         cache.inplace_op1(&copy).map_err(|e| candle_err(OP, e))?;
     }
