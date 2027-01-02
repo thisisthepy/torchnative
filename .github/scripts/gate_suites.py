@@ -250,6 +250,8 @@ SUITES = {
     "export/test_float_run.py": BOTH,
     "export/test_background_compile.py": BOTH,
     "export/test_half_cache.py": BOTH,
+    "export/test_native_kernels.py": BOTH,
+    "export/test_native_run.py": BOTH,
     "export/test_kept_graphs.py": BOTH,
     "export/test_plan_file.py": BOTH,
     "export/test_weights_file.py": BOTH,
