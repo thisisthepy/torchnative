@@ -972,6 +972,8 @@ class Engine:
         # While set, frames of the translating thread run as they are and only show it
         # their code, closure and locals (`background._note_sizes`).
         self.watching = None
+        # Called after each call that no graph took while another thread is the translator.
+        self.passed = None
         # Graphs read from a file, which are asked first, and what writes them (`kept`).
         self.kept = self.keeping = None
         self.debug = False
@@ -1114,6 +1116,8 @@ class Engine:
 
         if self.translator is not None and self.translator != threading.get_ident():
             self.stats["missed"] = self.stats.get("missed", 0) + 1
+            if self.passed is not None:
+                self.passed()
             return fn(*args, **kwargs)
 
         if self.watching is not None:

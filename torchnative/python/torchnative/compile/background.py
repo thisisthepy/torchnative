@@ -25,6 +25,9 @@ from .half import asked_type, half_layer, is_static, kept_type, plain_on, settle
 
 logger = logging.getLogger(__name__)
 
+#: So many calls in a row without a graph are worth a line in the log (`_say_uncompiled`).
+_UNCOMPILED = 16
+
 # Prompt lengths and rooms of the cache. A size seen to change becomes symbolic, and
 # one graph then serves every length and room: the first two pairs. The graph is
 # recorded once for each pair it runs with, and from the four corners of a rectangle
@@ -553,6 +556,7 @@ class BackgroundCompile:
         self._made, self._used, self._failed = {}, set(), set()  # class -> its entries in the engine; classes
         self._lock = threading.Lock()  # of the above
         self._done, self._stop = threading.Event(), threading.Event()
+        self._passed, engine.passed = (0, -1), self._say_uncompiled  # calls without a graph in a row, and the hits before them
         self._new_thread()
 
     def serves(self, cache):
@@ -592,6 +596,18 @@ class BackgroundCompile:
         """Wait for the end of the compile; whether the graphs are there."""
         self._done.wait(timeout)
         return self.ready
+
+    def _say_uncompiled(self):
+        """After `_UNCOMPILED` calls in a row that no graph took, though there are graphs, say so in the log, once."""
+        if not self.ready or not self._done.is_set():
+            return
+        count, hits = self._passed
+        now = self.engine.stats["hit"]
+        self._passed = count, hits = (count + 1 if hits == now else 1), now
+        if count == _UNCOMPILED:
+            self.engine.passed = None
+            logger.warning("the last %d calls of the model ran uncompiled: none of its compiled graphs fits them. They are "
+                           "for `generate` of one sequence with a cache of `torchnative.compile.static_cache`", count)
 
     def busy(self):
         """A context in which the compile rests, for work it cannot see: calls of the

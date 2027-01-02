@@ -8,6 +8,7 @@ not foresee.
 import contextlib
 import ctypes
 import gc
+import logging
 import os
 import pathlib
 import subprocess
@@ -90,6 +91,31 @@ def _before_during_and_after(both):
             assert torch.equal(_ask(fast, ids), answer), f"{fmt}: another answer with the graphs"
         assert engine.stats["translate"] == made and engine.stats.get("missed", 0) == missed, engine.stats
         assert engine.stats["hit"] == hits + 8 * len(prompts), "a step did not use a graph"
+        background.stop()
+
+
+def test_a_model_that_stays_uncompiled_says_so_once():
+    """Two sequences have no graphs. 16 such calls in a row give one line in the log, a compiled answer between them none."""
+    lines = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(record.getMessage())
+    logger = logging.getLogger("torchnative.compile.background")
+    fast = in_background(_model("q4_0"))
+    background, _ = _state(fast)
+    assert background.wait(300), background.error
+    one = _prompts()[1]
+    pair = one.repeat(2, 1)
+    logger.addHandler(handler)
+    try:
+        for _ in range(3):
+            _ask(fast, pair, cache=DynamicCache(config=fast.config))  # 8 calls
+            _ask(fast, one)
+        assert not lines, lines
+        for _ in range(4):
+            _ask(fast, pair, cache=DynamicCache(config=fast.config))
+        assert len(lines) == 1 and "ran uncompiled" in lines[0], lines
+    finally:
+        logger.removeHandler(handler)
         background.stop()
 
 
