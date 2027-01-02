@@ -16947,6 +16947,12 @@ def _install_composites(module, varfns, dispatch) -> None:
                 "std are both plain numbers)"
             )
 
+        # Upstream's two refusals; NaN is refused by both (#732).
+        if not std_is_tensor:
+            if not std >= 0:
+                raise RuntimeError(f"normal expects std >= 0.0, but found std {std:g}")
+        elif std.device.type != "meta" and not bool((std >= 0).all()):
+            raise RuntimeError("normal expects all elements of std >= 0.0")
         if mean_is_tensor and std_is_tensor:
             shape = _broadcast_shape(list(mean.shape), list(std.shape))
             draw_dtype = mean.dtype
