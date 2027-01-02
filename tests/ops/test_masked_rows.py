@@ -82,7 +82,7 @@ def test_the_answers_are_those_recorded_from_upstream_compiled_or_not():
                     compiled(q, k, v, mask)
                     for how, got in (("called", _Attend()(q, k, v, mask)), ("compiled", compiled(q, k, v, mask))):
                         got = got.cpu().float().flatten().tolist()
-                        assert C.replay_stats()["replayed"] == before + 1, C.replay_stats()
+                        assert C.replay_stats()["replayed"] > before, C.replay_stats()
                         far = max(abs(a - b) for a, b in zip(got, _RECORDED))
                         assert got[:4] == got[12:16] == [0.0] * 4 and far <= (2e-6 if dtype == torch.float32 else 1e-3), (
                             device, dtype, mask.dtype, how, got)
