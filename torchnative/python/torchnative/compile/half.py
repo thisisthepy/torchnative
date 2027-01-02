@@ -75,6 +75,8 @@ def half_layer():
         def update(self, key_states, value_states, *args, **kwargs):
             if not self.is_initialized:
                 self.lazy_initialization(key_states, value_states)
+                if type(self) is StaticLayer:
+                    return self.update(key_states, value_states, *args, **kwargs)
             given = key_states.dtype
             if given == self.keys.dtype:
                 return super().update(key_states, value_states, *args, **kwargs)
