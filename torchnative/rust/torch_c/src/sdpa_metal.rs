@@ -61,27 +61,30 @@ pub fn eligible(
     if !q.device().is_metal() {
         return false;
     }
-    if let Some(m) = mask {
-        let (qd, md) = (q.dims(), m.dims());
-        if is_causal
-            || qd.len() != 4
-            || !m.device().is_metal()
-            || !(m.dtype() == DType::U8 || m.dtype() == q.dtype())
-            || md.len() != 4
-            || !(md[0] == 1 || md[0] == qd[0])
-            || !(md[1] == 1 || md[1] == qd[1])
-            || md[2] != qd[2]
-            || md[3] != k.dims().get(2).copied().unwrap_or(0)
-        {
-            return false;
-        }
-    }
-    if !matches!(q.dtype(), DType::F32 | DType::F16 | DType::BF16)
-        || k.dtype() != q.dtype()
-        || v.dtype() != q.dtype()
-    {
+    if mask.is_some_and(|m| !masks_fit(q, k, m, is_causal)) {
         return false;
     }
+    matches!(q.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        && k.dtype() == q.dtype()
+        && v.dtype() == q.dtype()
+        && shapes_fit(q, k, v, mask, is_causal)
+}
+
+fn masks_fit(q: &Tensor, k: &Tensor, m: &Tensor, is_causal: bool) -> bool {
+    let (qd, md) = (q.dims(), m.dims());
+    !is_causal
+        && qd.len() == 4
+        && m.device().is_metal()
+        && (m.dtype() == DType::U8 || m.dtype() == q.dtype())
+        && md.len() == 4
+        && (md[0] == 1 || md[0] == qd[0])
+        && (md[1] == 1 || md[1] == qd[1])
+        && md[2] == qd[2]
+        && md[3] == k.dims().get(2).copied().unwrap_or(0)
+}
+
+/// The cases of `eligible`, but for the types of `q`, `k` and `v`.
+fn shapes_fit(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, is_causal: bool) -> bool {
     let (qd, kd, vd) = (q.dims(), k.dims(), v.dims());
     if qd.len() != 4 || kd.len() != 4 || vd.len() != 4 {
         return false;
@@ -97,15 +100,23 @@ pub fn eligible(
     if l == 1 && mask.is_none() {
         !is_causal && VECTOR_HEAD_DIMS.contains(&d)
     } else {
+        let row = l == 1 && !is_causal && VECTOR_HEAD_DIMS.contains(&d) && mask.is_some_and(|m| m.dtype() == DType::U8);
         // No pipeline can be made of the float32 kernel for a head of 256 (#727).
-        (!is_causal || l == s) && FULL_HEAD_DIMS.contains(&d) && !(d == 256 && q.dtype() == DType::F32)
+        row || (!is_causal || l == s) && FULL_HEAD_DIMS.contains(&d) && !(d == 256 && q.dtype() == DType::F32)
     }
 }
 
-/// Whether the one-row kernel computes this call with its boolean mask.
+/// A `float32` query over keys and values in `float16`, as a replay reads a `float16` cache.
+fn over_half(q: &Tensor, k: &Tensor, v: &Tensor) -> bool {
+    (q.dtype(), k.dtype(), v.dtype()) == (DType::F32, DType::F16, DType::F16)
+}
+
+/// Whether the one-row kernel computes this call with its boolean mask. Keys and values may be
+/// `float16` under a `float32` query; who may ask for that is the caller's question.
 pub fn takes_a_row(q: &Tensor, k: &Tensor, v: &Tensor, mask: &Tensor, is_causal: bool) -> bool {
     mask.dtype() == DType::U8
-        && eligible(q, k, v, Some(mask), is_causal)
+        && (eligible(q, k, v, Some(mask), is_causal)
+            || over_half(q, k, v) && q.device().is_metal() && masks_fit(q, k, mask, is_causal) && shapes_fit(q, k, v, Some(mask), is_causal))
         && q.dims()[2] == 1
         && VECTOR_HEAD_DIMS.contains(&q.dims()[3])
 }
@@ -357,23 +368,31 @@ impl CustomOp3 for MaskedRow {
             DType::BF16 => "bfloat16_t",
             other => candle_core::bail!("torchnative-metal-sdpa-row: unsupported dtype {other:?}"),
         };
-        let pipe = device
-            .kernels()
-            .load_pipeline_with_constants(
-                device.metal_device(),
-                candle_metal_kernels::source::Source::Sdpa,
-                format!("sdpa_vector_{kind}_{dim}"),
-                Some(ConstantValues::new(vec![(20, Value::Bool(true))])),
-            )
-            .map_err(candle_core::MetalError::from)?;
+        // The two kernels take the same arguments in the same places.
+        let (pipe, threads) = if k.dtype() == q.dtype() {
+            let pipe = device
+                .kernels()
+                .load_pipeline_with_constants(
+                    device.metal_device(),
+                    candle_metal_kernels::source::Source::Sdpa,
+                    format!("sdpa_vector_{kind}_{dim}"),
+                    Some(ConstantValues::new(vec![(20, Value::Bool(true))])),
+                )
+                .map_err(candle_core::MetalError::from)?;
+            (pipe, 1024)
+        } else {
+            let groups = 32.min(4096 / dim);
+            (crate::fused_metal::pipeline(device, &format!("tn_attend_half_{dim}"))?, groups * 32)
+        };
+        let kept = k.dtype().size_in_bytes();
         let (count, size) = (q_l.shape().elem_count(), q.dtype().size_in_bytes());
         let output = device.new_buffer(count, q.dtype(), "torchnative-sdpa-out")?;
         let encoder = device.command_encoder()?;
         let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
         enc.set_compute_pipeline_state(&pipe);
         enc.set_input_buffer(0, Some(q.buffer()), q_l.start_offset() * size);
-        enc.set_input_buffer(1, Some(k.buffer()), k_l.start_offset() * size);
-        enc.set_input_buffer(2, Some(v.buffer()), v_l.start_offset() * size);
+        enc.set_input_buffer(1, Some(k.buffer()), k_l.start_offset() * kept);
+        enc.set_input_buffer(2, Some(v.buffer()), v_l.start_offset() * kept);
         enc.set_output_buffer(3, Some(&output), 0);
         enc.set_bytes(4, &int(heads / kv_heads)?);
         enc.set_bytes(5, &int(keys)?);
@@ -386,7 +405,7 @@ impl CustomOp3 for MaskedRow {
         enc.set_bytes(12, &by_head);
         enc.dispatch_thread_groups(
             MTLSize { width: 1, height: batch * heads, depth: 1 },
-            MTLSize { width: 1024, height: 1, depth: 1 },
+            MTLSize { width: threads, height: 1, depth: 1 },
         );
         drop(encoder);
         Ok((MetalStorage::new(output, device.clone(), count, q.dtype()), q_l.shape().clone()))

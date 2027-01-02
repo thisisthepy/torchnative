@@ -14,6 +14,8 @@ import os
 
 #: The largest float16. `capture.rs` looks for this clamp.
 MOST = 65504.0
+#: Where a compiled graph reads float16 keys and values as they are.
+_DEVICES = ("cpu", "mps")
 #: Models whose answers have not been compared yet with a cache in float16.
 _NOT_COMPARED = ("gemma4", "gemma4_text")
 
@@ -49,7 +51,7 @@ def half_layer():
         wide = False
 
         def lazy_initialization(self, key_states, value_states):
-            if not self.wide and key_states.dtype == torch.float32 and key_states.device.type == "cpu":
+            if not self.wide and key_states.dtype == torch.float32 and key_states.device.type in _DEVICES:
                 # Of no length: the sizes, the type and the device are all that is read.
                 key_states, value_states = key_states[:, :, :0].to(torch.float16), value_states[:, :, :0].to(torch.float16)
             super().lazy_initialization(key_states, value_states)
@@ -74,7 +76,7 @@ def settle(cache, compiled):
 
     Without a graph a layer in float16 widens its whole room for each token. So a cache that is used before the
     graphs are there starts in float32, and is turned once they are. Where two tokens are practically tied,
-    the one or the other may come out. On another device than the CPU it stays in float32, as it starts."""
+    the one or the other may come out. On a device that is not in `_DEVICES` it stays in float32, as it starts."""
     import torch
 
     if not getattr(cache, "torchnative_settles", False):
@@ -83,7 +85,7 @@ def settle(cache, compiled):
         if type(layer) is not half_layer():
             continue
         layer.wide = not compiled
-        if not compiled or not layer.is_initialized or layer.keys.dtype != torch.float32 or layer.keys.device.type != "cpu":
+        if not compiled or not layer.is_initialized or layer.keys.dtype != torch.float32 or layer.keys.device.type not in _DEVICES:
             continue
         held = torch.arange(int(layer.cumulative_length), device=layer.keys.device)
         for name in ("keys", "values"):

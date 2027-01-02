@@ -185,6 +185,7 @@ SUITES = {
     "devices/mps/test_mpsquant.py": BOTH,
     "devices/mps/test_mpsflash.py": BOTH,
     "devices/mps/test_mpsgen.py": BOTH,
+    "devices/mps/test_mpsgenerate.py": BOTH,
     "devices/mps/test_mpscb.py": BOTH,
     "devices/mps/test_mpssetitem.py": BOTH,
     "devices/mps/test_mpsextreme.py": BOTH,

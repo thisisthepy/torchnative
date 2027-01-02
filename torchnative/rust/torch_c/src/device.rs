@@ -723,7 +723,7 @@ fn shim_same_device(left: PyDevice, right: PyDevice) -> bool {
 /// third category. It would create a state `_metal_counters()` cannot tell
 /// from a real fallback -- the instrument §7.14 was built on -- and
 /// `MPS_READBACK_BUT_ALLOWED` is deliberately two names for that reason.
-pub const MPS_HOST_READBACK_OPS: [&str; 87] = [
+pub const MPS_HOST_READBACK_OPS: [&str; 68] = [
     // **Ten left on 2026-10-03 by being rewritten onto the device** (issue
     // #29, greedy `generate` on mps): `argmax.default`, `max.default`,
     // `min.default`, `max.dim`, `min.dim` (through `first_extremum_index`,
@@ -738,7 +738,6 @@ pub const MPS_HOST_READBACK_OPS: [&str; 87] = [
     "aten._fft_c2r.default",
     "aten._fft_r2c.default",
     "aten._grouped_mm.default",
-    "aten._log_softmax.default",
     "aten._unique2.default",
     // `aten.abs.default` and `aten.abs_.default` were here until their
     // integral path stopped being a `to_vec1::<i64>()` loop and became
@@ -752,14 +751,9 @@ pub const MPS_HOST_READBACK_OPS: [&str; 87] = [
     "aten.adaptive_avg_pool2d.default",
     "aten.allclose.default",
     // §7.16: argsort_default -> argsort_core -> order_along -> read_flat
-    "aten.argsort.default",
     // §7.16: argsort_stable -> argsort_core -> order_along -> read_flat
-    "aten.argsort.stable",
     "aten.avg_pool2d.default",
     "aten.bincount.default",
-    "aten.bitwise_and.Scalar",
-    "aten.bitwise_or.Scalar",
-    "aten.bitwise_xor.Scalar",
     "aten.bucketize.Scalar",
     "aten.bucketize.Tensor",
     "aten.col2im.default",
@@ -803,37 +797,24 @@ pub const MPS_HOST_READBACK_OPS: [&str; 87] = [
     // masked_scatter_inplace -> masked_scatter_default -> read_flat
     "aten.masked_scatter_.default",
     "aten.masked_select.default",
-    "aten.max.other",
     "aten.max_pool1d.default",
     "aten.max_pool2d.default",
     "aten.max_pool2d_with_indices.default",
-    "aten.maximum.default",
-    "aten.min.other",
-    "aten.minimum.default",
-    "aten.multinomial.default",
     "aten.native_dropout.default",
     "aten.nll_loss_forward.default",
     // §7.16: norm_scalaropt_dim -> norm_pow_walk -> read_flat
     "aten.norm.ScalarOpt_dim",
     "aten.pow.Scalar",
     "aten.pow.Tensor_Tensor",
-    "aten.prod.default",
-    "aten.prod.dim_int",
     "aten.remainder.Scalar",
     "aten.remainder.Tensor",
     "aten.repeat_interleave.Tensor",
-    "aten.scatter.src",
-    "aten.scatter.value",
     // §7.16: scatter_inplace -> scatter_src -> read_flat
-    "aten.scatter_.src",
     // §7.16: scatter_inplace -> scatter_src -> read_flat
-    "aten.scatter_.value",
     "aten.scatter_reduce.two",
     "aten.softplus.default",
     // §7.16: sort_default -> order_along -> read_flat
-    "aten.sort.default",
     // §7.16: sort_stable -> order_along -> read_flat
-    "aten.sort.stable",
     "aten.std.correction",
     "aten.std.default",
     "aten.std.dim",
@@ -887,8 +868,13 @@ pub const MPS_HOST_READBACK_OPS: [&str; 87] = [
 ///   *constant* (`narrow_roundtrip_f32`); there is no input datum to compute
 ///   on the wrong device, so refusing it would cost `nn.init` on mps and buy
 ///   nothing.
-pub const MPS_READBACK_BUT_ALLOWED: [&str; 2] = [
+/// * `aten.multinomial.default` draws from the CPU's generator, so that a seed
+///   gives the CPU's answer, and the draw of a token needs one number for each
+///   of the vocabulary's. Sending those up costs more than reading the row, and
+///   `generate` reads the token at once anyway: one wait either way (#730).
+pub const MPS_READBACK_BUT_ALLOWED: [&str; 3] = [
     "aten._local_scalar_dense.default",
+    "aten.multinomial.default",
     "aten.uniform_.default",
 ];
 
@@ -901,25 +887,21 @@ pub const MPS_READBACK_BUT_ALLOWED: [&str; 2] = [
 /// computed in a separate subprocess -- so a note that drifts away from what
 /// the build does turns the gate red rather than misdirecting a user.
 ///
-/// It covers the ten names the deepened derivation added
-/// (docs/devices/matrix.md §7.16) and no others. The other entries
+/// It covers four of the ten names the deepened derivation added
+/// (docs/devices/matrix.md §7.16; the others compute on the device since) and
+/// no others. The other entries
 /// predate the note mechanism and carry the generic wording; extending the
 /// table is a measurement each time, which is why it was not done in bulk.
 ///
 /// The second field is deliberately *not* "and the float column works on
-/// mps". For all ten it does not: `read_flat` widens to `f64` and Metal has
-/// no double, so `sort` on `float32`/`mps` raises from inside candle. Writing
+/// mps". It does not: `read_flat` widens to `f64` and Metal has no double, so
+/// without the refusal `norm` on `float32`/`mps` raises from inside candle. Writing
 /// the comforting sentence would have been the §7.9 `clamp` mistake in prose.
-pub const MPS_HOST_READBACK_NOTES: [(&str, &str); 9] = [
-    ("aten.argsort.default", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
-    ("aten.argsort.stable", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
+pub const MPS_HOST_READBACK_NOTES: [(&str, &str); 4] = [
     ("aten.floor_divide.Scalar", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
     ("aten.floor_divide.default", "float32, float16, bfloat16, float64, int64, int32, int8"),
     ("aten.linalg_vector_norm.default", "float32, float16, bfloat16, float64"),
     ("aten.norm.ScalarOpt_dim", "float32, float16, bfloat16, float64"),
-    ("aten.scatter_.src", "int64, int32"),
-    ("aten.scatter_.value", "int64, int32"),
-    ("aten.sort.default", "float32, float16, bfloat16, float64, int64, int32, int8, bool"),
 ];
 
 /// The note for an op, or `None` when it has none.

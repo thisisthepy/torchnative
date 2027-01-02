@@ -350,11 +350,11 @@ def test_index_put_left_the_readback_list():
     it."""
     refused = set(_C._shim_mps_host_readback_ops())
     assert "aten.index_put_.default" not in refused
-    for op in ("aten.scatter.src",
+    for op in ("aten.scatter_reduce.two",
                "aten.masked_scatter.default"):
         assert op in refused, op
     assert set(_C._shim_mps_readback_but_allowed()) == {
-        "aten._local_scalar_dense.default", "aten.uniform_.default"}
+        "aten._local_scalar_dense.default", "aten.multinomial.default", "aten.uniform_.default"}
 
 
 def test_only_the_router_calls_the_host_half():

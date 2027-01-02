@@ -311,11 +311,10 @@ def test_the_two_ops_left_the_readback_list_and_the_rest_did_not():
     refused = set(_C._shim_mps_host_readback_ops())
     for op in ("aten.index.Tensor", "aten.gather.default", "aten.view.dtype"):
         assert op not in refused, op
-    for op in ("aten.scatter.src", "aten.sort.default", "aten.multinomial.default",
-               "aten.masked_select.default"):
+    for op in ("aten.scatter_reduce.two", "aten.masked_select.default"):
         assert op in refused, op
     assert set(_C._shim_mps_readback_but_allowed()) == {
-        "aten._local_scalar_dense.default", "aten.uniform_.default"}
+        "aten._local_scalar_dense.default", "aten.multinomial.default", "aten.uniform_.default"}
 
 
 def test_only_the_routers_call_the_host_halves():
