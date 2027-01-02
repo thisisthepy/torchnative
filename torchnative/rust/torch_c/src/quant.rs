@@ -27,8 +27,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
-use candle_core::{Device, Module};
+use candle_core::quantized::{GgmlDType, QStorage, QTensor};
+use candle_core::Device;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
 
