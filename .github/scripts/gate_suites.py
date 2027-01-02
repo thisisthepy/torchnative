@@ -337,6 +337,7 @@ SUITES = {
     "ops/test_cmpscalar.py": BOTH,
     "ops/test_complex.py": BOTH,
     "ops/test_cplx2.py": BOTH,
+    "ops/test_cat_layouts.py": BOTH,
     "ops/test_equal_allclose.py": BOTH,
     "ops/test_fft.py": BOTH,
     "ops/test_glu.py": BOTH,
