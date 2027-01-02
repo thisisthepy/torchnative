@@ -26,7 +26,7 @@ _REPO_ROOT = next(p for p in pathlib.Path(__file__).resolve().parents if (p / "A
 sys.path[:0] = [str(_REPO_ROOT / "tests" / "_support")]
 
 import _skip
-import test_shim
+import test_shim as _shim
 from test_shim import _C
 
 _VENDOR = str(_REPO_ROOT / "torchnative" / "python")
@@ -289,7 +289,7 @@ def test_the_operators_compute_on_the_device():
         "prod.default prod.dim_int _log_softmax.default max.other min.other maximum.default minimum.default "
         "bitwise_and.Scalar bitwise_or.Scalar bitwise_xor.Scalar floor_divide.Scalar remainder.Scalar multinomial.default").split()}
     assert not refused & moved, sorted(refused & moved)
-    mods = test_shim._all_rs_modules()
+    mods = _shim._all_rs_modules()
     if mods is not None:
         bodies = mods["aten"][0]
         for half, routers in {"sort_on_host": {"sort_default", "sort_stable"}, "argsort_on_host": {"argsort_core"},
@@ -297,7 +297,7 @@ def test_the_operators_compute_on_the_device():
                               "remainder_scalar_on_host": {"remainder_scalar"}, "extremum_other_on_host": {"extremum_other"},
                               "log_softmax_on_host": {"log_softmax_default"}, "prod_on_host": {"prod"},
                               "scatter_src_on_host": {"scatter_src"}, "scatter_value_on_host": {"scatter_value"}}.items():
-            callers = {fn for fn, body in bodies.items() if half in test_shim._CALL_IN_MODULE.findall(body)}
+            callers = {fn for fn, body in bodies.items() if half in _shim._CALL_IN_MODULE.findall(body)}
             assert callers == routers, (half, callers)
             assert all("is_cpu()" in bodies[r] for r in routers), routers
     if not _mps():
