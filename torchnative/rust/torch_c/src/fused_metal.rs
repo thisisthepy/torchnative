@@ -92,13 +92,47 @@ kernel void NAME(device const T *g [[buffer(0)]], device const T *u [[buffer(1)]
 SILU_MUL(tn_silu_mul_f32, float)
 SILU_MUL(tn_silu_mul_f16, half)
 SILU_MUL(tn_silu_mul_bf16, bfloat)
+
+// Rows by index (#716): an index outside the dimension touches nothing and sets the flag.
+template<typename T> METAL_FUNC void index_copy(
+    device const T *from, device const long *ids, device T *to, device atomic_uint *bad,
+    constant uint *shape, uint n, uint i) {
+    if (i >= n) return;
+    const uint right = shape[0], count = shape[1], size = shape[2], l = i / right, r = i % right;
+    for (uint j = 0; j < count; j++) {
+        const long at = ids[j];
+        if (at < 0 || at >= long(size)) { atomic_store_explicit(bad, 1, memory_order_relaxed); continue; }
+        to[(l * size + uint(at)) * right + r] = from[(l * count + j) * right + r];
+    }
+}
+#define INDEX_COPY(N, T) kernel void tn_index_copy_##N( \
+    device const T *from [[buffer(0)]], device const long *ids [[buffer(1)]], device T *to [[buffer(2)]], \
+    device atomic_uint *bad [[buffer(3)]], constant uint *shape [[buffer(4)]], constant uint &n [[buffer(5)]], \
+    uint i [[thread_position_in_grid]]) { index_copy<T>(from, ids, to, bad, shape, n, i); }
+INDEX_COPY(1, uchar)
+INDEX_COPY(2, ushort)
+INDEX_COPY(4, uint)
+INDEX_COPY(8, ulong)
+kernel void tn_checked_ids(
+    device const long *ids [[buffer(0)]], device long *out [[buffer(1)]], device atomic_uint *bad [[buffer(2)]],
+    constant ulong &size [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    const bool outside = ids[i] < 0 || ulong(ids[i]) >= size;
+    if (outside) atomic_store_explicit(bad, 1, memory_order_relaxed);
+    out[i] = outside ? 0x7FFFFFFFFFFFFFFF : ids[i];
+}
+
+kernel void tn_write_bytes(
+    device const uchar *from [[buffer(0)]], device uchar *to [[buffer(1)]],
+    uint i [[thread_position_in_grid]]) {
+    to[i] = from[i];
+}
 "#;
 
 /// The pipelines, by kernel name, built on the first call's device. One
 /// process uses one Metal device (`device.rs`).
 static PIPELINES: OnceLock<std::result::Result<Vec<(String, ComputePipeline)>, String>> = OnceLock::new();
 
-fn pipeline(device: &candle_core::MetalDevice, name: &str) -> Result<ComputePipeline> {
+pub(crate) fn pipeline(device: &candle_core::MetalDevice, name: &str) -> Result<ComputePipeline> {
     let built = PIPELINES.get_or_init(|| {
         let lib = device.metal_device().new_library_with_source(SOURCE, None).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
@@ -109,6 +143,11 @@ fn pipeline(device: &candle_core::MetalDevice, name: &str) -> Result<ComputePipe
                 let p = device.metal_device().new_compute_pipeline_state_with_function(&f).map_err(|e| e.to_string())?;
                 out.push((n, p));
             }
+        }
+        for n in ["tn_write_bytes", "tn_checked_ids", "tn_index_copy_1", "tn_index_copy_2", "tn_index_copy_4", "tn_index_copy_8"] {
+            let f = lib.get_function(n, None).map_err(|e| e.to_string())?;
+            let p = device.metal_device().new_compute_pipeline_state_with_function(&f).map_err(|e| e.to_string())?;
+            out.push((n.to_string(), p));
         }
         Ok(out)
     });
@@ -131,16 +170,16 @@ fn suffix(dt: DType) -> Result<&'static str> {
     })
 }
 
-fn u32_of(v: usize) -> Result<u32> {
+pub(crate) fn u32_of(v: usize) -> Result<u32> {
     u32::try_from(v).map_err(|_| candle_core::Error::Msg(format!("torchnative-fused-metal: {v} exceeds u32")))
 }
 
-fn linear(n: usize, pipe: &ComputePipeline) -> (MTLSize, MTLSize) {
+pub(crate) fn linear(n: usize, pipe: &ComputePipeline) -> (MTLSize, MTLSize) {
     let w = pipe.max_total_threads_per_threadgroup().min(256).max(1);
     (MTLSize { width: n.div_ceil(w), height: 1, depth: 1 }, MTLSize { width: w, height: 1, depth: 1 })
 }
 
-fn no_cpu() -> Result<(CpuStorage, Shape)> {
+pub(crate) fn no_cpu() -> Result<(CpuStorage, Shape)> {
     candle_core::bail!("torchnative-fused-metal: Metal only; the caller keeps host tensors away")
 }
 
@@ -320,4 +359,45 @@ pub(crate) fn silu_mul(g: &Tensor, u: &Tensor) -> std::result::Result<Result<Ten
         return Err("not two contiguous operands of one shape".to_owned());
     }
     Ok(g.apply_op2_no_bwd(u, &SiluMul))
+}
+
+/// The bytes up to which an in-place result is written by a kernel, not by a blit.
+const SMALL: usize = 4096;
+
+struct WriteBytes;
+
+impl candle_core::InplaceOp2 for WriteBytes {
+    fn name(&self) -> &'static str {
+        "torchnative-write-bytes"
+    }
+    fn cpu_fwd(&self, _: &mut CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<()> {
+        no_cpu().map(|_| ())
+    }
+    fn metal_fwd(&self, to: &mut MetalStorage, tl: &Layout, from: &MetalStorage, fl: &Layout) -> Result<()> {
+        use candle_core::backend::BackendStorage;
+        let device = to.device();
+        let pipe = pipeline(device, "tn_write_bytes")?;
+        let size = to.dtype().size_in_bytes();
+        let encoder = device.command_encoder()?;
+        let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_input_buffer(0, Some(from.buffer()), fl.start_offset() * size);
+        enc.set_output_buffer(1, Some(to.buffer()), tl.start_offset() * size);
+        let n = tl.shape().elem_count() * size;
+        let width = pipe.max_total_threads_per_threadgroup().min(256).min(n).max(1);
+        enc.dispatch_threads(MTLSize { width: n, height: 1, depth: 1 }, MTLSize { width, height: 1, depth: 1 });
+        Ok(())
+    }
+}
+
+/// Write `from` into `to`, both contiguous, of one type and shape and not of one storage, if they
+/// are small; false if they are not. A blit ends the encoder that the kernels around it share, and
+/// a step on a static cache adds 1 to a counter in every layer: 60 us of the GPU each on an M1 (#712).
+pub(crate) fn write_small(to: &Tensor, from: &Tensor) -> Result<bool> {
+    let bytes = to.elem_count() * to.dtype().size_in_bytes();
+    if !to.device().is_metal() || !from.device().is_metal() || bytes == 0 || bytes > SMALL {
+        return Ok(false);
+    }
+    to.inplace_op2(from, &WriteBytes)?;
+    Ok(true)
 }

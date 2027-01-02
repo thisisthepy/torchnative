@@ -7,7 +7,7 @@
 //! scale-and-mask pass, a row max, `exp`, a row sum, a divide and a `p v`
 //! matmul, each its own Metal kernel with its own `[B, H, L, S]` buffer.
 //! This is one kernel instead: candle-metal-kernels' MLX-derived
-//! `steel_attention` (prefill, `L > 1`) and `sdpa_vector` (decode, `L == 1`),
+//! `steel_attention` (prefill, or a mask) and `sdpa_vector` (decode, `L == 1`),
 //! with an online softmax and no score matrix in device memory.
 //!
 //! **What it computes is upstream's attention to within a tolerance, not
@@ -17,15 +17,18 @@
 //!
 //! **Where it is used, and why only there** (`eligible`):
 //!
-//! * an explicit mask on prefill (`L > 1`, #536), boolean or additive of the
+//! * an explicit mask (#536, #712), boolean or additive of the
 //!   query's dtype, `[B or 1, H or 1, L, S]`, not with `is_causal`. Eager
 //!   transformers passes `attn_mask=None, is_causal=True` on an unpadded
 //!   prefill, but the graph Dynamo traces of the same model builds the causal
 //!   mask explicitly, and that call took the unfused branch at about 35 times
 //!   the fused kernel's time (SmolLM2-135M, 512 tokens, M1: 17.7 vs 0.52 ms a
 //!   layer). A boolean mask becomes an additive one first (`true` keeps the
-//!   key, as upstream). Decode (`L == 1`) with a mask keeps the unfused path:
-//!   `sdpa_vector` takes no mask.
+//!   key, as upstream). One row with a boolean mask, which a replay hands over
+//!   for a step on a static cache, takes `sdpa_vector` with the mask as it is
+//!   (`MaskedRow`; `scaled_dot_product_attention` itself makes it additive):
+//!   it skips the keys that are masked, where `steel_attention` reads the whole
+//!   room. One row with an additive mask goes through `steel_attention`.
 //! * `is_causal` only when `L == S`. The kernel's causal mask is bottom-right
 //!   aligned (`ql_off = kl - ql` in `call_sdpa_full`); upstream's is top-left.
 //!   They are the same mask exactly when the query and key lengths agree.
@@ -62,7 +65,6 @@ pub fn eligible(
         let (qd, md) = (q.dims(), m.dims());
         if is_causal
             || qd.len() != 4
-            || qd[2] == 1
             || !m.device().is_metal()
             || !(m.dtype() == DType::U8 || m.dtype() == q.dtype())
             || md.len() != 4
@@ -92,11 +94,19 @@ pub fn eligible(
     if hkv == 0 || h % hkv != 0 || l == 0 || s == 0 {
         return false;
     }
-    if l == 1 {
+    if l == 1 && mask.is_none() {
         !is_causal && VECTOR_HEAD_DIMS.contains(&d)
     } else {
         (!is_causal || l == s) && FULL_HEAD_DIMS.contains(&d)
     }
+}
+
+/// Whether the one-row kernel computes this call with its boolean mask.
+pub fn takes_a_row(q: &Tensor, k: &Tensor, v: &Tensor, mask: &Tensor, is_causal: bool) -> bool {
+    mask.dtype() == DType::U8
+        && eligible(q, k, v, Some(mask), is_causal)
+        && q.dims()[2] == 1
+        && VECTOR_HEAD_DIMS.contains(&q.dims()[3])
 }
 
 thread_local! {
@@ -117,7 +127,11 @@ pub fn attend(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>, scale: 
     // narrowed preallocated KV cache (`torchnative.kernels.kv_cache`, issue
     // #180) has exactly that layout, so it is read in place, not copied.
     let blhd = OUT_BLHD.with(|c| c.replace(false));
-    let decode = q.dims()[2] == 1;
+    if let Some(m) = mask.filter(|m| takes_a_row(q, k, v, m, is_causal)) {
+        let (q, k, v) = (q.contiguous()?, readable(k, true)?, readable(v, true)?);
+        return q.apply_op3_no_bwd(&k, &v, &MaskedRow { scale, mask: m.clone() });
+    }
+    let decode = q.dims()[2] == 1 && mask.is_none();
     let blhd = blhd && !decode;
     let q = if decode { q.contiguous()? } else { readable(q, false)? };
     let k = readable(k, decode)?;
@@ -209,7 +223,7 @@ impl CustomOp3 for FusedSdpa {
         let size = q.dtype().size_in_bytes();
         let encoder = device.command_encoder()?;
         let q_dims = q_l.dims();
-        if q_dims[2] == 1 {
+        if q_dims[2] == 1 && self.mask.is_none() {
             call_sdpa_vector(
                 device.metal_device(),
                 &encoder,
@@ -281,5 +295,99 @@ impl CustomOp3 for FusedSdpa {
             MetalStorage::new(output, device.clone(), elem_count, q.dtype()),
             out_shape,
         ))
+    }
+}
+
+/// `sdpa_vector` with its mask, one byte a key, which candle's `call_sdpa_vector` leaves out.
+struct MaskedRow {
+    scale: f32,
+    /// Boolean, `[B or 1, H or 1, 1, S]`.
+    mask: Tensor,
+}
+
+impl CustomOp3 for MaskedRow {
+    fn name(&self) -> &'static str {
+        "torchnative-metal-sdpa-row"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("torchnative-metal-sdpa-row: Metal only; `eligible` keeps CPU tensors away")
+    }
+
+    fn metal_fwd(
+        &self,
+        q: &MetalStorage,
+        q_l: &Layout,
+        k: &MetalStorage,
+        k_l: &Layout,
+        v: &MetalStorage,
+        v_l: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        use candle_core::backend::BackendStorage;
+        use candle_metal_kernels::metal::{ConstantValues, Value};
+        use objc2_metal::MTLSize;
+
+        let device = q.device();
+        let (batch, heads, dim) = (q_l.dims()[0], q_l.dims()[1], q_l.dims()[3]);
+        let (kv_heads, keys) = (k_l.dims()[1], k_l.dims()[2]);
+        // The kernel steps through the mask by key and by head, all batches' heads in one row.
+        // Another batch than the first has its own only if each head has (stride `heads`).
+        let mask = match self.mask.dims() {
+            [1, 1, ..] => self.mask.clone(),
+            _ => self.mask.broadcast_as((batch, heads, 1, keys))?.contiguous()?,
+        };
+        let (guard, m_l) = mask.storage_and_layout();
+        let candle_core::Storage::Metal(m) = &*guard else {
+            candle_core::bail!("torchnative-metal-sdpa-row: the mask is not on Metal");
+        };
+        let int = |n: usize| i32::try_from(n).map_err(candle_core::Error::wrap);
+        let by_head = if mask.dims()[1] == 1 { 0 } else { int(keys)? };
+        let kind = match q.dtype() {
+            DType::F32 => "float",
+            DType::F16 => "float16_t",
+            DType::BF16 => "bfloat16_t",
+            other => candle_core::bail!("torchnative-metal-sdpa-row: unsupported dtype {other:?}"),
+        };
+        let pipe = device
+            .kernels()
+            .load_pipeline_with_constants(
+                device.metal_device(),
+                candle_metal_kernels::source::Source::Sdpa,
+                format!("sdpa_vector_{kind}_{dim}"),
+                Some(ConstantValues::new(vec![(20, Value::Bool(true))])),
+            )
+            .map_err(candle_core::MetalError::from)?;
+        let (count, size) = (q_l.shape().elem_count(), q.dtype().size_in_bytes());
+        let output = device.new_buffer(count, q.dtype(), "torchnative-sdpa-out")?;
+        let encoder = device.command_encoder()?;
+        let enc: &candle_metal_kernels::metal::ComputeCommandEncoder = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_input_buffer(0, Some(q.buffer()), q_l.start_offset() * size);
+        enc.set_input_buffer(1, Some(k.buffer()), k_l.start_offset() * size);
+        enc.set_input_buffer(2, Some(v.buffer()), v_l.start_offset() * size);
+        enc.set_output_buffer(3, Some(&output), 0);
+        enc.set_bytes(4, &int(heads / kv_heads)?);
+        enc.set_bytes(5, &int(keys)?);
+        enc.set_bytes(6, &(k_l.stride()[1] as u64));
+        enc.set_bytes(7, &(v_l.stride()[1] as u64));
+        enc.set_bytes(8, &self.scale);
+        enc.set_bytes(9, &1f32); // no soft cap
+        enc.set_input_buffer(10, Some(m.buffer()), m_l.start_offset());
+        enc.set_bytes(11, &int(m_l.stride()[3])?);
+        enc.set_bytes(12, &by_head);
+        enc.dispatch_thread_groups(
+            MTLSize { width: 1, height: batch * heads, depth: 1 },
+            MTLSize { width: 1024, height: 1, depth: 1 },
+        );
+        drop(encoder);
+        Ok((MetalStorage::new(output, device.clone(), count, q.dtype()), q_l.shape().clone()))
     }
 }

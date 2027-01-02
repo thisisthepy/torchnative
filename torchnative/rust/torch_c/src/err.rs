@@ -24,5 +24,11 @@ pub fn aten_not_implemented(op: &str) -> PyErr {
 /// candle's failures are torch's `RuntimeError`s. The `candle:` prefix stays so
 /// a numerical-semantics mismatch is never mistaken for a torch-side error.
 pub fn candle_err(op: &str, e: candle_core::Error) -> PyErr {
-    PyRuntimeError::new_err(format!("{op}: candle: {e}"))
+    let text = e.to_string();
+    // An earlier call's index, found at this wait for the GPU (`index_metal`, issue #716).
+    #[cfg(target_vendor = "apple")]
+    if let Some(at) = text.find(crate::index_metal::OUT_OF_RANGE) {
+        return pyo3::exceptions::PyIndexError::new_err(text[at..].to_string());
+    }
+    PyRuntimeError::new_err(format!("{op}: candle: {text}"))
 }
