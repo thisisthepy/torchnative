@@ -52,19 +52,14 @@ import dtypes as dt_utils  # noqa: E402
 REPO = os.path.join(os.path.join(str(next(p for p in __import__("pathlib").Path(__file__).resolve().parents if (p / "AGENTS.md").is_file())), "tests"),
                     "..")
 
-# The ten, as data, less `topk`, which computes on Metal since #685
-# (test_mpsmoe.py). Grown only by a visible edit here, and asserted in both
+# The ten, as data, less those that compute on Metal since (#685, #730)
+# (test_mpsmoe.py), and less `sort`, `argsort` and `scatter_`, which do since
+# #730 (test_mpsgenerate.py). Grown only by a visible edit here, and asserted in both
 # directions against the artefact's own table.
 NEWLY_REFUSED = (
-    "aten.argsort.default",
-    "aten.argsort.stable",
-    "aten.floor_divide.Scalar",
     "aten.floor_divide.default",
     "aten.linalg_vector_norm.default",
     "aten.norm.ScalarOpt_dim",
-    "aten.scatter_.src",
-    "aten.scatter_.value",
-    "aten.sort.default",
 )
 
 # §6's column order, and the note cross-check below depends on it.
@@ -126,19 +121,10 @@ def _call(op, dtype, device=None):
     One place, shared by the shim call and by the oracle payload, so the two
     sides cannot drift into testing different calls.
     """
-    if op in ("aten.sort.default", "aten.argsort.default"):
-        return (0,), {}
-    if op == "aten.argsort.stable":
-        return (True, 0), {}
     if op == "aten.floor_divide.default":
         return (_tensor(_other_for(dtype), dtype, device),), {}
     if op == "aten.floor_divide.Scalar":
         return (2,), {}
-    if op == "aten.scatter_.src":
-        return (1, _tensor(_INDEX, "int64", device),
-                _tensor(_other_for(dtype), dtype, device)), {}
-    if op == "aten.scatter_.value":
-        return (1, _tensor(_INDEX, "int64", device), 7.0), {}
     if op == "aten.linalg_vector_norm.default":
         return (2.0,), {}
     if op == "aten.norm.ScalarOpt_dim":
@@ -167,21 +153,10 @@ for key, case in req.items():
     index = torch.tensor(case["index"]).reshape(shape).to(torch.int64)
     op = case["op"]
     try:
-        if op == "aten.sort.default":
-            r = torch.ops.aten.sort(t, 0)
-            v = flat(r[0]) + flat(r[1])
-        elif op == "aten.argsort.default":
-            v = flat(torch.ops.aten.argsort(t, 0))
-        elif op == "aten.argsort.stable":
-            v = flat(torch.ops.aten.argsort(t, stable=True, dim=0))
-        elif op == "aten.floor_divide.default":
+        if op == "aten.floor_divide.default":
             v = flat(torch.ops.aten.floor_divide(t, other))
         elif op == "aten.floor_divide.Scalar":
             v = flat(torch.ops.aten.floor_divide(t, 2))
-        elif op == "aten.scatter_.src":
-            v = flat(t.clone().scatter_(1, index, other))
-        elif op == "aten.scatter_.value":
-            v = flat(t.clone().scatter_(1, index, 7.0))
         elif op == "aten.linalg_vector_norm.default":
             v = flat(torch.ops.aten.linalg_vector_norm(t, 2.0))
         elif op == "aten.norm.ScalarOpt_dim":
@@ -217,10 +192,6 @@ def _shim_values(op, dtype):
     args, kwargs = _call(op, dtype)
     t = _tensor(_values_for(dtype), dtype)
     r = _C._aten_dispatch(op, t, *args, **kwargs)
-    if op == "aten.sort.default":
-        return _flat(r[0]) + _flat(r[1])
-    if op in ("aten.scatter_.src", "aten.scatter_.value"):
-        return _flat(t)
     return _flat(r)
 
 
@@ -327,7 +298,7 @@ def test_no_newly_refused_op_answers_any_mps_dtype():
                 raise AssertionError(
                     "%s answered on mps at %s -- the host-readback gate is "
                     "name-based and must fire for every dtype" % (op, dtype))
-    assert checked >= 40, (
+    assert checked >= 8 * len(NEWLY_REFUSED) - 6, (
         "only %d (op, dtype) pairs reached the gate; the operands stopped "
         "building on Metal and this test has quietly become empty" % checked)
 
@@ -368,7 +339,7 @@ def test_every_dtype_a_refusal_note_advertises_agrees_on_the_cpu():
                 "index": _INDEX,
             }
             plan.append((key, op, dtype))
-    assert len(plan) >= 40, len(plan)
+    assert len(plan) >= 15, len(plan)
 
     upstream = _oracle(payload)
     bad = []
@@ -440,8 +411,8 @@ def test_the_derivation_finds_the_ten_without_being_told_their_names():
     missing = [op for op in NEWLY_REFUSED if op not in witness]
     assert not missing, (
         "the derivation no longer reaches %r. These kernels read their "
-        "operand to the host through an un-named hop (order_along, "
-        "argsort_core, floor_divide_impl, norm_pow_walk, scatter_src); a "
+        "operand to the host through an un-named hop ("
+        "floor_divide_impl, norm_pow_walk); a "
         "derivation that cannot follow that is the one §7.14 found twelve "
         "published cells sitting in." % (missing,))
 

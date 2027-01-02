@@ -94,7 +94,8 @@ _ALL_DTYPES = ("float32", "float16", "bfloat16", "int64")
 # longer "they read back and nothing stops them" but "they are refused, and
 # the refusal is why the counter no longer sees the download". The set is
 # still data, still grown only by a visible edit, and still asserted in both
-# directions -- a name silently leaving the refusal list while its readback
+# directions. `topk` (#685), `sort`, `argsort`, `scatter_` and `floor_divide.Scalar` (#730) compute on
+# Metal since and left it. A name silently leaving the refusal list while its readback
 # stays is the docs/devices/MPSATTN.md §3.1 defeat and fails here.
 #
 # `test_mpsrefuse.py` owns the refusal itself and the note it carries. This
@@ -102,13 +103,7 @@ _ALL_DTYPES = ("float32", "float16", "bfloat16", "int64")
 # count, so the assertion is that the dispatch does not happen.
 # ---------------------------------------------------------------------------
 _HOST_COMPUTED_ON_MPS = {
-    "aten.argsort.default": ("int64", "bool"),
-    "aten.argsort.stable": ("int64", "bool"),
-    "aten.floor_divide.Scalar": ("int64", "bool"),
     "aten.floor_divide.default": ("int64",),
-    "aten.scatter_.src": ("int64",),
-    "aten.scatter_.value": ("int64",),
-    "aten.sort.default": ("int64", "bool"),
 }
 
 # The two the deepened derivation added that §7.14 had not named. They are
@@ -447,12 +442,8 @@ def test_every_in_place_operator_that_reaches_on_mps_reads_nothing_back():
     Every operator that reaches must have `host_downloads == 0`, and there is
     **no longer an exception**. `scatter_.src` and `scatter_.value` were the
     two §7.14 named -- they read back, were not refused, and their
-    `int64_mps` cells were published AGREES. §7.16 refuses them, so the
-    assertion flipped: they must not reach at all, and they must be stopped
-    by the host-readback gate specifically rather than by some earlier error
-    that happens to raise first. A gate deleted and a gate that stopped
-    firing produce different failures here, which is the point of checking
-    the wording as well as the refusal.
+    `int64_mps` cells were published AGREES. §7.16 refused them, and since
+    #730 they compute on Metal, so they reach and read nothing back.
     """
     mps = _mps_or_skip("the 43-operator placement sweep")
     if mps is None:
@@ -497,17 +488,9 @@ def test_every_in_place_operator_that_reaches_on_mps_reads_nothing_back():
         "reaching at all means the gate stopped firing -- the readback is "
         "still in the kernel." % sorted(still_broken))
 
-    # The other half of the same claim, and the one that fails if the gate
-    # were deleted rather than merely stopped firing: the two in-place
-    # operators §7.14 named must be *refused*, by the readback gate and not by
-    # some other error that happens to be raised first.
-    held = [line for line in refused
-            if line.startswith(("aten.scatter_.src ", "aten.scatter_.value "))
-            and "reads the tensor back to host memory" in line]
-    assert len(held) >= 2, (
-        "scatter_.src/.value are meant to be held by the host-readback gate "
-        "on mps (§7.16). What the sweep saw instead:\n  "
-        + "\n  ".join(line for line in refused if "scatter_" in line))
+    for op in ("aten.scatter_.src", "aten.scatter_.value"):
+        assert {d for o, d in reached if o == op} == {"float32", "int64"}, (
+            op, [line for line in refused if line.startswith(op)])
 
 
 # ---------------------------------------------------------------------------
@@ -515,9 +498,6 @@ def test_every_in_place_operator_that_reaches_on_mps_reads_nothing_back():
 # ---------------------------------------------------------------------------
 
 _PROBES = {
-    "aten.argsort.default": lambda T, d: ((0,), {}),
-    "aten.argsort.stable": lambda T, d: ((True, 0), {}),
-    "aten.sort.default": lambda T, d: ((0,), {}),
     "aten.floor_divide.default": lambda T, d: ((T(_OTHER, d),), {}),
     "aten.floor_divide.Scalar": lambda T, d: ((2,), {}),
 }
@@ -594,8 +574,8 @@ def test_eight_operators_answer_an_mps_dispatch_from_the_host():
             "downloaded (%r) -- the gate is firing after the round trip it "
             "exists to prevent." % (op, dtype, d))
 
-    # The eighth, `topk`, computes on Metal since #685 (test_mpsmoe.py).
-    assert len(seen) == len(_HOST_COMPUTED_ON_MPS) == 7, sorted(seen)
+    # The others compute on Metal since #685 (test_mpsmoe.py) and #730.
+    assert len(seen) == len(_HOST_COMPUTED_ON_MPS) == 1, sorted(seen)
 
     # And the two the *source* derivation added on its own are on the list
     # too. They are asserted here rather than in the loop because no counter
@@ -636,9 +616,7 @@ def test_the_readback_derivation_scan_reaches_these_kernels():
         "the derivation no longer reaches %r, which the counter measured "
         "reading back. That is the §7.14 blind spot reopening: these kernels "
         "reach `read_flat` through an in-file helper that is not one of the "
-        "six names (`order_along`, `argsort_core`, `floor_divide_impl`, "
-        "`norm_pow_walk`) or through another operator's kernel "
-        "(`scatter_inplace` -> `scatter_src`)." % (missed,))
+        "six names (`floor_divide_impl`, `norm_pow_walk`)." % (missed,))
 
     shallow = {op: witness[op] for op in expected if len(witness[op]) < 3}
     assert not shallow, (

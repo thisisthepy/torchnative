@@ -4004,7 +4004,7 @@ fn match_gqa_sdpa(
     let widened = |operand: Ref, found: Option<(Ref, Vec<usize>)>| -> (Option<(Ref, Vec<usize>)>, bool) {
         let (source, inner) = found.clone().unwrap_or((operand, Vec::new()));
         let Ref::Node { node: to, output: 0 } = source else { return (found, false) };
-        let half = |r: &Ref| trace.meta_of(*r).is_some_and(|m| m.dtype == TorchDType::Float16 && m.device.starts_with("cpu"));
+        let half = |r: &Ref| trace.meta_of(*r).is_some_and(|m| m.dtype == TorchDType::Float16 && fused_device(&m.device));
         let Some(cache) = converted(py, &nodes[to], TorchDType::Float32).filter(half) else { return (found, false) };
         let next = inner.first().copied().unwrap_or(at);
         if returned[to] || consumers[to] != [next] || !matches!(kinds[to], Kind::Plain) || (to..at).any(|i| writes_somewhere(&nodes[i].op)) {

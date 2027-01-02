@@ -346,6 +346,205 @@ def test_an_index_outside_its_dimension_writes_nothing_and_raises_at_the_next_wa
     torch._C._shim_metal_synchronize()
 
 
+def test_a_step_reads_the_gpu_once_and_the_answers_stay_the_same():
+    """Between two steps the GPU waited for the mask, the stop test and three small reads: 3 of 14 ms a token (#724).
+    `generate` of a model compiled in the background keeps them on the CPU, where the caller cannot notice."""
+    torch = _need()
+    try:
+        from transformers import LogitsProcessor, LogitsProcessorList, Qwen3Config, Qwen3ForCausalLM
+    except ImportError:
+        raise _skip.Skip("no transformers here")
+    import torchnative.compile as compile
+    import torchnative.quant as quant
+
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size=512, hidden_size=128, intermediate_size=256, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=32, max_position_embeddings=4096)).eval()
+    quant.quantize_(model, format="q4_0")
+    model = model.to("mps")
+    quick = compile.in_background(model)
+    background = quick.torchnative_compile["background"]
+    reads, seen = [], set()
+
+    class Count:
+        def put(self, value):
+            reads.append(torch._C._metal_counters()["host_downloads"])
+
+        def end(self):
+            pass
+
+    class Note(LogitsProcessor):
+        def __call__(self, ids, scores):
+            seen.update((ids.device.type, scores.device.type))
+            return scores
+
+    try:
+        assert background.wait(300) and background.error is None, background.error
+        ids = (torch.arange(40)[None] * 7 % 512).to("mps")
+        call = dict(max_new_tokens=12, do_sample=False, pad_token_id=0, eos_token_id=[510, 511])
+        with torch.no_grad():
+            wanted = model.generate(ids, attention_mask=torch.ones_like(ids), **call)
+            cache = compile.static_cache(model.config, 256)
+            before = dict(background.engine.stats)
+            got = quick.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=cache,
+                                 streamer=Count(), **call)
+            assert got.device.type == "mps" and got.tolist() == wanted.tolist()
+            steps = [b - a for a, b in zip(reads[1:], reads[2:])]
+            assert steps and max(steps) == 1, steps  # the scores
+            # A second turn on the cache, one after tokens were taken back, and ids that are on the CPU.
+            more = torch.cat([got, ids[:, :9]], -1)
+            wanted = model.generate(more, attention_mask=torch.ones_like(more), **call).tolist()
+            assert quick.generate(more, attention_mask=torch.ones_like(more), past_key_values=cache, **call).tolist() == wanted
+            cache.crop(-(cache.get_seq_length().item() - ids.shape[1]))
+            assert quick.generate(more, attention_mask=torch.ones_like(more), past_key_values=cache, **call).tolist() == wanted
+            here = more.cpu()
+            out = quick.generate(here, attention_mask=torch.ones_like(here), past_key_values=compile.static_cache(model.config, 256), **call)
+            assert out.device.type == "cpu" and out.tolist() == wanted
+            after = background.engine.stats
+            assert after.get("missed", 0) == before.get("missed", 0) and after["hit"] - before["hit"] == 48, (before, after)
+            # The caller's own code gets what it got before. Sampling works, and a seed repeats it.
+            room = lambda: compile.static_cache(model.config, 256)  # noqa: E731
+            own = quick.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=room(),
+                                 logits_processor=LogitsProcessorList([Note()]), **call)
+            assert own.tolist() == got.tolist() and seen == {"mps"}, seen
+            texts = []
+            for x, seed in ((ids, 3), (ids, 3), (ids.cpu(), 3), (ids, 4)):
+                torch.manual_seed(seed)
+                texts.append(quick.generate(x, attention_mask=torch.ones_like(x), past_key_values=room(),
+                                            **{**call, "do_sample": True}).tolist())
+            assert texts[0] == texts[1] == texts[2] != texts[3]
+            # Asked for more than the ids, `generate` runs where they are, as before.
+            full = quick.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=compile.static_cache(model.config, 256),
+                                  return_dict_in_generate=True, output_scores=True, **call)
+            assert full.sequences.tolist() == got.tolist() and full.scores[0].device.type == "mps"
+    finally:
+        background.stop()
+
+
+def test_one_row_over_float16_keys_and_values_is_one_kernel_and_exact():
+    """A graph that widens a float16 cache for the attention of one row reads it as it is (#726)."""
+    torch = _need()
+    import torchnative.compile as compile
+
+    attend, wide = torch.nn.functional.scaled_dot_product_attention, lambda x: x.to(torch.float32)
+
+    def plain(q, k, v, mask):
+        return attend(q, wide(k), wide(v), attn_mask=mask)
+
+    def grouped(q, k, v, mask):
+        twice = lambda x: wide(x)[:, :, None].expand(1, 2, 2, *x.shape[2:]).reshape(1, 4, *x.shape[2:])
+        return attend(q, twice(k), twice(v), attn_mask=mask)
+
+    worst = 0.0
+    for call, heads in ((plain, 4), (grouped, 2)):
+        for width in (32, 64, 96, 128, 256, 512):
+            torch.manual_seed(width)
+            q = torch.randn(1, 4, 1, width)
+            k, v = (torch.randn(1, heads, 300, width).to(torch.float16) for _ in range(2))
+            at = torch.arange(300)
+            mask = ((at % 7 != 3) & (at < 211))[None, None, None]
+            keys, values = (x.double().repeat_interleave(4 // heads, 1) for x in (k, v))
+            weights = (q.double() @ keys.transpose(-1, -2) / width**0.5).masked_fill(~mask, -float("inf")).softmax(-1)
+            given = [x.to("mps") for x in (q, k, v, mask)]
+            quick = compile.compile(call, backend="replay")
+            with torch.no_grad():
+                quick(*given)  # records
+                before = torch._C._metal_counters()["compute_encoders"]
+                got = quick(*given)
+            kernels = torch._C._metal_counters()["compute_encoders"] - before
+            assert kernels == 1, (call.__name__, width, kernels)
+            worst = max(worst, float((got.cpu().double() - weights @ values).abs().max()))
+    print(f"    mpscompile: one row over float16, 12 shapes, max |diff| to float64 {worst:.1e}")
+    assert worst < 1e-6, worst
+
+
+def test_a_float16_cache_is_read_as_it_is_and_the_logits_agree():
+    """Attention reads the whole cache for each token; in float16 that is half the bytes."""
+    torch = _need()
+    try:
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+    except ImportError:
+        raise _skip.Skip("no transformers here")
+    import torchnative.compile as compile
+
+    def talk(model, dtype):
+        """The logits of a prompt and of single tokens after it, the kernels of the last token, and the cache."""
+        ids, got = (torch.arange(45)[None] * 7 % 96).to("mps"), []
+        cache = compile.static_cache(model.config, 64, dtype=dtype)
+        with torch.no_grad():
+            for start, end in [(0, 40), *((k, k + 1) for k in range(40, 45))]:
+                int(ids[0, 0])
+                before = torch._C._metal_counters()["compute_encoders"]
+                out = model(ids[:, start:end], past_key_values=cache, use_cache=True).logits
+                kernels = torch._C._metal_counters()["compute_encoders"] - before
+                got.append(out.cpu())
+        return torch.cat(got, 1), kernels, cache
+
+    layers = 2
+    for width in (64, 256):
+        torch.manual_seed(3)
+        config = Qwen3Config(vocab_size=96, hidden_size=128, intermediate_size=256, num_hidden_layers=layers, head_dim=width,
+                             num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256)
+        config._attn_implementation = "sdpa"
+        model = Qwen3ForCausalLM(config).eval().to("mps")
+        want = talk(model, torch.float16)[0]
+        quick, kernels = compile.attach_to_module(model, backend="replay"), {}
+        for dtype in (torch.float32, torch.float16):
+            talk(quick, dtype)  # records
+            torch._C._capture_replay_counters(True)
+            got, kernels[dtype], cache = talk(quick, dtype)
+            assert torch._C._capture_replay_counters(True)["gqa_sdpa"] == 6 * layers
+            assert cache.layers[0].keys.dtype == dtype and cache.layers[0].keys.device.type == "mps"
+        worst = float((got - want).abs().max())
+        print(f"    mpscompile: float16 cache, head {width}: max |diff| {worst:.2e} of {float(want.abs().max()):.1f}, kernels {kernels}")
+        # The uncompiled layers differ in the last bits, and a stored number may then round the other way.
+        assert worst < 2e-4, (width, worst)
+
+
+def test_the_cache_is_float32_on_mps_unless_asked_and_the_graphs_fit():
+    """A gain of float16 has not been measured there (#726)."""
+    torch = _need()
+    try:
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+    except ImportError:
+        raise _skip.Skip("no transformers here")
+    import os
+    import torchnative.compile as compile
+
+    torch.manual_seed(3)
+    config = Qwen3Config(vocab_size=96, hidden_size=64, intermediate_size=128, num_hidden_layers=2, head_dim=32,
+                         num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256)
+    model = Qwen3ForCausalLM(config).eval().to("mps")
+    ids = (torch.arange(20)[None] * 7 % 96).to("mps")
+    before = os.environ.pop("TORCHNATIVE_KV_FLOAT16", None)
+    try:
+        for asked, dtype, want in ((None, None, torch.float32), ("0", None, torch.float32),
+                                   ("1", None, torch.float16), (None, torch.float16, torch.float16)):
+            os.environ.pop("TORCHNATIVE_KV_FLOAT16", None)
+            if asked:
+                os.environ["TORCHNATIVE_KV_FLOAT16"] = asked
+            with torch.no_grad():
+                cache = compile.static_cache(config, 64, dtype=dtype)
+                model(ids, past_key_values=cache)
+                assert cache.layers[0].keys.dtype == want, (asked, dtype, cache.layers[0].keys.dtype)
+                if dtype is not None:
+                    continue
+                quick = compile.in_background(model)
+                made = quick.torchnative_compile["background"]
+                assert made.wait(200), made.error
+                cache = compile.static_cache(config, 64)
+                torch._C._capture_replay_counters(True)
+                quick.generate(ids, past_key_values=cache, max_new_tokens=6, do_sample=False, pad_token_id=0)
+                assert cache.layers[0].keys.dtype == want, (asked, cache.layers[0].keys.dtype)
+                assert len(made.sets) == 1, (asked, made.sets.keys())
+                assert torch._C._capture_replay_counters(True)["gqa_sdpa"] >= 2 * 5, asked
+    finally:
+        os.environ.pop("TORCHNATIVE_KV_FLOAT16", None)
+        if before is not None:
+            os.environ["TORCHNATIVE_KV_FLOAT16"] = before
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_mpscompile")

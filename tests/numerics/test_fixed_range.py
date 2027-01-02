@@ -101,8 +101,7 @@ class _Layer(torch.nn.Module):
         self.register_buffer("weight_scale", weight_scale)
         self.register_buffer("output_activation_scale", torch.tensor([output_scale]))
         self.register_buffer("bias", bias)
-        self._handle = next(quant._HANDLES)
-        quant._LAYERS[self._handle] = self
+        quant._take_handle(self)
 
     def forward(self, x):
         return quant._quantized_linear_srq_op(x, self._handle)

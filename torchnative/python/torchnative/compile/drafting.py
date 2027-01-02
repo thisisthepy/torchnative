@@ -26,6 +26,7 @@ def wanted(model, kwargs):
 
 def _crop(cache, tokens_to_remove):
     """`Cache.crop`: take back the last `abs(tokens_to_remove)` tokens."""
+    cache.torchnative_held = None  # `_counted` reads it again
     for layer in cache.layers:
         if is_static(layer) and layer.is_initialized and tokens_to_remove:
             # In place: a graph holds on to this tensor.
