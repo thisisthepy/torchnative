@@ -644,6 +644,12 @@ impl Run<'_> {
                     return table.times(&x.reshape(((), table.columns))?)?.reshape(dims);
                 }
                 let y = only_f32(self.dense(&a[1])?)?;
+                let (n, m) = (x.rank(), y.rank());
+                if n == m && n > 2 && x.dims()[..n - 2] == y.dims()[..n - 2] && x.dims()[n - 1] == 1 && y.dims()[n - 2] == 1 {
+                    // A column times a row (the angles of older versions of transformers): one product for each number,
+                    // so there is no order of sums that could change a bit. 0 is added as a sum begins with it.
+                    return x.broadcast_mul(&y)? + 0.0;
+                }
                 if y.rank() != 2 || x.rank() < 2 {
                     bail!("a product of {:?} and {:?}", x.dims(), y.dims())
                 }
