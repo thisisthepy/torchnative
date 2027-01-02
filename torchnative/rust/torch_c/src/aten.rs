@@ -12680,14 +12680,15 @@ impl PowSide {
 /// The CPU half of `x ** 0.5` and, `turned`, of `x ** -0.5`.
 fn half_power_on_host(x: &Tensor, turned: bool, storage: candle_core::DType) -> candle_core::Result<Tensor> {
     let flat = x.flatten_all()?;
-    let out = if storage == candle_core::DType::F64 {
-        let v = flat.to_vec1::<f64>()?.into_iter().map(f64::sqrt);
-        Tensor::from_vec(if turned { v.map(f64::recip).collect::<Vec<_>>() } else { v.collect() }, x.shape(), &Device::Cpu)?
+    let root = if storage == candle_core::DType::F64 {
+        let v: Vec<f64> = flat.to_vec1::<f64>()?.into_iter().map(f64::sqrt).collect();
+        Tensor::from_vec(v, x.shape(), &Device::Cpu)?
     } else {
-        let v = flat.to_dtype(candle_core::DType::F32)?.to_vec1::<f32>()?.into_iter().map(f32::sqrt);
-        Tensor::from_vec(if turned { v.map(f32::recip).collect::<Vec<_>>() } else { v.collect() }, x.shape(), &Device::Cpu)?
+        let v: Vec<f32> = flat.to_dtype(candle_core::DType::F32)?.to_vec1::<f32>()?.into_iter().map(f32::sqrt).collect();
+        // The reciprocal is taken of the root as the type holds it.
+        Tensor::from_vec(v, x.shape(), &Device::Cpu)?.to_dtype(storage)?
     };
-    out.to_dtype(storage)
+    if turned { root.recip() } else { Ok(root) }
 }
 
 fn pow_tensor_scalar(
