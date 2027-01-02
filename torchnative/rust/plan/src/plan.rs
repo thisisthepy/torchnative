@@ -10,6 +10,8 @@
 //!           u32 n nodes   (u16 op, one value for each parameter of the op, u8 n outputs,
 //!                          n * (u8 present, [u8 dtype, shape]))
 //!           u32 logits node, u8 its output;  u32 n, n * u32 inputs written in place
+//! LIMT    = u32 graph, u32 n, n * affine: the graph is used where none of them is negative, which may be beyond
+//!           the recorded range `valid`; without this section that range is all
 //! shape   = u8 rank, rank * affine           affine = u8 flags (1: a, 2: b) i64 c [i64 a] [i64 b]
 //! value   = u8 tag, body (none, bool, affine, f64, dtype, device, node u32 u8, input u32, const u32, list u32 n values)
 //! ```
@@ -244,6 +246,8 @@ pub struct Graph {
     pub proof: u8,
     /// The lengths the graph is valid for: L low and high, R low and high.
     pub valid: [i64; 4],
+    /// Numbers that must not be negative where the graph is used; `None`: inside `valid` only.
+    pub limits: Option<Vec<Affine>>,
     pub inputs: Vec<Input>,
     pub consts: Vec<Const>,
     pub nodes: Vec<Node>,
@@ -569,7 +573,7 @@ fn read_graph(body: &[u8], base: usize) -> Res<Graph> {
     if rd.left() != 0 {
         return rd.fail("a graph has bytes left after its last field");
     }
-    let graph = Graph { proof, valid, inputs, consts, nodes, logits, mutated };
+    let graph = Graph { proof, valid, limits: None, inputs, consts, nodes, logits, mutated };
     let derived = graph.written_inputs();
     if derived != graph.mutated {
         return err(format!(
@@ -581,6 +585,14 @@ fn read_graph(body: &[u8], base: usize) -> Res<Graph> {
 }
 
 impl Graph {
+    /// Whether the graph may be run for `l` tokens and a cache with room for `r`.
+    pub fn serves(&self, l: i64, r: i64) -> bool {
+        match &self.limits {
+            Some(limits) => limits.iter().all(|d| d.eval(l, r).is_some_and(|v| v >= 0)),
+            None => (self.valid[0]..=self.valid[1]).contains(&l) && (self.valid[2]..=self.valid[3]).contains(&r),
+        }
+    }
+
     /// The inputs that operations write, found through views, in order.
     pub fn written_inputs(&self) -> Vec<u32> {
         let mut found: Vec<u32> = Vec::new();
@@ -728,6 +740,25 @@ pub fn parse_with(file: &[u8], verify: bool) -> Res<Plan> {
                 versions = Some(list);
             }
             b"GRPH" => graphs.push(read_graph(body, start)?),
+            b"LIMT" => {
+                let mut b = Rd::new(body, start);
+                let at = b.u32()?;
+                // The smallest integer is nine bytes long.
+                let n = b.count(9, "limits")?;
+                let limits = (0..n).map(|_| b.affine()).collect::<Res<Vec<_>>>()?;
+                if b.left() != 0 {
+                    return b.fail("bytes left in the limits");
+                }
+                let graph: Option<&mut Graph> = usize::try_from(at).ok().and_then(|at| graphs.get_mut(at));
+                let Some(graph) = graph else { return err(format!("limits of graph {at}, which is not there")) };
+                if graph.limits.replace(limits).is_some() {
+                    return err(format!("two sections of limits for graph {at}"));
+                }
+                let [l0, l1, r0, r1] = graph.valid;
+                if [(l0, r0), (l0, r1), (l1, r0), (l1, r1)].iter().any(|&(l, r)| !graph.serves(l, r)) {
+                    return err(format!("the limits of graph {at} leave out its own records"));
+                }
+            }
             _ => {} // a section of a newer writer that a reader of this number may skip
         }
     }
@@ -892,6 +923,33 @@ mod tests {
         match parse(file) {
             Ok(_) => String::from("(read without an error)"),
             Err(e) => e.msg,
+        }
+    }
+
+    #[test]
+    fn limits_widen_a_graph_and_their_damage_is_refused() {
+        let with = |bodies: &[Vec<u8>]| {
+            let mut payload = tiny_payload();
+            bodies.iter().for_each(|b| payload.extend(section(b"LIMT", b)));
+            file_with(1, 1, &payload)
+        };
+        // 2 <= L and L < R
+        let limits = W::default().u32(0).u32(2).aff(-2, 1, 0).aff(-1, -1, 1).0;
+        // The records of the graph are L 1..16, R 8..64, which these leave out.
+        assert!(message(&with(&[limits])).contains("leave out its own records"));
+        let good = W::default().u32(0).u32(2).aff(-1, 1, 0).aff(16, -1, 1).0;
+        let plan = parse(&with(&[good.clone()])).expect("limits");
+        let g = &plan.graphs[0];
+        assert!(g.serves(1, 1) && g.serves(5000, 8192) && !g.serves(0, 8) && !g.serves(100, 8));
+        assert!(!g.serves(i64::MAX, i64::MIN));
+        let narrow = parse(&tiny()).expect("no limits");
+        assert!(narrow.graphs[0].serves(16, 64) && !narrow.graphs[0].serves(17, 64) && !narrow.graphs[0].serves(16, 7));
+        assert!(message(&with(&[good.clone(), good.clone()])).contains("two sections"));
+        assert!(message(&with(&[W::default().u32(1).u32(0).0])).contains("not there"));
+        assert!(message(&with(&[W::default().u32(0).u32(u32::MAX).0])).contains("do not fit"));
+        assert!(message(&with(&[W::default().u32(0).u32(0).u8(9).0])).contains("bytes left"));
+        for n in 0..good.len() {
+            assert!(parse(&with(&[good[..n].to_vec()])).is_err());
         }
     }
 

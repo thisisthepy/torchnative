@@ -2,7 +2,8 @@
 //!
 //!     tn-kernels attend <heads> <rows> <keys> <size> <in> <out>      in: q, k, v as float32; causal when rows == keys
 //!     tn-kernels multiply <q8_0|q4_0> <out> <columns> <rows> <in> <out>   in: the blocks, then x as float32
-//!     tn-kernels run <plan> <weights> <room> <steps> <ids,with,commas> <out>      out: the logits of every call as float32
+//!     tn-kernels run <plan> <weights> <room> <steps> <ids> <out>     ids: 1,2,3/4,5 are two calls, then <steps> - 1 of one
+//!         token each, the likeliest; out: the logits of every call as float32
 
 use candle_core::quantized::GgmlDType;
 use candle_core::{Device, Tensor};
@@ -59,22 +60,25 @@ fn run(args: &[String]) -> Result<(), Failure> {
 /// Takes the likeliest token each time (the first of equal ones, as torch), and says the tokens.
 fn answer(args: &[String]) -> Result<(), Failure> {
     let (room, steps) = (args[3].parse::<usize>()?, args[4].parse::<usize>()?);
-    let mut tokens = args[5].split(',').map(|t| t.parse::<i64>()).collect::<Result<Vec<_>, _>>()?;
+    let numbers = |text: &str| text.split(',').map(|t| t.parse::<i64>()).collect::<Result<Vec<_>, _>>();
+    let mut given = args[5].split('/').map(numbers).collect::<Result<std::collections::VecDeque<_>, _>>()?;
+    let calls = given.len() + steps.saturating_sub(1);
+    let mut tokens = given.pop_front().unwrap_or_default();
     let start = std::time::Instant::now();
     let model = tn_native::run::Model::open(std::path::Path::new(&args[1]), std::path::Path::new(&args[2]))?;
     eprintln!("opened in {:.2} s", start.elapsed().as_secs_f64());
     let (mut session, mut out) = (model.session(room), Vec::new());
-    for step in 0..steps {
+    for step in 0..calls {
         let start = std::time::Instant::now();
         let logits = session.step(&tokens)?.flatten_all()?.to_vec1::<f32>()?;
-        if step < 2 || step + 1 == steps {
+        if step < 2 || step + 1 == calls {
             eprintln!("{} tokens in {:.1} ms", tokens.len(), start.elapsed().as_secs_f64() * 1e3);
         }
         let mut best = 0;
         logits.iter().enumerate().for_each(|(at, x)| if *x > logits[best] { best = at });
         println!("{best}");
         out.extend(logits.iter().flat_map(|x| x.to_le_bytes()));
-        tokens = vec![best as i64];
+        tokens = given.pop_front().unwrap_or_else(|| vec![best as i64]);
     }
     std::fs::write(&args[6], out)?;
     Ok(())

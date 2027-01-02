@@ -1163,8 +1163,14 @@ dependencies = [
  "candle-core",
  "gemm",
  "half",
+ "memmap2",
  "rayon",
+ "tn_plan",
 ]
+
+[[package]]
+name = "tn_plan"
+version = "0.0.0"
 
 [[package]]
 name = "tokenizers"

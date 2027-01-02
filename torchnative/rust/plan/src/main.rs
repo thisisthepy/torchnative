@@ -53,9 +53,9 @@ fn summary(plan: &Plan, graph: &Graph, at: usize) {
         }
     }
     println!(
-        "graph {at}: {} record(s); valid for L {}..{}, R {}..{}; {} inputs, {} constants ({quantised} quantised), {} nodes; logits n{}.{}; written in place: {} inputs",
+        "graph {at}: {} record(s); recorded for L {}..{}, R {}..{}{}; {} inputs, {} constants ({quantised} quantised), {} nodes; logits n{}.{}; written in place: {} inputs",
         [1, 2, 4].get(usize::from(graph.proof)).copied().unwrap_or(0),
-        graph.valid[0], graph.valid[1], graph.valid[2], graph.valid[3],
+        graph.valid[0], graph.valid[1], graph.valid[2], graph.valid[3], limits_text(graph),
         graph.inputs.len(), graph.consts.len(), graph.nodes.len(), graph.logits.0, graph.logits.1, graph.mutated.len(),
     );
     let ops: Vec<String> = counts.iter().map(|(k, v)| format!("{k} {v}")).collect();
@@ -106,6 +106,13 @@ fn check(path: &str) -> Result<(), String> {
         plan.graphs.iter().map(|g| g.nodes.len()).sum::<usize>()
     );
     Ok(())
+}
+
+fn limits_text(graph: &Graph) -> String {
+    match &graph.limits {
+        None => String::from(" and run for these only"),
+        Some(limits) => format!(", run where {}", limits.iter().map(|d| format!("{d} >= 0")).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 fn load_weights(path: &str) -> Result<Vec<u8>, String> {

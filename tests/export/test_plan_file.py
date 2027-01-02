@@ -182,7 +182,11 @@ def _read(blob):
         body = blob[p + 12:p + 12 + size]
         p += 12 + size
         r = _Rd(body)
-        if tag == b"OPVR":
+        if tag == b"LIMT":
+            at, n = r.u("<I"), r.u("<I")
+            graphs[at]["limits"] = [r.aff() for _ in range(n)]
+            assert r.p == len(body)
+        elif tag == b"OPVR":
             versions = [(r.u("<H"), r.u("<H")) for _ in range(r.u("<I"))]
         elif tag == b"GRPH":
             g = {"proof": r.u("<B"), "valid": [r.u("<q") for _ in range(4)], "inputs": [], "consts": [], "nodes": []}
@@ -241,6 +245,39 @@ def test_the_plan_of_a_rectangle_round_trips_and_evaluates_at_every_record():
     assert plan_["versions"] == sorted({(op.number, 1) for op in plan.OPS if op.name in {
         "embedding", "arange", "quantized_linear", "index_copy_inplace", "slice", "add_scalar_inplace", "attention", "mul",
         "view", "mean_dim", "cat"}})
+
+
+def _graph_with(kind, *conditions):
+    data = _data(kind)
+    data["graphs"][0]["conditions"] += conditions
+    return _read(plan.build_plan(data))["graphs"][0]
+
+
+def _serves(g, L, R):
+    return all(_at(d, L, R) >= 0 for d in g["limits"])
+
+
+def test_a_graph_is_used_where_its_conditions_on_sizes_hold():
+    tokens, keys = _PLACES[1], _PLACES[6]
+    g = _graph_with("plane", f"2 <= {tokens}.size()[1]", f"{keys}.size()[2] > {tokens}.size()[1]",
+                    f"{keys}.stride()[1] == 4*{keys}.size()[2]", f"{_PLACES[2]}.size()[0] == 10")
+    assert g["valid"] == [3, 5, 8, 12]
+    for L, R, want in ((2, 3, True), (500, 4096, True), (1, 8, False), (8, 8, False), (7, 8, True)):
+        assert _serves(g, L, R) == want, (L, R)
+    # an integer that no record varied stays what it was
+    line = _graph_with("line_r")
+    assert _serves(line, 3, 999) and not _serves(line, 4, 999) and not _serves(line, 2, 8)
+    point = _graph_with("point")
+    assert _serves(point, 3, 8) and not _serves(point, 3, 9)
+    # a condition of another form: only the recorded range is left
+    for text in (f"{tokens}.size()[1] % 2 == 1", f"{tokens}.numel() <= 7", f"2 <= L['other'].size()[0]"):
+        assert "limits" not in _graph_with("plane", text), text
+    try:
+        _graph_with("plane", f"4 <= {tokens}.size()[1]")
+    except plan.RecordsDiffer:
+        pass
+    else:
+        raise AssertionError("a record outside the conditions of its graph was written")
 
 
 def test_integers_follow_the_length_and_the_room_as_far_as_the_records_prove():
@@ -490,7 +527,7 @@ def test_the_file_is_exactly_what_it_says_and_a_newer_reader_number_is_not_neede
     while p < len(blob):
         tags.append(blob[p:p + 4])
         p += 12 + struct.unpack_from("<Q", blob, p + 4)[0]
-    assert tags == [b"OPVR", b"GRPH"] and p == len(blob)
+    assert tags == [b"OPVR", b"GRPH", b"LIMT"] and p == len(blob)
     text = blob.decode("latin-1")
     for word in ("aten.", "StaticLayer", "torch.", "transformers", "CausalLM", "L['kwargs']", "training"):
         assert word not in text, word
