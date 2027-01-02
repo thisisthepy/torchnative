@@ -11,7 +11,8 @@ Claims, all against `generate` of the plain model without a drafter:
   transformers alone reads that part twice and gives other tokens;
 * `crop` takes tokens back, and the caller's cache is a `StaticCache` again afterwards;
 * Gemma 4's drafter, which reads the model's own keys and values, never sees one that
-  was not accepted.
+  was not accepted;
+* a call of another thread is left as it is meanwhile.
 
 What this cannot find: whether drafting is faster. That is measured with real models.
 """
@@ -272,6 +273,39 @@ def test_a_prompt_is_read_before_the_rows_a_drafter_needs():
         assert torch.equal(_ask(fast, ids, past_key_values=cache, **kw), want), "other tokens"
         # The first call of the second one has three drafted tokens behind the prompt already.
         assert rows[:12] == [39] * 4 + [1 if slices else 39] * 2 + [last] * 6, rows[:12]
+
+
+def test_a_call_of_another_thread_is_not_changed_while_one_drafts():
+    """The background compile drafts with the model and the drafter that a request uses at the same time."""
+    from torchnative.compile import drafting
+
+    class Drafter(torch.nn.Module):
+        def forward(self, **kwargs):
+            return kwargs["shared_kv_states"]["full_attention"][0].shape[2]
+
+    model, drafter = _llama(0), Drafter()
+    call = dict(position_ids=torch.tensor([[3]]), shared_kv_states={"full_attention": (torch.ones(1, 1, 5, 2),) * 2})
+    seen = []
+
+    def elsewhere():
+        try:
+            seen.append(drafter(**call))
+        except Exception as error:
+            seen.append(error)
+
+    def ask():
+        thread = threading.Thread(target=elsewhere)
+        thread.start()
+        thread.join()
+
+    with drafting.drafting(model, static_cache(model.config, 32), drafter):
+        assert drafter(**call) == 3  # this thread drafts
+        ask()
+        flags = dict(drafter._forward_pre_hooks_with_kwargs)
+        drafter._forward_pre_hooks_with_kwargs.clear()  # as torch leaves it for a moment while a hook is registered
+        ask()
+        drafter._forward_pre_hooks_with_kwargs.update(flags)
+    assert seen == [5, 5], seen
 
 
 def test_each_graph_is_compiled_once():
