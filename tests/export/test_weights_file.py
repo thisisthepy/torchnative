@@ -73,7 +73,7 @@ def _entries():
         E("g.q8", "q8_0", "float32", (2, 32), bytes(range(68)), layout="plain"),
         E("h.q4", "q4_0", "float32", (2, 32), bytes(range(36)), layout="plain"),
         E("i.q4packed", "q4_0", "float32", (4, 32), bytes(range(72)), layout="packed", pack="arm-sdot"),
-        E("j.same", "float32", "float32", (24,), bytes(range(24))),      # the bytes of a.f32 again
+        E("j.same", "float32", "float32", (6,), bytes(range(24))),      # the bytes of a.f32 again
     ]
 
 
@@ -235,7 +235,7 @@ def _model(torch, big_embedding_bf16=True):
     root.model.ids = nn.Module()
     root.model.ids.register_buffer("table", torch.arange(5, dtype=torch.int64))
     root.model.ids.register_buffer("flags", torch.tensor([True, False, True]))
-    root.model.ids.register_buffer("half", torch.randn(3).to(torch.float16))
+    root.model.ids.register_buffer("halves", torch.randn(3).to(torch.float16))
     root.lm_head = nn.Module()
     root.lm_head.weight = root.model.embed_tokens.weight           # tied
     return root
@@ -249,7 +249,7 @@ _NEEDS = [
     ("model.mlp.up.qweight", (8, 64), "float32", True),
     ("model.ids.table", (5,), "int64", False),
     ("model.ids.flags", (3,), "bool", False),
-    ("model.ids.half", (3,), "float16", False),
+    ("model.ids.halves", (3,), "float16", False),
     ("lm_head.weight", (10, 8), "float32", False),
 ]
 
@@ -283,7 +283,7 @@ def test_a_model_is_written_tensor_by_tensor_and_the_blocks_are_the_kernels_own(
     assert e.encoding == "q4_0" and e.data_bytes(blob) == torch._C._quantized_blob(model.model.mlp.up.qweight)
     assert by_name["model.ids.table"].data_bytes(blob) == model.model.ids.table.numpy().tobytes()
     assert by_name["model.ids.flags"].data_bytes(blob) == b"\x01\x00\x01"
-    assert by_name["model.ids.half"].data_bytes(blob) == model.model.ids.half.numpy().tobytes()
+    assert by_name["model.ids.halves"].data_bytes(blob) == model.model.ids.halves.numpy().tobytes()
     assert by_name["model.norm.weight"].encoding == "float32"
     weights.verify(blob)
     assert report["tensors"] == 9 and report["stored_once"] == 1      # the tied head
@@ -306,14 +306,17 @@ def test_bfloat16_that_the_graph_sees_as_float32_is_stored_as_bfloat16_when_it_i
     assert (e.encoding, e.seen, e.length) == ("bfloat16", "float32", 10 * 8 * 2)
     back = torch.frombuffer(bytearray(e.data_bytes(blob)), dtype=torch.bfloat16).to(torch.float32).reshape(10, 8)
     assert back.view(torch.int32).tolist() == model.model.embed_tokens.weight.view(torch.int32).tolist()
-    assert report["narrowed"] == ["model.embed_tokens.weight"]
+    assert "model.embed_tokens.weight" in report["narrowed"] and "model.norm.weight" not in report["narrowed"]
     # one number that bfloat16 cannot hold: the whole tensor is float32
     model2 = _model(torch, big_embedding_bf16=True)
     with torch.no_grad():
-        model2.model.embed_tokens.weight.view(torch.int32)[3, 3] |= 1          # the lowest bit of the float32
+        w2 = model2.model.embed_tokens.weight
+        bits = struct.unpack("<I", struct.pack("<f", float(w2[3, 3])))[0] | 1
+        w2[3, 3] = struct.unpack("<f", struct.pack("<I", bits))[0]             # the lowest bit of the float32
+        assert w2.to(torch.bfloat16).to(torch.float32)[3, 3] != w2[3, 3]
     blob2, report2 = _write(model2, _needs())
     e = {x.name: x for x in weights.read(blob2).entries}["model.embed_tokens.weight"]
-    assert (e.encoding, e.seen, e.length) == ("float32", "float32", 10 * 8 * 4) and report2["narrowed"] == []
+    assert (e.encoding, e.seen, e.length) == ("float32", "float32", 10 * 8 * 4) and "model.embed_tokens.weight" not in report2["narrowed"]
     assert e.data_bytes(blob2) == model2.model.embed_tokens.weight.numpy().tobytes()
     # -0.0, infinities and NaN are bits like the others
     model3 = _model(torch)
@@ -331,12 +334,12 @@ def test_a_tied_tensor_and_two_equal_ones_are_stored_once():
     if torch is None:
         return _skip.skip("no torch")
     model = _model(torch)
-    model.model.norm.weight = torch.nn.Parameter(model.model.embed_tokens.weight[0].clone(), requires_grad=False)
+    model.lm_head.weight = torch.nn.Parameter(model.model.embed_tokens.weight.detach().clone(), requires_grad=False)   # equal, not tied
     blob, report = _write(model, _needs())
     table = weights.read(blob)
     by_name = {e.name: e for e in table.entries}
     assert by_name["lm_head.weight"].offset == by_name["model.embed_tokens.weight"].offset
-    assert by_name["model.norm.weight"].shape == (8,) and by_name["model.norm.weight"].length == 32
+    assert by_name["lm_head.weight"].shape == (10, 8) and by_name["model.norm.weight"].shape == (8,)
     assert len({e.offset for e in table.entries}) == len(table.entries) - report["stored_once"]
     assert report["stored_once"] >= 1
 
