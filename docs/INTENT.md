@@ -185,6 +185,9 @@ The deployment target is an **embedded CPython 3.13+** inside Kotlin Multiplatfo
   MLC). Architectures should come for free once the operators exist.
 - **Not an ahead-of-time export pipeline** as the user-facing model (contrast ExecuTorch/CoreML
   conversion). Graph capture exists only as the substrate NPU back ends consume.
+  A program compiled ahead of time by TypedPython may contain a model (#710): the user writes Python, and the
+  recorded graph is a part of that program's build. Its weights lie beside the program as one mapped file by
+  default; on the desktop, putting them inside the executable is an option (owner, 2027-01-02: "1~3 진행").
 - **abi3 is the owner's decision** ("abi3 문제는 내가 동의한거 맞아", owner, 2026-11-07), so
   Dynamo's PEP 523 frame hook is out of reach. Refusing `torch.compile` permanently was an agent
   recommendation (`docs/graph/COMPILE.md`), **not confirmed by the owner**. The owner's direction:
