@@ -3407,6 +3407,19 @@ index b5dd582..f3ef483 100644
  /// Pack Q4K blocks into the 8-column interleaved format for 8 x GEMV
  #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
  pub(crate) fn pack_to_q4kx8(blocks: &[BlockQ4K], n: usize) -> Vec<BlockQ4Kx8> {
+diff --git a/src/quantized/metal.rs b/src/quantized/metal.rs
+index 4011d43..d8ce103 100644
+--- a/src/quantized/metal.rs
++++ b/src/quantized/metal.rs
+@@ -426,7 +426,7 @@ impl QMetalStorage {
+                 .map(|x| x * DType::F32.size_in_bytes())
+                 .collect::<Vec<_>>(),
+             storage.buffer(),
+-            src1_l.start_offset() * storage.dtype().size_in_bytes(),
++            layout.start_offset() * storage.dtype().size_in_bytes(),
+             dst_shape.dims(),
+             0,
+             &dst,
 diff --git a/src/quantized/mod.rs b/src/quantized/mod.rs
 index dc1cea8..0ffcd24 100644
 --- a/src/quantized/mod.rs
