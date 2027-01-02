@@ -3884,11 +3884,14 @@ class _Overloads:
                 key = _GENERATOR_KEY_ALIAS.get(key, key)
             return key, result
 
-        # `torch.gather(input=x, dim=1, index=i)`: upstream's functions call the
-        # schema's `self` `input`.
-        if not self.self_bound and "input" in kwargs and "self" not in kwargs:
+        # `torch.gather(input=x, dim=1, index=i)`, `x.any(axis=1, keepdims=True)`: upstream's functions
+        # call the schema's `self` `input`, and its parser takes NumPy's names for two others.
+        other = {"axis": "dim", "keepdims": "keepdim"}
+        if not self.self_bound:
+            other["input"] = "self"
+        if any(k in other and other[k] not in kwargs for k in kwargs):
             try:
-                return self.resolve(args, {"self" if k == "input" else k: v for k, v in kwargs.items()})
+                return self.resolve(args, {other.get(k, k): v for k, v in kwargs.items()})
             except TypeError:
                 pass  # the message below names the call as it was written
         owner = "Tensor." if self.self_bound else "torch."

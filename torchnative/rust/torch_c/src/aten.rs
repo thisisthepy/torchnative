@@ -15754,10 +15754,15 @@ fn bitwise_scalar(
             scalar_type_name(tag)
         )));
     }
+    // A mask and a number that is no bool give int64, as upstream.
+    let tag = match tag {
+        TorchDType::Bool if !required(op, args, kwargs, 1, "other")?.is_instance_of::<pyo3::types::PyBool>() => TorchDType::Int64,
+        _ => tag,
+    };
     let storage = PyDtype::new(tag).storage(op)?;
     let rhs = other.as_i64();
     if input.tensor()?.device().is_cpu() {
-        bitwise_scalar_on_host(py, op, &input, rhs, kind, storage)
+        bitwise_scalar_on_host(py, op, &input, rhs, kind, tag, storage)
     } else {
         // For a mask only whether the result is zero counts, and its elements are 0 or 1:
         // `x & 2` is false and `x | 2` true.
@@ -15777,9 +15782,9 @@ fn bitwise_scalar_on_host(
     input: &PyTensorBase,
     rhs: i64,
     kind: Bitwise,
+    tag: TorchDType,
     storage: candle_core::DType,
 ) -> PyResult<Py<PyAny>> {
-    let tag = input.tag();
     let dims = input.tensor()?.dims().to_vec();
     let values: Vec<i64> = input
         .tensor()?
@@ -17050,7 +17055,15 @@ fn flip_default(
     }
 
     let tag = input.tag();
-    let out = input.tensor()?.flip(&dims).map_err(|e| candle_err(OP, e))?;
+    // candle's flip reads contiguous tensors only, and on Metal no bytes.
+    let x = input.tensor()?;
+    let wide = !x.device().is_cpu() && x.dtype() == candle_core::DType::U8;
+    let out = x
+        .contiguous()
+        .and_then(|x| if wide { x.to_dtype(candle_core::DType::I64) } else { Ok(x) })
+        .and_then(|x| x.flip(&dims))
+        .and_then(|x| if wide { x.to_dtype(candle_core::DType::U8) } else { Ok(x) })
+        .map_err(|e| candle_err(OP, e))?;
     finish(py, out, tag)
 }
 
@@ -26214,7 +26227,52 @@ fn floor_divide_scalar(
              divisor is aten.floor_divide.default"
         )));
     }
-    floor_divide_impl(py, OP, args, kwargs)
+    let input = tensor_arg(OP, args, kwargs, 0, "self")?;
+    if input.tensor()?.device().is_cpu() {
+        return floor_divide_scalar_on_host(py, OP, args, kwargs);
+    }
+    // Integers by a kernel (#730; beams ask for it). A float quotient needs upstream's
+    // `fmod`, exactly, which Metal's fast math does not give.
+    let other = scalar_arg(OP, args, kwargs, 1, "other")?.ok_or_else(|| missing(OP, "other"))?;
+    if input.tag().is_floating_point() || !other.is_int() {
+        return Err(not_implemented(format!(
+            "{OP}: not implemented in torch._C shim for floating-point numbers on {}. Move the tensor with .cpu() first",
+            input.tensor()?.device().is_metal().then_some("mps").unwrap_or("this device")
+        )));
+    }
+    if other.as_i64() == 0 {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err("ZeroDivisionError"));
+    }
+    let tag = if input.tag() == TorchDType::Bool { TorchDType::Int64 } else { input.tag() };
+    let out = floor_divide_on_device(OP, input.tensor()?, other.as_i64(), PyDtype::new(tag).storage(OP)?)?;
+    finish(py, out, tag)
+}
+
+fn floor_divide_on_device(op: &str, x: &Tensor, by: i64, storage: candle_core::DType) -> PyResult<Tensor> {
+    if !crate::device::is_metal(x.device()) {
+        return Err(refuse_metal_only(op, x.device()));
+    }
+    #[cfg(target_vendor = "apple")]
+    return (|| {
+        if x.elem_count() == 0 {
+            return x.to_dtype(storage);
+        }
+        let flat = x.to_dtype(candle_core::DType::I64)?.contiguous()?.flatten_all()?;
+        let by = host_const(by, &[], x.device())?.broadcast_as(flat.shape())?.contiguous()?;
+        crate::index_metal::bitwise(&flat, &by, 3)?.reshape(x.shape())?.to_dtype(storage)
+    })()
+    .map_err(|e| candle_err(op, e));
+    #[cfg(not(target_vendor = "apple"))]
+    no_metal(true).map_err(|e| candle_err(op, e))
+}
+
+fn floor_divide_scalar_on_host(
+    py: Python<'_>,
+    op: &str,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Py<PyAny>> {
+    floor_divide_impl(py, op, args, kwargs)
 }
 
 fn floor_divide_impl(
@@ -32163,6 +32221,9 @@ fn multinomial_default(
 
     let storage = PyDtype::new(tag).storage(OP)?;
     let device = input.tensor()?.device().clone();
+    // Read once: the draws come from the CPU's generator, so that a seed gives the same text on
+    // every device (#730).
+    let here = input.tensor()?.to_device(&Device::Cpu).map_err(|e| candle_err(OP, e))?;
     let out_dims: Vec<usize> = if rank == 2 {
         vec![n_dist, n_sample]
     } else {
@@ -32170,8 +32231,8 @@ fn multinomial_default(
     };
     // What `generate` asks for each token: one sample of an `f32` row. The same draws and
     // the same divisions as below, without the row in `f64` four times (#609).
-    if n_sample == 1 && n_categories > 0 && storage == candle_core::DType::F32 && device.is_cpu() {
-        let probs = read_stored::<f32>(OP, input.tensor()?)?;
+    if n_sample == 1 && n_categories > 0 && storage == candle_core::DType::F32 {
+        let probs = read_stored::<f32>(OP, &here)?;
         if probs.iter().any(|v| !v.is_finite() || *v < 0.0) {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "probability tensor contains either `inf`, `nan` or element < 0",
@@ -32189,7 +32250,7 @@ fn multinomial_default(
         let tensor = Tensor::from_vec(picks, out_dims, &device).map_err(|e| candle_err(OP, e))?;
         return finish(py, tensor, TorchDType::Int64);
     }
-    let probs = match read_flat(OP, input.tensor()?, tag)? {
+    let probs = match read_flat(OP, &here, tag)? {
         Flat::Float(v) => v,
         Flat::Int(_) => unreachable!("the integral dtypes were refused above"),
     };
@@ -32215,7 +32276,7 @@ fn multinomial_default(
             let mut gen = crate::rng::stream(gen_id);
             crate::rng::exponential_serial(&mut gen, probs.len(), 1.0)
         };
-        let q = narrow_through(OP, q, storage, &device)?;
+        let q = narrow_through(OP, q, storage, &Device::Cpu)?;
         // `at::div_out(q, self, q)` runs in `opmath_type<scalar_t>` -- float
         // for everything but float64 -- and stores back into `scalar_t`.
         let ratio: Vec<f64> = if storage == candle_core::DType::F64 {
@@ -32227,7 +32288,7 @@ fn multinomial_default(
                 .map(|(p, d)| ((*p as f32) / (*d as f32)) as f64)
                 .collect()
         };
-        let ratio = narrow_through(OP, ratio, storage, &device)?;
+        let ratio = narrow_through(OP, ratio, storage, &Device::Cpu)?;
 
         let mut picks = Vec::with_capacity(n_dist * n_sample);
         for i in 0..n_dist {

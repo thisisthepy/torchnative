@@ -94,7 +94,7 @@ _ALL_DTYPES = ("float32", "float16", "bfloat16", "int64")
 # longer "they read back and nothing stops them" but "they are refused, and
 # the refusal is why the counter no longer sees the download". The set is
 # still data, still grown only by a visible edit, and still asserted in both
-# directions. `topk` (#685), `sort`, `argsort` and `scatter_` (#730) compute on
+# directions. `topk` (#685), `sort`, `argsort`, `scatter_` and `floor_divide.Scalar` (#730) compute on
 # Metal since and left it. A name silently leaving the refusal list while its readback
 # stays is the docs/devices/MPSATTN.md §3.1 defeat and fails here.
 #
@@ -103,7 +103,6 @@ _ALL_DTYPES = ("float32", "float16", "bfloat16", "int64")
 # count, so the assertion is that the dispatch does not happen.
 # ---------------------------------------------------------------------------
 _HOST_COMPUTED_ON_MPS = {
-    "aten.floor_divide.Scalar": ("int64", "bool"),
     "aten.floor_divide.default": ("int64",),
 }
 

@@ -471,8 +471,7 @@ def _steps_on_the_cpu(model, args, kwargs):
     where the ids are, and moves to the model what it needs.
 
     Only where the caller cannot notice: not with code of theirs that gets the ids or scores. Who
-    passes ids on the CPU gets this for that too. A sampled token comes from the CPU's generator; on `mps`
-    there is no `multinomial`, so that sampling with the ids there was refused before."""
+    passes ids on the CPU gets this for that too. A sampled token comes from the CPU's generator either way."""
     import torch
 
     config = kwargs.get("generation_config") or getattr(model, "generation_config", None)
@@ -487,6 +486,7 @@ def _steps_on_the_cpu(model, args, kwargs):
         not isinstance(ids, torch.Tensor) or ids.is_floating_point() or ids.device.type == "cpu" or ids.device != model.device
         or len(args) > 1  # a config, processors or criteria by place
         or asks("return_dict_in_generate") or (asks("num_beams") or 1) > 1
+        or asks("guidance_scale") not in (None, 1)  # a processor that calls the model with the ids
         or any(kwargs.get(name) for name in (
             "logits_processor", "stopping_criteria", "prefix_allowed_tokens_fn", "custom_generate", "synced_gpus"))
         or any(isinstance(value, torch.Tensor) for name, value in kwargs.items() if name not in names)
