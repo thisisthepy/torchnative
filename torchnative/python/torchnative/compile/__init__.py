@@ -1598,6 +1598,9 @@ def attach_to_module(model, *, backend=None, resolution=None, graph_runs_on=None
 
     @functools.wraps(orig_fwd_fn)
     def compiled_forward(*args, **kwargs):
+        cache, ids = kwargs.get("past_key_values"), kwargs.get("input_ids", args[0] if args else None)
+        if cache is not None and getattr(ids, "ndim", 0) == 2:
+            check_room(cache, ids.shape[1])
         try:
             with eng.root_frame(no_code):
                 return eng.run(orig_fwd_fn, (model,) + args, kwargs)
@@ -1637,7 +1640,7 @@ def attach_to_module(model, *, backend=None, resolution=None, graph_runs_on=None
 
 
 from . import drafting as _drafting  # noqa: E402
-from .background import _with_room, in_background, static_cache  # noqa: E402
+from .background import _with_room, check_room, in_background, static_cache  # noqa: E402
 
 
 def compile(model_or_fn=None, *, backend="eager", monitor_roots=None, **options):
