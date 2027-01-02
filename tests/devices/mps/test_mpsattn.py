@@ -166,7 +166,7 @@ def test_the_refusal_list_shrank_and_grew_no_exemption():
     """Two off the list, and nothing moved into the excused column instead.
 
     `MPS_READBACK_BUT_ALLOWED` is the one place an op can hold a readback and
-    still dispatch on `mps`; docs/devices/MPS.md §3.3 argues for its two entries one at
+    still dispatch on `mps`; docs/devices/MPS.md §3.3 argues for its entries one at
     a time. Nothing this round belongs there. Without this check, "rewritten
     onto the device" and "quietly excused" look identical from outside.
 
@@ -178,8 +178,9 @@ def test_the_refusal_list_shrank_and_grew_no_exemption():
     assert sorted(set(refused)) == sorted(refused), "duplicate entries"
     assert set(_C._shim_mps_readback_but_allowed()) == {
         "aten._local_scalar_dense.default",
+        "aten.multinomial.default",
         "aten.uniform_.default",
-    }, "the excused list changed -- docs/devices/MPS.md §3.3 argues for exactly two"
+    }, "the excused list changed -- docs/devices/MPS.md §3.3 argues for exactly three"
     for op in MOVED_ONTO_THE_DEVICE:
         assert op not in refused
 

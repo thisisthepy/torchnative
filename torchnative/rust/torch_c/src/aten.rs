@@ -15587,6 +15587,8 @@ fn bitwise_binary(
 /// backend has -- the one bitwise implementation this crate has, and it never
 /// leaves the operands' device.
 ///
+/// On Metal that is one small kernel over the operands as `i64` (#730). Elsewhere:
+///
 /// **The method.** Both operands are widened to `i64` (exact for every
 /// integer storage) and broadcast. A two's-complement `i64` is a sign bit and
 /// 63 value bits, and the value bits of a negative `x` are the complement of
@@ -15638,6 +15640,18 @@ fn bitwise_on_device(
     let total = fa.elem_count();
     if total == 0 {
         return Tensor::zeros(shape, storage, &device).map_err(err);
+    }
+    #[cfg(target_vendor = "apple")]
+    if device.is_metal() {
+        let kind = match kind {
+            Bitwise::And => 0,
+            Bitwise::Or => 1,
+            Bitwise::Xor => 2,
+        };
+        return crate::index_metal::bitwise(&fa, &fb, kind)
+            .and_then(|t| t.reshape(shape))
+            .and_then(|t| t.to_dtype(storage))
+            .map_err(err);
     }
 
     let powers: Vec<i64> = (0..63).map(|k| 1i64 << k).collect();
@@ -15740,7 +15754,32 @@ fn bitwise_scalar(
             scalar_type_name(tag)
         )));
     }
+    let storage = PyDtype::new(tag).storage(op)?;
     let rhs = other.as_i64();
+    if input.tensor()?.device().is_cpu() {
+        bitwise_scalar_on_host(py, op, &input, rhs, kind, storage)
+    } else {
+        // For a mask only whether the result is zero counts, and its elements are 0 or 1:
+        // `x & 2` is false and `x | 2` true.
+        let x = input.tensor()?;
+        let wide = if tag == TorchDType::Bool { candle_core::DType::I64 } else { storage };
+        let out = host_const(rhs, &[], x.device()).map_err(|e| candle_err(op, e))?;
+        let out = bitwise_on_device(op, x, &out, kind, wide)?;
+        let out = if tag == TorchDType::Bool { out.ne(0i64).map_err(|e| candle_err(op, e))? } else { out };
+        finish(py, out, tag)
+    }
+}
+
+/// The CPU half of `bitwise_scalar`.
+fn bitwise_scalar_on_host(
+    py: Python<'_>,
+    op: &str,
+    input: &PyTensorBase,
+    rhs: i64,
+    kind: Bitwise,
+    storage: candle_core::DType,
+) -> PyResult<Py<PyAny>> {
+    let tag = input.tag();
     let dims = input.tensor()?.dims().to_vec();
     let values: Vec<i64> = input
         .tensor()?
@@ -15762,7 +15801,6 @@ fn bitwise_scalar(
             .map_err(|e| candle_err(op, e))?;
         return finish(py, out, tag);
     }
-    let storage = PyDtype::new(tag).storage(op)?;
     let out = Tensor::from_vec(values, dims, input.tensor()?.device())
         .and_then(|t| t.fast_to(storage))
         .map_err(|e| candle_err(op, e))?;
@@ -18468,11 +18506,8 @@ fn extremum_other(
                 .and_then(|n| m.broadcast_add(&n))
         })
         .map_err(|e| candle_err(op, e))?;
-    let total = either
-        .sum_all()
-        .and_then(|s| s.to_scalar::<f32>())
-        .map_err(|e| candle_err(op, e))?;
-    if total == 0.0 {
+    // Off the CPU the mask is applied unasked: the question is a wait for the device.
+    if out.device().is_cpu() && extremum_other_on_host(&either).map_err(|e| candle_err(op, e))? {
         return finish(py, out, tag);
     }
     let nans = nan_shaped_like(op, &out, tag)?;
@@ -18481,6 +18516,11 @@ fn extremum_other(
         .and_then(|cond| cond.where_cond(&nans, &out))
         .map_err(|e| candle_err(op, e))?;
     finish(py, out, tag)
+}
+
+/// Whether the CPU's `extremum_other` met no NaN.
+fn extremum_other_on_host(either: &Tensor) -> candle_core::Result<bool> {
+    Ok(either.sum_all()?.to_scalar::<f32>()? == 0.0)
 }
 
 /// Grouped-query attention: the key/value head dimension repeated up to the
@@ -24970,9 +25010,40 @@ fn sort_default(
     let rank = input.tensor()?.rank();
     let dim = normalise_dim(OP, dim_arg(args, kwargs, 1, "dim")?.unwrap_or(-1), rank)?;
     let descending = bool_arg(args, kwargs, 2, "descending")?.unwrap_or(false);
-    let device = input.tensor()?.device().clone();
-    let ordered = order_along(OP, &input, dim, descending, None, unstable_algo(&device))?;
-    finish_ordered(py, OP, &SORT_RESULT, "sort", ordered, input.tag(), &device)
+    if input.tensor()?.device().is_cpu() {
+        return sort_on_host(py, OP, &input, dim, descending, unstable_algo(&Device::Cpu));
+    }
+    sort_on_device(py, OP, &input, dim, descending)
+}
+
+fn sort_on_host(
+    py: Python<'_>,
+    op: &str,
+    input: &PyTensorBase,
+    dim: usize,
+    descending: bool,
+    algo: OrderAlgo,
+) -> PyResult<Py<PyAny>> {
+    let ordered = order_along(op, input, dim, descending, None, algo)?;
+    finish_ordered(py, op, &SORT_RESULT, "sort", ordered, input.tag(), &Device::Cpu)
+}
+
+/// `sort` on Metal (#730): `topk` of the whole axis, whose order is total, NaN the
+/// greatest, and stable. Upstream's mps promises no order of equal elements.
+fn sort_on_device(
+    py: Python<'_>,
+    op: &str,
+    input: &PyTensorBase,
+    dim: usize,
+    descending: bool,
+) -> PyResult<Py<PyAny>> {
+    let extent = input.tensor()?.dims().get(dim).copied().unwrap_or(1);
+    let (values, indices) = ordered_on_device(op, input, extent, dim, descending)?;
+    let pair = (
+        crate::tensor::promote(py, finish(py, values, input.tag())?)?,
+        crate::tensor::promote(py, finish(py, indices, TorchDType::Int64)?)?,
+    );
+    Ok(values_indices_type(py, &SORT_RESULT, "sort")?.bind(py).call1(pair)?.unbind())
 }
 
 /// `aten::sort.stable(Tensor self, *, bool? stable, int dim=-1,
@@ -24992,10 +25063,11 @@ fn sort_stable(
     let rank = input.tensor()?.rank();
     let dim = normalise_dim(OP, dim_arg(args, kwargs, 2, "dim")?.unwrap_or(-1), rank)?;
     let descending = bool_arg(args, kwargs, 3, "descending")?.unwrap_or(false);
-    let device = input.tensor()?.device().clone();
-    let algo = if stable { OrderAlgo::Stable } else { unstable_algo(&device) };
-    let ordered = order_along(OP, &input, dim, descending, None, algo)?;
-    finish_ordered(py, OP, &SORT_RESULT, "sort", ordered, input.tag(), &device)
+    if input.tensor()?.device().is_cpu() {
+        let algo = if stable { OrderAlgo::Stable } else { unstable_algo(&Device::Cpu) };
+        return sort_on_host(py, OP, &input, dim, descending, algo);
+    }
+    sort_on_device(py, OP, &input, dim, descending)
 }
 
 /// The unstable algorithm on cpu; every other device keeps the stable order it
@@ -25111,12 +25183,24 @@ fn topk_on_device(
     dim: usize,
     largest: bool,
 ) -> PyResult<Py<PyAny>> {
-    use candle_core::DType;
     const OP: &str = "aten.topk.default";
-    let e = |e| candle_err(OP, e);
+    let (values, indices) = ordered_on_device(OP, input, k, dim, largest)?;
+    // Promoted here for `finish_ordered`'s reason.
+    let pair = (
+        crate::tensor::promote(py, finish(py, values, input.tag())?)?,
+        crate::tensor::promote(py, finish(py, indices, TorchDType::Int64)?)?,
+    );
+    Ok(values_indices_type(py, &TOPK_RESULT, "topk")?.bind(py).call1(pair)?.unbind())
+}
+
+/// The `k` largest or smallest along `dim` on Metal and where they stood: values in the
+/// storage of `input`, positions in `int64`.
+fn ordered_on_device(op: &str, input: &PyTensorBase, k: usize, dim: usize, largest: bool) -> PyResult<(Tensor, Tensor)> {
+    use candle_core::DType;
+    let e = |e| candle_err(op, e);
     let source = input.tensor()?;
     if !crate::device::is_metal(source.device()) {
-        return Err(refuse_metal_only(OP, source.device()));
+        return Err(refuse_metal_only(op, source.device()));
     }
     let storage = source.dtype();
     let keyed = match storage {
@@ -25131,7 +25215,7 @@ fn topk_on_device(
     if !shape.is_empty() {
         shape[dim] = k;
     }
-    let (values, indices) = if shape.iter().product::<usize>() == 0 || lanes.elem_count() == 0 {
+    Ok(if shape.iter().product::<usize>() == 0 || lanes.elem_count() == 0 {
         (
             Tensor::zeros(shape.clone(), storage, source.device()).map_err(e)?,
             Tensor::zeros(shape, DType::I64, source.device()).map_err(e)?,
@@ -25147,13 +25231,7 @@ fn topk_on_device(
             lanes.gather(&positions, last).and_then(|t| t.to_dtype(storage)).and_then(place).map_err(e)?,
             positions.to_dtype(DType::I64).and_then(place).map_err(e)?,
         )
-    };
-    // Promoted here for `finish_ordered`'s reason.
-    let pair = (
-        crate::tensor::promote(py, finish(py, values, input.tag())?)?,
-        crate::tensor::promote(py, finish(py, indices, TorchDType::Int64)?)?,
-    );
-    Ok(values_indices_type(py, &TOPK_RESULT, "topk")?.bind(py).call1(pair)?.unbind())
+    })
 }
 
 /// Stands where a kernel of `select_metal` would: a build without Metal has no
@@ -30615,6 +30693,31 @@ fn log_softmax_default(
         )));
     }
 
+    if input.tensor()?.device().is_cpu() {
+        return log_softmax_on_host(py, &input, dim, lastdim);
+    }
+    // On the device as `softmax_on_device` is: `x - max - ln(sum(exp(x - max)))`, in
+    // `float32` at least. A row of `-inf` alone is NaN, as on the CPU.
+    let x = input.tensor()?;
+    let storage = x.dtype();
+    let acc = if storage == candle_core::DType::F64 { storage } else { candle_core::DType::F32 };
+    let out = if x.elem_count() == 0 {
+        Ok(x.clone())
+    } else {
+        (|| {
+            let x = if dims.is_empty() { x.reshape(1)? } else { x.clone() }.to_dtype(acc)?;
+            let below = x.broadcast_sub(&amax_keepdim_anywhere(&x, dim)?)?;
+            below.broadcast_sub(&below.exp()?.sum_keepdim(dim)?.log()?)?.reshape(dims)?.to_dtype(storage)
+        })()
+    };
+    finish(py, out.map_err(|e| candle_err(OP, e))?, tag)
+}
+
+/// The CPU half of `_log_softmax.default`.
+fn log_softmax_on_host(py: Python<'_>, input: &PyTensorBase, dim: usize, lastdim: bool) -> PyResult<Py<PyAny>> {
+    const OP: &str = "aten._log_softmax.default";
+    let tag = input.tag();
+    let dims = input.tensor()?.dims().to_vec();
     let (outer, n, inner) = if dims.is_empty() {
         (1usize, 1usize, 1usize)
     } else {
@@ -31281,7 +31384,46 @@ fn scatter_src(
         }
     }
 
-    let positions = match read_flat(OP, index.tensor()?, index.tag())? {
+    if !input.tensor()?.device().is_cpu() {
+        let out = scatter_on_device(OP, input.tensor()?, dim, index.tensor()?, src.tensor()?)?;
+        return finish(py, out, tag);
+    }
+    let out = scatter_src_on_host(OP, &input, dim, &index, &src)?;
+    finish(py, out, tag)
+}
+
+/// `scatter` on Metal (#730): a copy of `x` with `from` written into it by one kernel, the
+/// last of several writes to one place staying, as on the CPU. An index outside the
+/// dimension raises at the next wait for the device and writes nothing (issue #716).
+#[allow(unused_variables)]
+fn scatter_on_device(op: &str, x: &Tensor, dim: usize, index: &Tensor, from: &Tensor) -> PyResult<Tensor> {
+    if !crate::device::is_metal(x.device()) {
+        return Err(refuse_metal_only(op, x.device()));
+    }
+    #[cfg(target_vendor = "apple")]
+    return (|| {
+        let out = x.force_contiguous()?;
+        let ids = index.to_device(x.device())?.to_dtype(candle_core::DType::I64)?.contiguous()?;
+        let from = if from.device().is_metal() { from.clone() } else { from.to_device(x.device())? };
+        crate::index_metal::scatter(&out, dim, &ids, &from)?;
+        Ok(out)
+    })()
+    .map_err(|e| candle_err(op, e));
+    #[cfg(not(target_vendor = "apple"))]
+    no_metal(true).map_err(|e| candle_err(op, e))
+}
+
+fn scatter_src_on_host(
+    op: &str,
+    input: &PyTensorBase,
+    dim: usize,
+    index: &PyTensorBase,
+    src: &PyTensorBase,
+) -> PyResult<Tensor> {
+    let tag = input.tag();
+    let [self_dims, idx_dims, src_dims] =
+        [input.tensor()?, index.tensor()?, src.tensor()?].map(|t| t.dims().to_vec());
+    let positions = match read_flat(op, index.tensor()?, index.tag())? {
         Flat::Int(v) => v,
         Flat::Float(_) => unreachable!("the index dtype was checked above"),
     };
@@ -31293,25 +31435,25 @@ fn scatter_src(
     // (`TopPLogitsWarper`), so the two common dtypes are not widened (#505).
     macro_rules! as_stored {
         ($t:ty) => {{
-            let mut out = read_stored::<$t>(OP, x)?;
-            shape.write(&mut out, &read_stored::<$t>(OP, y)?, &positions)?;
-            Tensor::from_vec(out, self_dims.clone(), &device).map_err(|e| candle_err(OP, e))?
+            let mut out = read_stored::<$t>(op, x)?;
+            shape.write(&mut out, &read_stored::<$t>(op, y)?, &positions)?;
+            Tensor::from_vec(out, self_dims.clone(), &device).map_err(|e| candle_err(op, e))?
         }};
     }
     let tensor = match (x.dtype(), y.dtype()) {
         (candle_core::DType::U8, candle_core::DType::U8) => as_stored!(u8),
         (candle_core::DType::F32, candle_core::DType::F32) => as_stored!(f32),
         _ => {
-            let mut out = read_flat(OP, x, tag)?;
-            match (&read_flat(OP, y, tag)?, &mut out) {
+            let mut out = read_flat(op, x, tag)?;
+            match (&read_flat(op, y, tag)?, &mut out) {
                 (Flat::Float(s), Flat::Float(o)) => shape.write(o, s, &positions)?,
                 (Flat::Int(s), Flat::Int(o)) => shape.write(o, s, &positions)?,
                 _ => unreachable!("self and src share a dtype, checked above"),
             }
-            write_flat(OP, out, self_dims.clone(), &device, tag)?
+            write_flat(op, out, self_dims.clone(), &device, tag)?
         }
     };
-    finish(py, tensor, tag)
+    Ok(tensor)
 }
 
 /// The shapes of one `scatter`, checked by its caller.
@@ -33982,35 +34124,32 @@ fn index_select_default(
     finish(py, out, input.tag())
 }
 
-/// The core `argsort` both overloads share: `order_along` (`sort`'s own
-/// helper) with `stable` choosing the algorithm (issue #33: `stable=True` is
-/// stable, everything else is libc++'s `std::sort` on cpu) --
-/// `aria`'s `torch.argsort(flatten_indices)` and
-/// `nllb_moe`'s `importance_scores.argsort(dim=0)`.
+/// The core `argsort` both overloads share, over `sort`'s two halves. `stable` chooses
+/// the algorithm on the CPU (issue #33: `stable=True` is stable, everything else is
+/// libc++'s `std::sort`) -- `aria`'s `torch.argsort(flatten_indices)` and
+/// `nllb_moe`'s `importance_scores.argsort(dim=0)`. The device's order is always stable.
 fn argsort_core(
+    py: Python<'_>,
     op: &str,
     input: &PyTensorBase,
     dim_raw: isize,
     descending: bool,
     stable: bool,
-) -> PyResult<(Vec<i64>, Vec<usize>)> {
-    let rank = input.tensor()?.rank();
-    let dim = normalise_dim(op, dim_raw, rank)?;
-    let device = input.tensor()?.device().clone();
-    let algo = if stable { OrderAlgo::Stable } else { unstable_algo(&device) };
-    let ordered = order_along(op, input, dim, descending, None, algo)?;
-    Ok((ordered.indices, ordered.dims))
+) -> PyResult<Py<PyAny>> {
+    let x = input.tensor()?;
+    let dim = normalise_dim(op, dim_raw, x.rank())?;
+    let out = if x.device().is_cpu() {
+        argsort_on_host(op, input, dim, descending, stable)?
+    } else {
+        ordered_on_device(op, input, x.dims().get(dim).copied().unwrap_or(1), dim, descending)?.1
+    };
+    finish(py, out, TorchDType::Int64)
 }
 
-fn argsort_finish(
-    py: Python<'_>,
-    input: &PyTensorBase,
-    indices: Vec<i64>,
-    dims: Vec<usize>,
-) -> PyResult<Py<PyAny>> {
-    let device = input.tensor()?.device().clone();
-    let out = Tensor::from_vec(indices, dims, &device).map_err(|e| candle_err("aten.argsort", e))?;
-    finish(py, out, TorchDType::Int64)
+fn argsort_on_host(op: &str, input: &PyTensorBase, dim: usize, descending: bool, stable: bool) -> PyResult<Tensor> {
+    let algo = if stable { OrderAlgo::Stable } else { unstable_algo(&Device::Cpu) };
+    let ordered = order_along(op, input, dim, descending, None, algo)?;
+    Tensor::from_vec(ordered.indices, ordered.dims, &Device::Cpu).map_err(|e| candle_err(op, e))
 }
 
 /// `aten::argsort(Tensor self, int dim=-1, bool descending=False) -> Tensor`
@@ -34023,8 +34162,7 @@ fn argsort_default(
     let input = tensor_arg(OP, args, kwargs, 0, "self")?;
     let dim = dim_arg(args, kwargs, 1, "dim")?.unwrap_or(-1);
     let descending = bool_arg(args, kwargs, 2, "descending")?.unwrap_or(false);
-    let (indices, dims) = argsort_core(OP, &input, dim, descending, false)?;
-    argsort_finish(py, &input, indices, dims)
+    argsort_core(py, OP, &input, dim, descending, false)
 }
 
 /// `aten::argsort.stable(Tensor self, *, bool stable, int dim=-1,
@@ -34043,8 +34181,7 @@ fn argsort_stable(
     let stable = bool_arg(args, kwargs, 1, "stable")?.ok_or_else(|| missing(OP, "stable"))?;
     let dim = dim_arg(args, kwargs, 2, "dim")?.unwrap_or(-1);
     let descending = bool_arg(args, kwargs, 3, "descending")?.unwrap_or(false);
-    let (indices, dims) = argsort_core(OP, &input, dim, descending, stable)?;
-    argsort_finish(py, &input, indices, dims)
+    argsort_core(py, OP, &input, dim, descending, stable)
 }
 
 /// `aten::where.Scalar(Tensor condition, Scalar self, Scalar other) -> Tensor`
@@ -35217,6 +35354,38 @@ fn scatter_value(
         checked_convert(&raw, raw.is_instance_of::<pyo3::types::PyInt>(), tag, 2)?;
     }
 
+    if !input.tensor()?.device().is_cpu() {
+        let x = input.tensor()?;
+        let storage = x.dtype();
+        // A mask takes whether the value is zero, an integer type its bits.
+        let one = match (tag, value) {
+            (TorchDType::Bool, v) => host_const(u8::from(v.as_f64() != 0.0), &[storage], x.device()),
+            (t, v) if t.is_floating_point() => host_const(v.as_f64(), &[storage], x.device()),
+            (_, v) => host_const(v.as_i64(), &[storage], x.device()),
+        };
+        let out = one
+            .and_then(|one| Ok((one.broadcast_as(&idx_dims[..])?, x.reshape(&self_dims[..])?, index.tensor()?.reshape(&idx_dims[..])?)))
+            .map_err(|e| candle_err(op, e))
+            .and_then(|(one, x, index)| scatter_on_device(op, &x, dim, &index, &one))?;
+        let out = if rank == 0 { out.reshape(()).map_err(|e| candle_err(op, e))? } else { out };
+        return finish(py, out, tag);
+    }
+    let out = scatter_value_on_host(op, &input, dim, &index, value, self_dims, idx_dims)?;
+    finish(py, out, tag)
+}
+
+/// The CPU half of `scatter.value`; the shapes are at least one-dimensional.
+fn scatter_value_on_host(
+    op: &str,
+    input: &PyTensorBase,
+    dim: usize,
+    index: &PyTensorBase,
+    value: Scalar,
+    self_dims: Vec<usize>,
+    idx_dims: Vec<usize>,
+) -> PyResult<Tensor> {
+    let tag = input.tag();
+    let (rank, effective_rank) = (input.tensor()?.rank(), self_dims.len());
     let mut out = read_flat(op, input.tensor()?, tag)?;
     let positions = match read_flat(op, index.tensor()?, index.tag())? {
         Flat::Int(v) => v,
@@ -35271,8 +35440,7 @@ fn scatter_value(
 
     let device = input.tensor()?.device().clone();
     let result_dims = if rank == 0 { Vec::new() } else { self_dims };
-    let tensor = write_flat(op, out, result_dims, &device, tag)?;
-    finish(py, tensor, tag)
+    write_flat(op, out, result_dims, &device, tag)
 }
 
 /// `aten::scatter_.src`/`aten::scatter_.value`, the in-place pair.
@@ -35651,6 +35819,46 @@ fn prod(
     // own width.
     let out_tag = requested.unwrap_or(if tag.is_floating_point() { tag } else { TorchDType::Int64 });
     let rank = input.tensor()?.rank();
+    let dim = dim_raw.map(|d| normalise_dim(op, d, rank)).transpose()?;
+    if input.tensor()?.device().is_cpu() {
+        let out = prod_on_host(op, &input, dim, keepdim, out_tag)?;
+        return finish(py, out, out_tag);
+    }
+    // On the device by halves (#730): `n` factors become `n / 2` products and the odd one
+    // out, so a float product is rounded in another order than the CPU's. Integers
+    // multiply in `int64`, whose low bits are those of the narrower type.
+    let out = (|| {
+        let x = input.tensor()?;
+        let storage = PyDtype::new(out_tag).storage(op).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        let acc = if out_tag.is_floating_point() { storage } else { candle_core::DType::I64 };
+        // To the output type first, then to the one that multiplies.
+        let x = x.to_dtype(storage)?.to_dtype(acc)?;
+        let (mut x, at) = match dim {
+            Some(at) if rank > 0 => (x, at),
+            _ => (x.flatten_all()?, 0),
+        };
+        let mut shape = x.dims().to_vec();
+        if shape[at] == 0 {
+            shape[at] = 1;
+            x = Tensor::ones(&shape[..], acc, x.device())?;
+        }
+        while x.dims()[at] > 1 {
+            let (n, half) = (x.dims()[at], x.dims()[at] / 2);
+            let product = x.narrow(at, 0, half)?.mul(&x.narrow(at, half, half)?)?;
+            x = if n % 2 == 0 { product } else { Tensor::cat(&[&product, &x.narrow(at, n - 1, 1)?], at)? };
+        }
+        let x = x.to_dtype(storage)?;
+        match dim {
+            Some(at) if rank > 0 => if keepdim { Ok(x) } else { x.squeeze(at) },
+            _ => x.reshape(()),
+        }
+    })();
+    finish(py, out.map_err(|e| candle_err(op, e))?, out_tag)
+}
+
+fn prod_on_host(op: &str, input: &PyTensorBase, dim: Option<usize>, keepdim: bool, out_tag: TorchDType) -> PyResult<Tensor> {
+    let tag = input.tag();
+    let rank = input.tensor()?.rank();
     let dims = input.tensor()?.dims().to_vec();
     let device = input.tensor()?.device().clone();
 
@@ -35678,8 +35886,7 @@ fn prod(
         }
     };
 
-    let (out_values, out_dims) = if let Some(dim_raw) = dim_raw {
-        let dim = normalise_dim(op, dim_raw, rank)?;
+    let (out_values, out_dims) = if let Some(dim) = dim {
         if rank == 0 {
             (cast.clone(), Vec::new())
         } else {
@@ -35725,11 +35932,8 @@ fn prod(
     } else {
         Flat::Int(out_values.into_iter().map(|v| v as i64).collect())
     };
-    let tensor = write_flat(op, flat, out_dims, &device, out_tag)?;
-    finish(py, tensor, out_tag)
+    write_flat(op, flat, out_dims, &device, out_tag)
 }
-
-
 
 // ===========================================================================
 // The FFT -- docs/kernels/FFT.md

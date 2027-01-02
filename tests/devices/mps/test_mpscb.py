@@ -25,10 +25,10 @@ file pins each one to either a computed answer or a refusal by name
    integer indices, bounds-checked on the device (test_mpsindex.py pins
    them, with their one validation download). `view.dtype` is a view of the
    input's Metal buffer since #436 (test_viewdtype.py pins it, with counters).
-   `scatter.src`, `sort` and `multinomial` have no device kernel in this build
-   that matches upstream's contract (candle's Metal `scatter` does no bounds
-   check, so an out-of-range index writes outside the buffer where upstream
-   raises), so they stay refused by the readback gate, by name.
+   `scatter` and `sort` compute on Metal since #730 (test_mpsgenerate.py); an
+   index out of range raises at the next wait for the device. `masked_select`
+   and `scatter_reduce` have no device kernel in this build, so they stay
+   refused by the readback gate, by name.
 
 Grades (AGENTS.md §16): every *computed* row *agrees* with upstream torch on
 the CPU, run in a separate subprocess that asserts it imported upstream, and
@@ -276,10 +276,9 @@ def test_int32_rows_compute_on_mps():
 
 
 _READBACK_ROWS = [
-    ("scatter.src", _GRID,
-     "R = X.scatter(1, T([[0], [1], [2]], torch.int64), X[:, :1].contiguous())", "float32"),
-    ("sort", _GRID, "R = X.sort(dim=1)", "float32"),
-    ("multinomial", [[0.2, 0.8]], "R = torch.multinomial(X, 1)", "float32"),
+    ("scatter_reduce", _GRID,
+     "R = X.scatter_reduce(1, T([[0], [1], [2]], torch.int64), X[:, :1].contiguous(), 'sum')", "float32"),
+    ("masked_select", _GRID, "R = X.masked_select(X > 1)", "float32"),
 ]
 
 

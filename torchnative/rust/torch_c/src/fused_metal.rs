@@ -121,6 +121,50 @@ kernel void tn_checked_ids(
     out[i] = outside ? 0x7FFFFFFFFFFFFFFF : ids[i];
 }
 
+// scatter (#730), in three steps over the flat index `i`, whose coordinates give the place in the
+// result but for `ids[i]` along `dim`: of several writes to one place the last stays, so each place
+// first keeps the largest `i + 1` that names it.
+METAL_FUNC uint scatter_place(uint i, long at, constant uint *dims, constant uint *strides, uint rank, uint dim) {
+    uint to = uint(at) * strides[dim];
+    for (uint d = rank; d-- > 0;) { if (d != dim) to += i % dims[d] * strides[d]; i /= dims[d]; }
+    return to;
+}
+kernel void tn_scatter_zero(device uint *last [[buffer(0)]], uint i [[thread_position_in_grid]]) { last[i] = 0; }
+kernel void tn_scatter_last(
+    device const long *ids [[buffer(0)]], device atomic_uint *last [[buffer(1)]], device atomic_uint *bad [[buffer(2)]],
+    constant uint *dims [[buffer(3)]], constant uint *strides [[buffer(4)]], constant uint *s [[buffer(5)]],
+    uint i [[thread_position_in_grid]]) {
+    const long at = ids[i];
+    if (at < 0 || at >= long(s[2])) { atomic_store_explicit(bad, 1, memory_order_relaxed); return; }
+    atomic_fetch_max_explicit(&last[scatter_place(i, at, dims, strides, s[0], s[1])], i + 1, memory_order_relaxed);
+}
+template<typename T> METAL_FUNC void scatter(
+    device const T *from, device const long *ids, device const uint *last, device T *to,
+    constant uint *dims, constant uint *strides, constant uint *given, constant uint *s, uint i) {
+    const long at = ids[i];
+    if (at < 0 || at >= long(s[2])) return;
+    const uint place = scatter_place(i, at, dims, strides, s[0], s[1]);
+    if (last[place] != i + 1) return;
+    uint rest = i, x = 0;
+    for (uint d = s[0]; d-- > 0;) { x += rest % dims[d] * given[d]; rest /= dims[d]; }
+    to[place] = from[x];
+}
+#define SCATTER(N, T) kernel void tn_scatter_##N( \
+    device const T *from [[buffer(0)]], device const long *ids [[buffer(1)]], device const uint *last [[buffer(2)]], \
+    device T *to [[buffer(3)]], constant uint *dims [[buffer(4)]], constant uint *strides [[buffer(5)]], \
+    constant uint *given [[buffer(6)]], constant uint *s [[buffer(7)]], uint i [[thread_position_in_grid]]) { \
+    scatter<T>(from, ids, last, to, dims, strides, given, s, i); }
+SCATTER(1, uchar)
+SCATTER(2, ushort)
+SCATTER(4, uint)
+SCATTER(8, ulong)
+
+kernel void tn_bitwise(
+    device const long *a [[buffer(0)]], device const long *b [[buffer(1)]], device long *out [[buffer(2)]],
+    constant uint &kind [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    out[i] = kind == 0 ? a[i] & b[i] : kind == 1 ? a[i] | b[i] : a[i] ^ b[i];
+}
+
 // One query row of each head over keys and values in half, in float throughout (#726).
 // A SIMD group takes every G-th key, a lane of it `D / 32` numbers of a key. What a group has is
 // `sum(exp(score - best) * value)` and `total`, the sum of those weights; the groups are then put on
@@ -208,6 +252,7 @@ pub(crate) fn pipeline(device: &candle_core::MetalDevice, name: &str) -> Result<
             }
         }
         for n in ["tn_write_bytes", "tn_checked_ids", "tn_index_copy_1", "tn_index_copy_2", "tn_index_copy_4", "tn_index_copy_8",
+            "tn_scatter_zero", "tn_scatter_last", "tn_scatter_1", "tn_scatter_2", "tn_scatter_4", "tn_scatter_8", "tn_bitwise",
             "tn_attend_half_32", "tn_attend_half_64", "tn_attend_half_96", "tn_attend_half_128", "tn_attend_half_256", "tn_attend_half_512"] {
             let f = lib.get_function(n, None).map_err(|e| e.to_string())?;
             let p = device.metal_device().new_compute_pipeline_state_with_function(&f).map_err(|e| e.to_string())?;

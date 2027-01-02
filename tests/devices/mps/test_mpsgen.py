@@ -23,8 +23,8 @@ in this order:
 
 With all of them routed, the tokens matched the CPU run in every
 configuration. **What that measurement cannot see**: the real 0.6B
-checkpoint's path, `do_sample=True` (`multinomial` is on the refusal list), and
-anything a longer prompt or batch > 1 reaches. Those are unmeasured.
+checkpoint's path and anything a longer prompt reaches. `do_sample=True` and the
+other options of `generate` are in test_mpsgenerate.py (#730).
 
 What this file holds, at which grade:
 
@@ -403,8 +403,7 @@ def test_the_ten_generate_ops_are_not_refused_on_mps():
                "aten.bitwise_xor.Tensor", "aten.bitwise_not.default"):
         assert op not in refused, op
     assert "aten.index.Tensor" not in refused
-    assert "aten.multinomial.default" in refused, (
-        "do_sample=True's sampler left the list -- measure sampling on mps")
+    assert "aten.multinomial.default" not in refused
 
 
 # --------------------------------------------------------------------------

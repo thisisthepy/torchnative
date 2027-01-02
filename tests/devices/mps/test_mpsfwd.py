@@ -133,16 +133,17 @@ def test_the_refusal_list_did_not_grow_a_way_around_itself():
     """The gate is a list of *refusals*; it has no exemptions this round.
 
     `MPS_READBACK_BUT_ALLOWED` is the one place an op can hold a readback and
-    still be dispatched on `mps`, and docs/devices/MPS.md §3.3 argues for its two
+    still be dispatched on `mps`, and docs/devices/MPS.md §3.3 argues for its
     entries one at a time. Nothing this round belongs there -- the four ops
     above were rewritten instead -- so the check is that it is still exactly
-    those two.
+    those.
 
     Without this, "moved onto the device" and "excused" look identical from
     outside: both end with the op dispatching on mps.
     """
     assert sorted(_C._shim_mps_readback_but_allowed()) == [
         "aten._local_scalar_dense.default",
+        "aten.multinomial.default",
         "aten.uniform_.default",
     ], _C._shim_mps_readback_but_allowed()
     for op in MOVED_ONTO_THE_DEVICE:

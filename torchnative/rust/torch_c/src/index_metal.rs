@@ -35,7 +35,7 @@ fn raise() -> Result<()> {
         return Ok(());
     }
     candle_core::bail!(
-        "{OUT_OF_RANGE}: an index_copy_, index_select or embedding before this call had an index outside \
+        "{OUT_OF_RANGE}: an index_copy_, index_select, scatter or embedding before this call had an index outside \
          its dimension. Those rows were not copied; rows read with such an index are zero."
     )
 }
@@ -125,4 +125,115 @@ pub(crate) fn checked_ids(ids: &Tensor, size: usize) -> Result<Tensor> {
         return Ok(ids.clone());
     }
     ids.contiguous()?.apply_op1_no_bwd(&CheckedIds { size })
+}
+
+/// Largest rank `scatter` takes.
+const AXES: usize = 8;
+
+struct Scatter {
+    dim: usize,
+}
+
+impl InplaceOp3 for Scatter {
+    fn name(&self) -> &'static str {
+        "torchnative-scatter"
+    }
+    fn cpu_fwd(&self, _: &mut CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<()> {
+        no_cpu().map(|_| ())
+    }
+    fn metal_fwd(&self, to: &mut MetalStorage, tl: &Layout, ids: &MetalStorage, il: &Layout, from: &MetalStorage, fl: &Layout) -> Result<()> {
+        let device = to.device();
+        let (rank, size, n, places) = (tl.dims().len(), to.dtype().size_in_bytes(), il.shape().elem_count(), tl.shape().elem_count());
+        u32_of(places)?; // the kernels count in 32 bits
+        u32_of(n + 1)?;
+        let eight = |v: &[usize]| -> Result<[u32; AXES]> {
+            let mut out = [0; AXES];
+            for (o, v) in out.iter_mut().zip(v) {
+                *o = u32_of(*v)?;
+            }
+            Ok(out)
+        };
+        let (dims, strides, given) = (eight(il.dims())?, eight(tl.stride())?, eight(fl.stride())?);
+        let shape = [u32_of(rank)?, u32_of(self.dim)?, u32_of(tl.dims()[self.dim])?];
+        let last = device.new_buffer(places, DType::U32, "torchnative-scatter")?;
+        let over = |enc: &ComputeCommandEncoder, pipe: &candle_metal_kernels::metal::ComputePipeline, n: usize| {
+            let width = pipe.max_total_threads_per_threadgroup().min(256).min(n).max(1);
+            enc.dispatch_threads(MTLSize { width: n, height: 1, depth: 1 }, MTLSize { width, height: 1, depth: 1 });
+        };
+        let (zero, which, write) =
+            (pipeline(device, "tn_scatter_zero")?, pipeline(device, "tn_scatter_last")?, pipeline(device, &format!("tn_scatter_{size}"))?);
+        let encoder = device.command_encoder()?;
+        let enc: &ComputeCommandEncoder = encoder.as_ref();
+        enc.set_compute_pipeline_state(&zero);
+        enc.set_output_buffer(0, Some(&last), 0);
+        over(enc, &zero, places);
+        enc.set_compute_pipeline_state(&which);
+        enc.set_input_buffer(0, Some(ids.buffer()), il.start_offset() * 8);
+        enc.set_output_buffer(1, Some(&last), 0);
+        bind_flag(enc, 2, device)?;
+        enc.set_bytes(3, &dims);
+        enc.set_bytes(4, &strides);
+        enc.set_bytes(5, &shape);
+        over(enc, &which, n);
+        enc.set_compute_pipeline_state(&write);
+        enc.set_input_buffer(0, Some(from.buffer()), fl.start_offset() * size);
+        enc.set_input_buffer(1, Some(ids.buffer()), il.start_offset() * 8);
+        enc.set_input_buffer(2, Some(&last), 0);
+        enc.set_output_buffer(3, Some(to.buffer()), tl.start_offset() * size);
+        enc.set_bytes(4, &dims);
+        enc.set_bytes(5, &strides);
+        enc.set_bytes(6, &given);
+        enc.set_bytes(7, &shape);
+        over(enc, &write, n);
+        Ok(())
+    }
+}
+
+/// `to[.., ids[i], ..] = from[i]` for each coordinate `i` of `ids`, the last of several at one place
+/// staying, in `to`'s own buffer. `to` and `ids` (`int64`) are contiguous; `from` has the type of `to`,
+/// is not of its storage, and is as large as `ids` on every axis at least (`broadcast_as` is fine). An
+/// index outside `dim` writes nothing and sets the flag.
+pub(crate) fn scatter(to: &Tensor, dim: usize, ids: &Tensor, from: &Tensor) -> Result<()> {
+    if to.rank() > AXES {
+        candle_core::bail!("torchnative-scatter: {} axes, at most {AXES}", to.rank());
+    }
+    if ids.elem_count() == 0 {
+        return Ok(());
+    }
+    to.inplace_op3(ids, from, &Scatter { dim })
+}
+
+struct Bits {
+    kind: u32,
+}
+
+impl candle_core::CustomOp2 for Bits {
+    fn name(&self) -> &'static str {
+        "torchnative-bitwise"
+    }
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        no_cpu()
+    }
+    fn metal_fwd(&self, a: &MetalStorage, al: &Layout, b: &MetalStorage, bl: &Layout) -> Result<(MetalStorage, Shape)> {
+        let device = a.device();
+        let n = al.shape().elem_count();
+        let pipe = pipeline(device, "tn_bitwise")?;
+        let output = device.new_buffer(n, DType::I64, "torchnative-bitwise")?;
+        let encoder = device.command_encoder()?;
+        let enc: &ComputeCommandEncoder = encoder.as_ref();
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_input_buffer(0, Some(a.buffer()), al.start_offset() * 8);
+        enc.set_input_buffer(1, Some(b.buffer()), bl.start_offset() * 8);
+        enc.set_output_buffer(2, Some(&output), 0);
+        enc.set_bytes(3, &self.kind);
+        let width = pipe.max_total_threads_per_threadgroup().min(256).min(n).max(1);
+        enc.dispatch_threads(MTLSize { width: n, height: 1, depth: 1 }, MTLSize { width, height: 1, depth: 1 });
+        drop(encoder);
+        Ok((MetalStorage::new(output, device.clone(), n, DType::I64), al.shape().clone()))
+    }
+}
+
+/// `a & b` (`kind` 0), `a | b` (1) or `a ^ b` (2) of two contiguous `int64` tensors of one shape.
+pub(crate) fn bitwise(a: &Tensor, b: &Tensor, kind: u32) -> Result<Tensor> {
+    a.apply_op2_no_bwd(b, &Bits { kind })
 }
