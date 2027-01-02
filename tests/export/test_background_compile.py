@@ -135,6 +135,21 @@ def test_a_quantised_model_is_compiled_though_the_original_is_gone():
             background.stop()
 
 
+def test_a_copied_quantised_layer_never_finds_another_layers_weight():
+    """A copy with tensors of its own, and a layer from a file, whose number may be another layer's in this process."""
+    import copy
+    from torchnative.quant import _layer
+
+    model = _model("q4_0")
+    first, second = (layer.mlp.up_proj for layer in model.model.layers)
+    own = copy.deepcopy(first)
+    assert own._handle != first._handle and _layer(own._handle) is own and _layer(first._handle) is first
+    state = {**vars(first), "_handle": second._handle}
+    loaded = type(first).__new__(type(first))
+    loaded.__setstate__(state)
+    assert loaded._handle not in (first._handle, second._handle) and _layer(loaded._handle) is loaded
+
+
 def test_only_the_compiling_thread_is_compiling():
     """`torch.compiler.is_compiling()` is false for a caller during the compile: what transformers' layers are
     wrapped in since 5.24 would take the way of a trace there, and spoil the trace."""
