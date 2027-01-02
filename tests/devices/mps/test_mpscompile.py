@@ -502,6 +502,49 @@ def test_a_float16_cache_is_read_as_it_is_and_the_logits_agree():
         assert worst < 2e-4, (width, worst)
 
 
+def test_the_cache_is_float32_on_mps_unless_asked_and_the_graphs_fit():
+    """A gain of float16 has not been measured there (#726)."""
+    torch = _need()
+    try:
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+    except ImportError:
+        raise _skip.Skip("no transformers here")
+    import os
+    import torchnative.compile as compile
+
+    torch.manual_seed(3)
+    config = Qwen3Config(vocab_size=96, hidden_size=64, intermediate_size=128, num_hidden_layers=2, head_dim=32,
+                         num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256)
+    model = Qwen3ForCausalLM(config).eval().to("mps")
+    ids = (torch.arange(20)[None] * 7 % 96).to("mps")
+    before = os.environ.pop("TORCHNATIVE_KV_FLOAT16", None)
+    try:
+        for asked, dtype, want in ((None, None, torch.float32), ("0", None, torch.float32),
+                                   ("1", None, torch.float16), (None, torch.float16, torch.float16)):
+            os.environ.pop("TORCHNATIVE_KV_FLOAT16", None)
+            if asked:
+                os.environ["TORCHNATIVE_KV_FLOAT16"] = asked
+            with torch.no_grad():
+                cache = compile.static_cache(config, 64, dtype=dtype)
+                model(ids, past_key_values=cache)
+                assert cache.layers[0].keys.dtype == want, (asked, dtype, cache.layers[0].keys.dtype)
+                if dtype is not None:
+                    continue
+                quick = compile.in_background(model)
+                made = quick.torchnative_compile["background"]
+                assert made.wait(200), made.error
+                cache = compile.static_cache(config, 64)
+                torch._C._capture_replay_counters(True)
+                quick.generate(ids, past_key_values=cache, max_new_tokens=6, do_sample=False, pad_token_id=0)
+                assert cache.layers[0].keys.dtype == want, (asked, cache.layers[0].keys.dtype)
+                assert len(made.sets) == 1, (asked, made.sets.keys())
+                assert torch._C._capture_replay_counters(True)["gqa_sdpa"] >= 2 * 5, asked
+    finally:
+        os.environ.pop("TORCHNATIVE_KV_FLOAT16", None)
+        if before is not None:
+            os.environ["TORCHNATIVE_KV_FLOAT16"] = before
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_mpscompile")
