@@ -5,6 +5,7 @@
 """
 
 import ctypes
+import mmap
 import os
 import pathlib
 import subprocess
@@ -22,9 +23,9 @@ import torch
 
 import _skip
 from test_kept_graphs import _place, _start
-from torchnative.compile import plan, static_cache, weights
-from torchnative.quant import quantize_
-from transformers import Qwen3Config, Qwen3ForCausalLM
+from torchnative.compile import plan, program, static_cache, weights
+from torchnative.quant import TorchnativeConfig, quantize_
+from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
 PROGRAM = os.environ.get("TORCHNATIVE_NATIVE_KERNELS")
 STEPS = 12
@@ -100,17 +101,23 @@ def test_q4_0_with_a_quantised_head():
     _compare(False, "q4_0")
 
 
+_HELD = []      # memory that a library may still read
+
+
 class _Talk:
     """The functions of `src/c.rs` as a caller without Rust sees them."""
 
-    def __init__(self, files, room):
+    def __init__(self, files, room, mapped=None):
         name = {"darwin": "libtn_native.dylib", "win32": "tn_native.dll"}.get(sys.platform, "libtn_native.so")
         self.library = ctypes.CDLL(str(pathlib.Path(PROGRAM).with_name(name)))
         for function in ("tn_native_length", "tn_native_most"):
             getattr(self.library, function).restype = ctypes.c_int64
         self.pointer = ctypes.c_void_p()
         given = [x for path in files for x in (str(path).encode(), ctypes.c_int64(len(str(path).encode())))]
-        self._check(self.library.tn_native_open(*given, ctypes.c_int64(room), ctypes.byref(self.pointer)))
+        if mapped is not None:      # the bytes of both, which the caller holds
+            given = [x for m in mapped for x in (ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(m))), ctypes.c_int64(len(m)))]
+        opened = self.library.tn_native_open if mapped is None else self.library.tn_native_open_data
+        self._check(opened(*given, ctypes.c_int64(room), ctypes.byref(self.pointer)))
 
     def _check(self, status):
         if status != 0:
@@ -161,6 +168,11 @@ def test_the_c_functions():
                 assert why in str(e), e
         talk.close()
         other.close()
+        held = [mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY) for f in map(open, both)]
+        _HELD.extend(held)
+        talk = _Talk(both, 96, held)
+        assert [talk.next(prompt), talk.next(said[:1])] == said[:2]
+        talk.close()
         for files_, room, why in (((files / "no", both[1]), 96, "there is no file"), (both, 0, "a cache with room for 0 tokens"),
                                   ((both[1], both[0]), 96, "")):
             try:
@@ -168,6 +180,30 @@ def test_the_c_functions():
                 raise AssertionError("it was opened")
             except ValueError as e:
                 assert why in str(e), e
+
+
+@_needs_program
+def test_the_command_writes_both_files():
+    """`python -m torchnative.compile.program` from a checkpoint to the files of a program, with the tokens of Python."""
+    with tempfile.TemporaryDirectory() as folder:
+        folder = pathlib.Path(folder)
+        _qwen(True).save_pretrained(folder / "checkpoint")
+        before = os.environ.pop("TORCHNATIVE_KV_FLOAT16")
+        try:
+            assert program.main([str(folder / "checkpoint"), "--quantize", "q8_0", "-o", str(folder / "out")]) == 0
+            assert "TORCHNATIVE_KV_FLOAT16" not in os.environ
+        finally:
+            os.environ["TORCHNATIVE_KV_FLOAT16"] = before
+        assert sorted(p.name for p in (folder / "out").iterdir()) == ["model.tnplan", "model.tnweights"]
+        model = AutoModelForCausalLM.from_pretrained(folder / "checkpoint", dtype=torch.float32, quantization_config=TorchnativeConfig("q8_0"))
+        prompt = [(7 * i + 13) % 96 for i in range(10)]
+        said, _ = _python(model.eval(), 96, [prompt])
+        talk = _Talk((folder / "out" / "model.tnplan", folder / "out" / "model.tnweights"), 96)
+        got = [talk.next(prompt)]
+        while len(got) < STEPS:
+            got.append(talk.next(got[-1:]))
+        talk.close()
+        assert got == said
 
 
 if __name__ == "__main__":

@@ -1,14 +1,14 @@
 //! The functions that a program without Python calls (issue #710, step 4; agent proposal, the names are not confirmed by the owner).
 //!
 //! They follow what `typedpython.extern` says of a native library: a str is `const char *, int64_t` (UTF-8, no NUL after it), a
-//! `list[int]` is `const int64_t *, int64_t`, a function that can fail returns `int32_t` (0 for success) and gives its result
+//! `list[int]` is `const int64_t *, int64_t`, an `extern.Data` is `const void *, int64_t`, a function that can fail returns `int32_t` (0 for success) and gives its result
 //! through its last parameter, and `tn_native_last_error` tells the error of the calling thread. `typedpython.extern` loads them
 //! in CPython from the shared library and links them in a compiled program from the static one.
 //!
 //! One conversation is used by one thread at a time; `typedpython.extern` sees to that.
 
 use std::cell::RefCell;
-use std::ffi::{c_char, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -44,17 +44,20 @@ unsafe fn slice<'a, T>(data: *const T, count: i64) -> &'a [T] {
     }
 }
 
-fn open(plan: &[u8], weights: &[u8], room: i64) -> Made<*mut Conversation> {
+fn begin(room: i64, open: impl FnOnce() -> Made<Model>) -> Made<*mut Conversation> {
+    let room = usize::try_from(room).ok().filter(|&r| r > 0).ok_or_else(|| format!("a cache with room for {room} tokens"))?;
+    Ok(Box::into_raw(Box::new(Conversation(Arc::new(open()?).owned_session(room)))))
+}
+
+fn open(plan: &[u8], weights: &[u8]) -> Made<Model> {
     let path = |bytes| std::str::from_utf8(bytes).map_err(|_| "a path is not UTF-8".to_string());
     let (plan, weights) = (path(plan)?, path(weights)?);
-    let room = usize::try_from(room).ok().filter(|&r| r > 0).ok_or_else(|| format!("a cache with room for {room} tokens"))?;
     for file in [plan, weights] {
         if !Path::new(file).is_file() {
             return Err(format!("there is no file {file}"));
         }
     }
-    let model = Model::open(Path::new(plan), Path::new(weights)).map_err(|e| e.to_string())?;
-    Ok(Box::into_raw(Box::new(Conversation(Arc::new(model).owned_session(room)))))
+    Model::open(Path::new(plan), Path::new(weights)).map_err(|e| e.to_string())
 }
 
 /// Opens a plan and its weights file for one conversation of at most `room` tokens. `tn_native_close` takes it back.
@@ -65,7 +68,19 @@ fn open(plan: &[u8], weights: &[u8], room: i64) -> Made<*mut Conversation> {
 pub unsafe extern "C" fn tn_native_open(
     plan: *const c_char, plan_length: i64, weights: *const c_char, weights_length: i64, room: i64, out: *mut *mut Conversation,
 ) -> i32 {
-    give(open(slice(plan.cast(), plan_length), slice(weights.cast(), weights_length), room), out)
+    give(begin(room, || open(slice(plan.cast(), plan_length), slice(weights.cast(), weights_length))), out)
+}
+
+/// The same of the bytes of the two files. The weights are not copied.
+///
+/// # Safety
+/// As above, and the weights stay where they are, unchanged, until the program ends.
+#[no_mangle]
+pub unsafe extern "C" fn tn_native_open_data(
+    plan: *const c_void, plan_length: i64, weights: *const c_void, weights_length: i64, room: i64, out: *mut *mut Conversation,
+) -> i32 {
+    let open = || Model::open_bytes(slice(plan.cast(), plan_length), slice(weights.cast(), weights_length)).map_err(|e| e.to_string());
+    give(begin(room, open), out)
 }
 
 /// Appends `tokens` to the conversation and gives the likeliest next one, the first of equal ones as torch does.

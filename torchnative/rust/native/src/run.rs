@@ -18,9 +18,26 @@ use tn_plan::weights::{self, Layout, Pack, Stored};
 
 use crate::{product, reduced, sdpa_decode, skinny_gemm};
 
-/// A piece of the mapped file, which lives as long as any weight in it.
+/// The bytes of a weights file.
+enum Bytes {
+    Mapped(Mmap),
+    /// For as long as the program runs: a part of its own file, or a file that it has mapped itself.
+    Given(&'static [u8]),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Mapped(map) => map,
+            Bytes::Given(bytes) => bytes,
+        }
+    }
+}
+
+/// A piece of the weights file, which lives as long as any weight in it.
 struct Piece {
-    map: Arc<Mmap>,
+    map: Arc<Bytes>,
     from: usize,
     to: usize,
 }
@@ -204,7 +221,7 @@ fn tables(plan: &Plan) -> HashMap<String, bool> {
 }
 
 /// What a tensor of the weights file is for a graph that sees `seen`; `table`: what `tables` says of it.
-fn weight(map: &Arc<Mmap>, file: &weights::Weights<'_>, name: &str, table: Option<bool>) -> Result<Held> {
+fn weight(map: &Arc<Bytes>, file: &weights::Weights<'_>, name: &str, table: Option<bool>) -> Result<Held> {
     let Some(t) = file.get(name) else { bail!("{name:?} is not in the weights file") };
     let dims: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
     let bytes = file.data(t);
@@ -249,10 +266,23 @@ fn weight(map: &Arc<Mmap>, file: &weights::Weights<'_>, name: &str, table: Optio
 impl Model {
     /// Reads the two files. The weights stay in the file, which must not change while the model lives.
     pub fn open(plan: &Path, weights: &Path) -> Result<Model> {
-        crate::start();
-        let plan: Plan = tn_plan::parse(&std::fs::read(plan)?).map_err(Error::wrap)?;
         // SAFETY: read only; that nobody writes to the file meanwhile is the caller's word.
-        let map = Arc::new(unsafe { Mmap::map(&std::fs::File::open(weights)?)? });
+        let map = unsafe { Mmap::map(&std::fs::File::open(weights)?)? };
+        Model::of(&std::fs::read(plan)?, Bytes::Mapped(map))
+    }
+
+    /// The same of two files that are in memory already; the weights are not copied.
+    pub fn open_bytes(plan: &[u8], weights: &'static [u8]) -> Result<Model> {
+        if weights.as_ptr() as usize % 64 != 0 {
+            bail!("the weights do not begin at a multiple of 64 bytes, as their file has it")
+        }
+        Model::of(plan, Bytes::Given(weights))
+    }
+
+    fn of(plan: &[u8], weights: Bytes) -> Result<Model> {
+        crate::start();
+        let plan: Plan = tn_plan::parse(plan).map_err(Error::wrap)?;
+        let map = Arc::new(weights);
         let file = weights::parse(&map).map_err(Error::wrap)?;
         file.check(&plan).map_err(Error::wrap)?;
         let tables = tables(&plan);
