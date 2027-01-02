@@ -9501,9 +9501,16 @@ def _install_engine(module) -> None:
 
             handles.append(wanted.register_hook(_capture))
         try:
-            answer = module._eager_backward(
-                root, seed, None, bool(keep_graph), bool(create_graph)
-            )
+            if (root.requires_grad and root.grad_fn is None
+                    and isinstance(seed, module.TensorBase)):
+                # The root is a leaf: no operation produced it, so there is no
+                # tape, and its gradient is the seed (#732). A copy, for `.grad`
+                # is added to in place.
+                answer = {"tensors": [root], "grads": [seed if create_graph else seed.detach().clone()]}
+            else:
+                answer = module._eager_backward(
+                    root, seed, None, bool(keep_graph), bool(create_graph)
+                )
         finally:
             for handle in handles:
                 handle.remove()

@@ -633,6 +633,12 @@ fn derivative<'py>(
             let ops = bind(py, node, env, &["self", "exponent"])?;
             let exponent = opt_f64(&ops, 1, 1.0)?;
             let base = required(op, &ops, 0, "self")?.value.clone();
+            // Upstream's `pow_backward`: zeros, whatever the base is. The product
+            // below is `0 * inf` at a base of 0 (#732).
+            if exponent == 0.0 {
+                let gi = call(py, "aten.zeros_like.default", vec![base])?;
+                return Ok((ops, vec![Some(gi)]));
+            }
             let e = scalar(py, exponent - 1.0)?;
             let lowered = call(py, "aten.pow.Tensor_Scalar", vec![base, e])?;
             let gi = muls(py, mul(py, g()?, lowered)?, exponent)?;
@@ -687,12 +693,16 @@ fn derivative<'py>(
         }
         "aten.relu.default" => {
             let ops = bind(py, node, env, &["self"])?;
-            let positive = call(py, "aten.gt.Scalar", vec![outs[0].clone(), scalar(py, 0.0)?])?;
-            let gi = call(
-                py,
-                "aten.where.ScalarOther",
-                vec![positive, g()?, scalar(py, 0.0)?],
-            )?;
+            let zero = scalar(py, 0.0)?;
+            // At NaN upstream's CPU passes the gradient and its mps does not (#732).
+            let host = outs[0].getattr("device")?.getattr("type")?.extract::<String>()? == "cpu";
+            let gi = if host {
+                let off = call(py, "aten.le.Scalar", vec![outs[0].clone(), zero.clone()])?;
+                call(py, "aten.where.ScalarSelf", vec![off, zero, g()?])?
+            } else {
+                let on = call(py, "aten.gt.Scalar", vec![outs[0].clone(), zero.clone()])?;
+                call(py, "aten.where.ScalarOther", vec![on, g()?, zero])?
+            };
             Ok((ops, vec![Some(gi)]))
         }
         "aten.silu.default" => {
