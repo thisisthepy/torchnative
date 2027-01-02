@@ -2013,7 +2013,7 @@ index 28721e8..0eb7b2a 100644
                  let mut data_t = vec![0i32; elem_count];
                  reader.read_i32_into::<LittleEndian>(&mut data_t)?;
 diff --git a/src/op.rs b/src/op.rs
-index 2bd084d..ab99bfd 100644
+index 2bd084d..109c697 100644
 --- a/src/op.rs
 +++ b/src/op.rs
 @@ -200,6 +200,7 @@ pub trait UnaryOpT {
@@ -2085,7 +2085,18 @@ index 2bd084d..ab99bfd 100644
              #[inline(always)]
              fn i32(_: i32) -> i32 {
                  todo!("no unary function for i32")
-@@ -646,6 +666,9 @@ impl UnaryOpT for Gelu {
+@@ -589,7 +609,9 @@ unary_op!(Tanh, "tanh", v, v.tanh(), vs_tanh, vd_tanh);
+ unary_op!(Neg, "neg", v, -v);
+ unary_op!(Recip, "recip", v, v.recip());
+ unary_op!(Sqr, "sqr", v, v * v, vs_sqr, vd_sqr);
+-unary_op!(Sqrt, "sqrt", v, v.sqrt(), vs_sqrt, vd_sqrt);
++// torchnative #736: by the processor's instruction, which gives the nearest number.
++// `vvsqrtf` is up to 2 units off in the last place.
++unary_op!(Sqrt, "sqrt", v, v.sqrt());
+ 
+ // Hardcode the value for sqrt(2/pi)
+ // https://github.com/huggingface/candle/issues/1982
+@@ -646,6 +668,9 @@ impl UnaryOpT for Gelu {
      fn i16(_: i16) -> i16 {
          0
      }
@@ -2095,7 +2106,7 @@ index 2bd084d..ab99bfd 100644
      #[inline(always)]
      fn i32(_: i32) -> i32 {
          0
-@@ -700,11 +723,11 @@ impl UnaryOpT for Erf {
+@@ -700,11 +725,11 @@ impl UnaryOpT for Erf {
      const V: Self = Erf;
      #[inline(always)]
      fn bf16(v: bf16) -> bf16 {
@@ -2109,7 +2120,7 @@ index 2bd084d..ab99bfd 100644
      }
      #[inline(always)]
      fn f32(v: f32) -> f32 {
-@@ -726,6 +749,9 @@ impl UnaryOpT for Erf {
+@@ -726,6 +751,9 @@ impl UnaryOpT for Erf {
      fn i16(_: i16) -> i16 {
          0
      }
@@ -2119,7 +2130,7 @@ index 2bd084d..ab99bfd 100644
      #[inline(always)]
      fn i32(_: i32) -> i32 {
          0
-@@ -740,6 +766,43 @@ impl UnaryOpT for Erf {
+@@ -740,6 +768,43 @@ impl UnaryOpT for Erf {
      }
  }
  
@@ -2163,7 +2174,7 @@ index 2bd084d..ab99bfd 100644
  /// Silu operation
  impl UnaryOpT for Silu {
      const NAME: &'static str = "silu";
-@@ -754,7 +817,15 @@ impl UnaryOpT for Silu {
+@@ -754,7 +819,15 @@ impl UnaryOpT for Silu {
      }
      #[inline(always)]
      fn f32(v: f32) -> f32 {
@@ -2180,7 +2191,7 @@ index 2bd084d..ab99bfd 100644
      }
      #[inline(always)]
      fn f64(v: f64) -> f64 {
-@@ -772,6 +843,9 @@ impl UnaryOpT for Silu {
+@@ -772,6 +845,9 @@ impl UnaryOpT for Silu {
      fn i16(_: i16) -> i16 {
          0
      }
@@ -2190,7 +2201,7 @@ index 2bd084d..ab99bfd 100644
      #[inline(always)]
      fn i32(_: i32) -> i32 {
          0
-@@ -843,6 +917,9 @@ impl UnaryOpT for Abs {
+@@ -843,6 +919,9 @@ impl UnaryOpT for Abs {
      fn i16(v: i16) -> i16 {
          v.abs()
      }
@@ -2200,7 +2211,7 @@ index 2bd084d..ab99bfd 100644
      #[inline(always)]
      fn i32(v: i32) -> i32 {
          v.abs()
-@@ -889,6 +966,9 @@ impl UnaryOpT for Ceil {
+@@ -889,6 +968,9 @@ impl UnaryOpT for Ceil {
      fn i16(v: i16) -> i16 {
          v
      }
@@ -2210,7 +2221,7 @@ index 2bd084d..ab99bfd 100644
      #[inline(always)]
      fn i32(v: i32) -> i32 {
          v
-@@ -935,6 +1015,9 @@ impl UnaryOpT for Floor {
+@@ -935,6 +1017,9 @@ impl UnaryOpT for Floor {
      fn i16(v: i16) -> i16 {
          v
      }
@@ -2220,7 +2231,7 @@ index 2bd084d..ab99bfd 100644
      #[inline(always)]
      fn i32(v: i32) -> i32 {
          v
-@@ -981,6 +1064,9 @@ impl UnaryOpT for Round {
+@@ -981,6 +1066,9 @@ impl UnaryOpT for Round {
      fn i16(v: i16) -> i16 {
          v
      }
@@ -2230,7 +2241,7 @@ index 2bd084d..ab99bfd 100644
      #[inline(always)]
      fn i32(v: i32) -> i32 {
          v
-@@ -1001,11 +1087,11 @@ impl UnaryOpT for GeluErf {
+@@ -1001,11 +1089,11 @@ impl UnaryOpT for GeluErf {
      const V: Self = GeluErf;
      #[inline(always)]
      fn bf16(v: bf16) -> bf16 {
@@ -2244,7 +2255,7 @@ index 2bd084d..ab99bfd 100644
      }
      #[inline(always)]
      fn f32(v: f32) -> f32 {
-@@ -1027,6 +1113,9 @@ impl UnaryOpT for GeluErf {
+@@ -1027,6 +1115,9 @@ impl UnaryOpT for GeluErf {
      fn i16(_: i16) -> i16 {
          0
      }
@@ -2254,7 +2265,7 @@ index 2bd084d..ab99bfd 100644
      #[inline(always)]
      fn i32(_: i32) -> i32 {
          0
-@@ -1073,6 +1162,9 @@ impl UnaryOpT for Relu {
+@@ -1073,6 +1164,9 @@ impl UnaryOpT for Relu {
      fn i16(v: i16) -> i16 {
          v.max(0)
      }
@@ -2264,7 +2275,7 @@ index 2bd084d..ab99bfd 100644
      #[inline(always)]
      fn i32(v: i32) -> i32 {
          v.max(0)
-@@ -1183,6 +1275,9 @@ impl UnaryOpT for Sign {
+@@ -1183,6 +1277,9 @@ impl UnaryOpT for Sign {
      fn i16(v: i16) -> i16 {
          (v > 0) as i16 - (v < 0) as i16
      }
