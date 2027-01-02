@@ -877,13 +877,12 @@ def test_keys_a_sliding_window_left_behind_are_skipped_bit_for_bit():
                 _assert_close(skipped, read, _bound(math.sqrt(d), d, s, 1.0, sides=2), (l, h, hk, first))
 
 
-def test_an_all_minus_inf_mask_reads_every_key_and_answers_nan():
+def test_an_all_minus_inf_mask_reads_no_key_and_answers_zeros():
     q = _dense(_lcg(4 * 8, 83), (1, 4, 1, 8))
     k = _dense(_lcg(2 * 12 * 8, 84), (1, 2, 12, 8))
     v = _dense(_lcg(2 * 12 * 8, 85), (1, 2, 12, 8))
     out, lse = _sdpa(q, k, v, _dense([float("-inf")] * 12, (1, 1, 1, 12)))
-    assert all(math.isnan(x) for x in _flat(out)), _flat(out)
-    assert all(math.isnan(x) for x in _flat(lse)), _flat(lse)
+    assert not any(_flat(out)) and not any(_flat(lse)), (_flat(out), _flat(lse))
 
 
 def test_a_nan_in_a_skipped_value_row_is_not_read():
