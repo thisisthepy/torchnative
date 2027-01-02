@@ -117,6 +117,8 @@ def test_a_model_that_stays_uncompiled_says_so_once():
     finally:
         logger.removeHandler(handler)
         background.stop()
+
+
 def test_a_quantised_model_is_compiled_though_the_original_is_gone():
     """`model = in_background(model)`. The copy's layers used to find their weights through the original's (#741)."""
     with _float16("0"):
