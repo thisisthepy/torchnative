@@ -10508,7 +10508,9 @@ fn sdpa_flash_cpu(
     let attn_mask = match attn_mask {
         Some(keep) if keep.tag() == TorchDType::Bool && crate::sdpa_decode::NarrowMasks::allowed() && keep.tensor()?.device().is_metal() => {
             let (q0, k0) = (query.tensor()?, keep.tensor()?);
+            let half = key.tag() == TorchDType::Float16 && query.tag() == TorchDType::Float32;
             let takes = !crate::flash::reference_enabled() && dropout_p <= 0.0
+                && (!half || crate::sdpa_decode::HalfCaches::allowed())
                 && crate::sdpa_metal::takes_a_row(q0, key.tensor()?, value.tensor()?, k0, is_causal);
             if takes {
                 let scale = scale.unwrap_or_else(|| 1.0 / (q0.dims()[3] as f64).sqrt());

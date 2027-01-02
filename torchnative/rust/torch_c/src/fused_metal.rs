@@ -121,6 +121,69 @@ kernel void tn_checked_ids(
     out[i] = outside ? 0x7FFFFFFFFFFFFFFF : ids[i];
 }
 
+// One query row of each head over keys and values in half, in float throughout (#726).
+// A SIMD group takes every G-th key, a lane of it `D / 32` numbers of a key. What a group has is
+// `sum(exp(score - best) * value)` and `total`, the sum of those weights; the groups are then put on
+// the largest `best` of all.
+template <int D>
+METAL_FUNC void attend_half(
+    device const float *q, device const half *k, device const half *v, device float *out,
+    int per_group, int keys, ulong k_head, ulong v_head, float scale,
+    device const uchar *mask, int mask_key, int mask_head,
+    threadgroup float *parts, threadgroup float *bests, threadgroup float *totals, int groups,
+    uint head, uint sid, uint lane
+) {
+    constexpr int E = D / 32;
+    const int at = int(lane) * E;
+    float mine[E], sum[E];
+    for (int e = 0; e < E; e++) { mine[e] = q[head * D + at + e] * scale; sum[e] = 0.0f; }
+    device const half *kh = k + (head / per_group) * k_head + at;
+    device const half *vh = v + (head / per_group) * v_head + at;
+    device const uchar *open = mask + int(head) * mask_head;
+    float best = -1e38f, total = 0.0f;
+    for (int i = int(sid); i < keys; i += groups) {
+        if (!open[i * mask_key]) continue;
+        float dot = 0.0f;
+        for (int e = 0; e < E; e++) dot += mine[e] * float(kh[i * D + e]);
+        dot = simd_sum(dot);
+        const float top = max(best, dot), keep = exp(best - top), weight = exp(dot - top);
+        best = top;
+        total = total * keep + weight;
+        for (int e = 0; e < E; e++) sum[e] = sum[e] * keep + weight * float(vh[i * D + e]);
+    }
+    for (int e = 0; e < E; e++) parts[int(sid) * D + at + e] = sum[e];
+    if (lane == 0) { bests[sid] = best; totals[sid] = total; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int first = int(sid) * 32 + int(lane);
+    if (first >= D) return;
+    float top = bests[0];
+    for (int g = 1; g < groups; g++) top = max(top, bests[g]);
+    float all = 0.0f;
+    for (int g = 0; g < groups; g++) all += totals[g] * exp(bests[g] - top);
+    for (int i = first; i < D; i += groups * 32) {
+        float x = 0.0f;
+        for (int g = 0; g < groups; g++) x += parts[g * D + i] * exp(bests[g] - top);
+        out[head * D + i] = x / all;
+    }
+}
+#define ATTEND_HALF(D, G) \
+kernel void tn_attend_half_##D( \
+    device const float *q [[buffer(0)]], device const half *k [[buffer(1)]], device const half *v [[buffer(2)]], \
+    device float *out [[buffer(3)]], constant int &per_group [[buffer(4)]], constant int &keys [[buffer(5)]], \
+    constant ulong &k_head [[buffer(6)]], constant ulong &v_head [[buffer(7)]], constant float &scale [[buffer(8)]], \
+    device const uchar *mask [[buffer(10)]], constant int &mask_key [[buffer(11)]], constant int &mask_head [[buffer(12)]], \
+    uint3 head [[threadgroup_position_in_grid]], uint sid [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) { \
+    threadgroup float parts[G * D]; threadgroup float bests[G]; threadgroup float totals[G]; \
+    attend_half<D>(q, k, v, out, per_group, keys, k_head, v_head, scale, mask, mask_key, mask_head, \
+        parts, bests, totals, G, head.y, sid, lane); }
+ATTEND_HALF(32, 32)
+ATTEND_HALF(64, 32)
+ATTEND_HALF(96, 32)
+ATTEND_HALF(128, 32)
+ATTEND_HALF(256, 16)
+ATTEND_HALF(512, 8)
+
 kernel void tn_write_bytes(
     device const uchar *from [[buffer(0)]], device uchar *to [[buffer(1)]],
     uint i [[thread_position_in_grid]]) {
@@ -144,7 +207,8 @@ pub(crate) fn pipeline(device: &candle_core::MetalDevice, name: &str) -> Result<
                 out.push((n, p));
             }
         }
-        for n in ["tn_write_bytes", "tn_checked_ids", "tn_index_copy_1", "tn_index_copy_2", "tn_index_copy_4", "tn_index_copy_8"] {
+        for n in ["tn_write_bytes", "tn_checked_ids", "tn_index_copy_1", "tn_index_copy_2", "tn_index_copy_4", "tn_index_copy_8",
+            "tn_attend_half_32", "tn_attend_half_64", "tn_attend_half_96", "tn_attend_half_128", "tn_attend_half_256", "tn_attend_half_512"] {
             let f = lib.get_function(n, None).map_err(|e| e.to_string())?;
             let p = device.metal_device().new_compute_pipeline_state_with_function(&f).map_err(|e| e.to_string())?;
             out.push((n.to_string(), p));

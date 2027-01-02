@@ -422,6 +422,86 @@ def test_a_step_reads_the_gpu_once_and_the_answers_stay_the_same():
         background.stop()
 
 
+def test_one_row_over_float16_keys_and_values_is_one_kernel_and_exact():
+    """A graph that widens a float16 cache for the attention of one row reads it as it is (#726)."""
+    torch = _need()
+    import torchnative.compile as compile
+
+    attend, wide = torch.nn.functional.scaled_dot_product_attention, lambda x: x.to(torch.float32)
+
+    def plain(q, k, v, mask):
+        return attend(q, wide(k), wide(v), attn_mask=mask)
+
+    def grouped(q, k, v, mask):
+        twice = lambda x: wide(x)[:, :, None].expand(1, 2, 2, *x.shape[2:]).reshape(1, 4, *x.shape[2:])
+        return attend(q, twice(k), twice(v), attn_mask=mask)
+
+    worst = 0.0
+    for call, heads in ((plain, 4), (grouped, 2)):
+        for width in (32, 64, 96, 128, 256, 512):
+            torch.manual_seed(width)
+            q = torch.randn(1, 4, 1, width)
+            k, v = (torch.randn(1, heads, 300, width).to(torch.float16) for _ in range(2))
+            at = torch.arange(300)
+            mask = ((at % 7 != 3) & (at < 211))[None, None, None]
+            keys, values = (x.double().repeat_interleave(4 // heads, 1) for x in (k, v))
+            weights = (q.double() @ keys.transpose(-1, -2) / width**0.5).masked_fill(~mask, -float("inf")).softmax(-1)
+            given = [x.to("mps") for x in (q, k, v, mask)]
+            quick = compile.compile(call, backend="replay")
+            with torch.no_grad():
+                quick(*given)  # records
+                before = torch._C._metal_counters()["compute_encoders"]
+                got = quick(*given)
+            kernels = torch._C._metal_counters()["compute_encoders"] - before
+            assert kernels == 1, (call.__name__, width, kernels)
+            worst = max(worst, float((got.cpu().double() - weights @ values).abs().max()))
+    print(f"    mpscompile: one row over float16, 12 shapes, max |diff| to float64 {worst:.1e}")
+    assert worst < 1e-6, worst
+
+
+def test_a_float16_cache_is_read_as_it_is_and_the_logits_agree():
+    """Attention reads the whole cache for each token; in float16 that is half the bytes."""
+    torch = _need()
+    try:
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+    except ImportError:
+        raise _skip.Skip("no transformers here")
+    import torchnative.compile as compile
+
+    def talk(model, dtype):
+        """The logits of a prompt and of single tokens after it, the kernels of the last token, and the cache."""
+        ids, got = (torch.arange(45)[None] * 7 % 96).to("mps"), []
+        cache = compile.static_cache(model.config, 64, dtype=dtype)
+        with torch.no_grad():
+            for start, end in [(0, 40), *((k, k + 1) for k in range(40, 45))]:
+                int(ids[0, 0])
+                before = torch._C._metal_counters()["compute_encoders"]
+                out = model(ids[:, start:end], past_key_values=cache, use_cache=True).logits
+                kernels = torch._C._metal_counters()["compute_encoders"] - before
+                got.append(out.cpu())
+        return torch.cat(got, 1), kernels, cache
+
+    layers = 2
+    for width in (64, 256):
+        torch.manual_seed(3)
+        config = Qwen3Config(vocab_size=96, hidden_size=128, intermediate_size=256, num_hidden_layers=layers, head_dim=width,
+                             num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=256)
+        config._attn_implementation = "sdpa"
+        model = Qwen3ForCausalLM(config).eval().to("mps")
+        want = talk(model, torch.float16)[0]
+        quick, kernels = compile.attach_to_module(model, backend="replay"), {}
+        for dtype in (torch.float32, torch.float16):
+            talk(quick, dtype)  # records
+            torch._C._capture_replay_counters(True)
+            got, kernels[dtype], cache = talk(quick, dtype)
+            assert torch._C._capture_replay_counters(True)["gqa_sdpa"] == 6 * layers
+            assert cache.layers[0].keys.dtype == dtype and cache.layers[0].keys.device.type == "mps"
+        worst = float((got - want).abs().max())
+        print(f"    mpscompile: float16 cache, head {width}: max |diff| {worst:.2e} of {float(want.abs().max()):.1f}, kernels {kernels}")
+        # The uncompiled layers differ in the last bits, and a stored number may then round the other way.
+        assert worst < 2e-4, (width, worst)
+
+
 def _main():
     items = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failures = _skip.run_tests(items, suite="test_mpscompile")

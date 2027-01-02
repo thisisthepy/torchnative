@@ -194,6 +194,15 @@ def test_fused_sdpa_on_mps_agrees_in_bfloat16_with_one_encoder():
     _check_fused("bfloat16")
 
 
+def test_a_head_of_256_answers_in_float32():
+    """Gemma's heads (#727): the fused prompt kernel has no pipeline for them in float32."""
+    lines = []
+    for i, (l, s, causal, mask) in enumerate(((37, 37, True, False), (5, 40, False, False), (6, 6, False, True), (1, 37, False, False))):
+        _, worst, bound = _check(_case(7270 + i, 1, 4, 1, l, s, 256, "float32", causal, mask=mask), f"head 256, {l} rows")
+        lines.append(f"{l} rows: {worst:.2e} <= {bound:.2e}")
+    print("    mpsflash: float32, head 256: " + "; ".join(lines))
+
+
 def test_an_explicit_mask_on_prefill_takes_the_fused_kernel_and_agrees():
     """#536: the graph Dynamo traces of a Llama passes the causal mask
     explicitly, so a masked prefill call is one fused kernel now (plus the
