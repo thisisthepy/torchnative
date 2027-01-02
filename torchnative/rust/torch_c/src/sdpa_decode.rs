@@ -59,7 +59,7 @@
 //! a bound (the general path sums the products in `gemm`'s order and the
 //! weighted sum in a second GEMM), the same grade the golden harness holds the
 //! general path to (`tests/golden/cases.py::_sdpa_pair_check`, 1e-5 for
-//! `float32`). A fully masked row answers NaN as the general path does.
+//! `float32`). A fully masked row answers zeros, as upstream does (issue #729).
 //!
 //! **What takes this path.** Query, key and value rank 4, `float32`, on the
 //! CPU, with the head dimension contiguous (stride 1), any `q_len >= 1`
@@ -1155,6 +1155,10 @@ fn tile_weights<const FMA: bool, const N: usize, T: Kept>(
             }
         }
         max[t] = row_max(row);
+        if max[t] == f32::NEG_INFINITY {
+            no_key(row, &mut max[t]);
+            continue;
+        }
         exp_shifted(row, max[t]);
     }
     let mut total = [0f32; N];
@@ -1164,9 +1168,9 @@ fn tile_weights<const FMA: bool, const N: usize, T: Kept>(
         }
     }
     for t in 0..n {
-        sum[t] = total[t];
+        sum[t] = of_weights(total[t]);
         for w in scores[t * width..][..s].iter_mut() {
-            *w /= total[t];
+            *w /= sum[t];
         }
     }
 }
@@ -1292,8 +1296,12 @@ fn blas_block<T: Kept>(p: &Problem<'_, T>, u: usize) {
             } else if p.causal {
                 row[(i + 1).min(s)..].fill(f32::NEG_INFINITY);
             }
-            let max = row_max(row);
-            exp_shifted(row, max);
+            let mut max = row_max(row);
+            if max == f32::NEG_INFINITY {
+                no_key(row, &mut max);
+            } else {
+                exp_shifted(row, max);
+            }
             let mut sums = [0f32; 2 * LANES];
             let parts = row.chunks_exact(sums.len());
             let rest: f32 = parts.remainder().iter().sum();
@@ -1302,7 +1310,7 @@ fn blas_block<T: Kept>(p: &Problem<'_, T>, u: usize) {
                     *sum += w;
                 }
             }
-            let sum = sums.iter().sum::<f32>() + rest;
+            let sum = of_weights(sums.iter().sum::<f32>() + rest);
             row.iter_mut().for_each(|w| *w /= sum);
             lse[t] = sum.ln() + max;
         }
@@ -1316,6 +1324,25 @@ fn blas_block<T: Kept>(p: &Problem<'_, T>, u: usize) {
             );
         }
     });
+}
+
+/// A row whose mask hides every key, from its scores and their maximum, which are
+/// all `-inf`: no weight, so the row answers zeros and a logsumexp of zero, as
+/// upstream's (issue #729). `exp(-inf - -inf)` is NaN. Padding on the left of a
+/// batch makes such rows, and their NaN reaches the whole sequence through the
+/// next layer's keys.
+#[cold]
+#[inline(never)]
+fn no_key(row: &mut [f32], max: &mut f32) {
+    row.fill(0.0);
+    *max = 0.0;
+}
+
+/// What a row's weights are divided by: their sum, which is one at least unless
+/// `no_key` cleared them.
+#[inline(always)]
+fn of_weights(sum: f32) -> f32 {
+    if sum == 0.0 { 1.0 } else { sum }
 }
 
 /// The largest value, or NaN if any is.
@@ -1760,11 +1787,16 @@ fn rows<const FMA: bool, T: Kept>(p: &Problem<'_, T>, row_start: usize, row_end:
 
         // 2. the weights and their sum
         let mut sum = 0f32;
-        for score in scores.iter_mut() {
-            let w = exp_s(*score - max);
-            *score = w;
-            sum += w;
+        if max == f32::NEG_INFINITY {
+            no_key(&mut scores, &mut max);
+        } else {
+            for score in scores.iter_mut() {
+                let w = exp_s(*score - max);
+                *score = w;
+                sum += w;
+            }
         }
+        let sum = of_weights(sum);
 
         // 3. the weighted sum of the value rows, and the logsumexp
         // SAFETY: row `r` of `out` (`d` floats at `r * d`) and element `r` of

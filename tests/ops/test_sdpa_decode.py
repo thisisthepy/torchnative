@@ -25,7 +25,7 @@ operands in place and fuses the row, and this file pins:
     `CANDLE_NUM_THREADS` and `TORCHNATIVE_SDPA_DECODE_THREAD_MADDS`);
   * *the off switch*: `TORCHNATIVE_SDPA_DECODE=0` routes nothing and the
     general path's answer is within the same bound of the kernel's;
-  * *a fully masked row* answers NaN, as the general path does.
+  * *a fully masked row* answers zeros, as upstream does (issue #729).
 
 The kernel is routed on every build, Accelerate and MKL included, and takes
 any number of query rows (#466): it is the path whose rows do not depend on
@@ -126,6 +126,10 @@ def _reference(qf, kf, vf, shape, mask=None, mshape=None, scale=None):
                 if finite:
                     smax = max(smax, max(abs(x) for x in finite))
                 m = max(scores)
+                if m == float("-inf"):  # no key for this row
+                    out.extend([0.0] * d)
+                    lse.append(0.0)
+                    continue
                 w = [math.exp(x - m) for x in scores]
                 total = sum(w)
                 row = [0.0] * d
@@ -396,7 +400,7 @@ def test_every_claimed_shape_agrees_with_float64_within_the_bound():
     print(f"    sdpa_decode: {n} cases, worst error / bound = {worst:.3f}")
 
 
-def test_a_fully_masked_row_answers_nan_as_the_general_path_does():
+def test_a_fully_masked_row_answers_zeros_as_upstream_does():
     c = _case((2, 2, 2, 2, 6, 8), mask_kind="row_masked")
     out_t, lse_t = _run_case(c)
     out, lse = _flat(out_t), _flat(lse_t)
@@ -407,8 +411,8 @@ def test_a_fully_masked_row_answers_nan_as_the_general_path_does():
                 r = (bi * h + hi) * l + i
                 row = out[r * d:(r + 1) * d]
                 if i == 0:
-                    assert all(math.isnan(x) for x in row), (bi, hi, i, row)
-                    assert math.isnan(lse[r]), (bi, hi, i, lse[r])
+                    assert row == [0.0] * d, (bi, hi, i, row)
+                    assert lse[r] == 0.0, (bi, hi, i, lse[r])
                 else:
                     assert all(math.isfinite(x) for x in row), (bi, hi, i, row)
                     assert math.isfinite(lse[r]), (bi, hi, i, lse[r])
@@ -769,7 +773,7 @@ def test_a_long_prompt_goes_over_its_keys_in_blocks_and_each_row_equals_its_one_
 def test_only_a_long_prompt_of_one_sequence_on_apple_is_not_its_rows_bit_for_bit():
     """95 rows, and two sequences of 96, equal their one-row calls; 96 rows of one sequence are BLAS's products on
     Apple, within the float32 bound of `_bound` against float64 as every other shape, and the rows' bits elsewhere.
-    A row that masks every key answers NaN there too, and the rows beside it do not."""
+    A row that masks every key answers zeros there too, and the rows beside it do not."""
     apple = sys.platform in ("darwin", "ios")
     calls = lambda: _counters()["blas_calls"]
     before = calls()
@@ -785,7 +789,8 @@ def test_only_a_long_prompt_of_one_sequence_on_apple_is_not_its_rows_bit_for_bit
     out = _flat(_run_case(_case((1, 2, 1, 96, 99, 16), seed=77, mask_kind="row_masked"))[0])
     for head in range(2):
         rows = out[head * 96 * 16:(head + 1) * 96 * 16]
-        assert all(math.isnan(x) for x in rows[:16]) and not any(math.isnan(x) for x in rows[16:])
+        assert rows[:16] == [0.0] * 16 and all(any(rows[i:i + 16]) for i in range(16, len(rows), 16)), rows[:32]
+        assert all(map(math.isfinite, rows))
 
 
 def test_one_vector_exp_serves_rows_and_tiles_and_a_masked_key_weighs_zero():

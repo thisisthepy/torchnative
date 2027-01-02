@@ -347,6 +347,7 @@ SUITES = {
     "ops/test_index_by_list.py": BOTH,
     "ops/test_indexsel.py": BOTH,
     "ops/test_last7.py": BOTH,
+    "ops/test_masked_rows.py": BOTH,
     "ops/test_metaemb.py": BOTH,
     "ops/test_metafam.py": BOTH,
     "ops/test_metastride.py": BOTH,

@@ -598,6 +598,22 @@ index 3194754..bc0178d 100644
 -instantiate_multi_block_sort_long(int64, int64_t) // clang-format on
 +instantiate_multi_block_sort_long(int64, int64_t)
 +instantiate_multi_block_sort_base(int8, int8_t) // clang-format on
+diff --git a/src/metal_src/scaled_dot_product_attention.metal b/src/metal_src/scaled_dot_product_attention.metal
+index eba0ba09..13c49cb9 100644
+--- a/src/metal_src/scaled_dot_product_attention.metal
++++ b/src/metal_src/scaled_dot_product_attention.metal
+@@ -1886,9 +1886,10 @@ struct ExpSubOp {
+ };
+ 
+ struct DivOp {
++  // torchnative #729: a row whose keys are all masked has no weight, and x is 0.
+   template <typename T>
+   METAL_FUNC static constexpr T apply(T x, T y) {
+-    return x / y;
++    return y == T(0) ? T(0) : x / y;
+   }
+ };
+ 
 diff --git a/src/metal_src/sort.metal b/src/metal_src/sort.metal
 index d71ab82..78a195f 100644
 --- a/src/metal_src/sort.metal
