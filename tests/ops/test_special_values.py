@@ -77,6 +77,9 @@ def hooked():
     x = torch.ones(2, requires_grad=True); x.register_hook(lambda g: g * 10); x.backward(torch.ones(2)); return x.grad
 put("leaf with a hook", hooked)
 x = torch.ones(2, requires_grad=True); put("grad of a leaf", lambda: torch.autograd.grad(x, x, torch.ones(2)))
+z = torch.zeros(2)
+for name, mean, std in (("a number", z, -1.0), ("NaN", z, n), ("a tensor", 0.0, z - 1), ("two tensors", z, z - 1), ("a tensor of NaN", z, z / 0)):
+    put("normal, a negative deviation in " + name, lambda: torch.normal(mean, std))
 print("RESULT " + json.dumps(out))
 '''
 
