@@ -293,6 +293,28 @@ def _make_room(cache, length):
             del old
 
 
+def check_room(cache, rows, whole=False):
+    """Refuse `rows` more tokens than a static cache has room for, before anything is written: else
+    `index_copy_` names an index and a dimension. `whole`: `rows` counts the held tokens too."""
+    layer = next((layer for layer in getattr(cache, "layers", ()) if is_static(layer)), None)
+    if layer is None:
+        return
+    room, held = layer.max_cache_len, 0
+    # On another device the count would be waited for, at each token.
+    if not whole and layer.is_initialized and layer.cumulative_length.device.type == "cpu":
+        held = int(layer.cumulative_length)
+    if held + rows <= room:
+        return
+    most = getattr(cache, "torchnative_most", room)
+    wanted = f"{held + rows} tokens do not fit into this cache" + (f", which holds {held}" if held else "")
+    if most > room:
+        hint = (f"it has room for {room} now and may grow to {most}, but only in `generate` of a model from "
+                "`torchnative.compile.in_background`. Read the prompt with that, or use transformers' `StaticCache`")
+    else:
+        hint = f"it has room for {room}. Make it larger: `max_cache_len` of at least {held + rows}, and the tokens of the answer"
+    raise ValueError(f"{wanted}: {hint}.")
+
+
 def _note_sizes(seen, layers):
     """What an engine calls while it is `watching`: write into `seen` the sizes of a call's
     tensors, as Dynamo would, and into `layers` what the keys and values of a cache are.
@@ -369,6 +391,7 @@ def _with_room(prepare, background=None, borrows=False):
             mask = kwargs.get("attention_mask")
             length = mask.shape[-1] if getattr(mask, "ndim", 0) == 2 else 0
             _make_room(cache, max(input_ids.shape[-1], length))
+            check_room(cache, input_ids.shape[-1], whole=True)
             if background is not None:
                 layers = background.layers_for(cache) if input_ids.shape[0] == 1 else None
                 compiled = bool(layers) and background.serves(cache)

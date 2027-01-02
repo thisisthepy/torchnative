@@ -226,14 +226,15 @@ def test_a_drafters_table_stays_in_its_file():
         save_file(weights, os.path.join(folder, "model.safetensors"), metadata={"format": "pt"})
         load = lambda dtype: type(drafter).from_pretrained(folder, dtype=dtype).eval()
         wide, lean, trained = load(torch.float32), load(torch.bfloat16), load(torch.bfloat16)
-        path, offset, _, (rows, width) = compiled_drafter._table_of(folder)
+        # `table_in_file` names the file without symbolic links, and macOS's temporary folder lies behind one.
+        path, offset, _, (rows, width) = compiled_drafter._table_of(os.path.realpath(folder))
         read = []
         with mock.patch.object(compiled_drafter, "_read_once", lambda *a: read.append(a)):
             assert table_in_file(lean, torch.float32)
             for thread in threading.enumerate():
                 if thread.name == "torchnative-table":
                     thread.join()
-        assert read == [(path, offset, 2 * rows * width)], "the table is read once, and nothing else of the file"
+        assert read == [(path, offset, 2 * rows * width)], f"the table is read once, and nothing else of the file: {read}"
         compiled_drafter._read_once(path, offset, 1 << 40)  # ends with the file
         compiled_drafter._read_once(path + ".gone", offset, 1)
         assert not any(p.shape == wide.lm_head.weight.shape for p in lean.parameters())
