@@ -1,6 +1,6 @@
 # A native program from a model (#710)
 
-Agent design note, 2027-01-02, for the request and first slice in issue #710. Every **proposal** is **not decided**. Nothing was built, run or measured. Paths are under `torchnative/`; PMP paths are read only.
+Agent design note, 2027-01-02, for the request and first slice in issue #710. Every **proposal** is **not decided**. Nothing was built or run; only the operations of two kept files were counted. Paths are under `torchnative/`; PMP paths are read only.
 
 ## 1. What a kept graph file holds today
 
@@ -18,11 +18,11 @@ Agent design note, 2027-01-02, for the request and first slice in issue #710. Ev
 - **Reusable:** the arithmetic is candle code (`quant.rs:480`), the entry points are not.
 - **Values a recorded step holds** (`capture.rs:388-410`, `kept.py:189-210`): (1) tensor references: input, weight, earlier result, with shape, dtype, device; (2) literals: int, float (inf, nan), bool, None, str, dtype, device, layout, memory format; (3) lists and tuples of these; (4) integers that follow the length as `a*n+b`; (5) weight names, dense or quantised blocks; (6) the in-place flag, and cache tensors written in place (`index_copy_`, `add_` on the position; `capture.rs:2301-2320, 2437-2455`). Overload strings, condition text and class names leave the plan.
 - **What a plan without Python takes.** A closed table of typed ops with kernels that need no dispatcher, refusal of any other op at write time, views and aliasing stated, and `argmax` (the graph returns logits; `generate` picks outside).
-- **Kernels for Qwen3-0.6B.** No kept file exists on this Mac. The only count is `docs/graph/STEPFUSION.md:23-33`: SmolLM2-135M (30 layers) issues 962 nodes a step, 211 of them products. Qwen3-0.6B has 28 layers, so 197 products, plus head norms (`capture.rs:2468`). **Estimate, unverified:** 900 to 1,100 nodes a step, 15 to 25 distinct kernels (quantised product and embedding, RMSNorm, rotary, SiLU times up, grouped attention, cache append, views, add, mul, mask ops, `capture.rs:2592-2614`). q8_0 and q4_0 are the same graph with the same count: one op name (`quant.rs:469`), the format sits in the weight (`quant.rs:51-55`). They differ in the inner dot. Step 1 writes the real counts.
+- **Operations of Qwen3-0.6B, counted** in a kept file that Gemstone made with 0.1.0b13 on 2026-12-27 (three graphs, the prompt's and the token's): **1,978 nodes** a step of **27 to 29 kinds**. 367 `mul`, 196 quantised products, 169 `slice`, 140 `add`, 113 each of `pow`, `mean`, `add.Scalar` and `rsqrt` (RMSNorm, written out), 112 `transpose`, 84 `view`, 56 to 57 each of `unsqueeze`, `cat`, `neg`, `index_copy_`, `reshape` and `contiguous`, 28 each of attention, `silu`, `arange` and `add_`, and one or two each of `embedding`, `matmul`, `cos`, `sin`, `t`, `_to_copy` and `mul.Scalar`; the token's graph has `where` and `scalar_tensor` too (28 each). Replay fuses many of them, so fewer are issued. The format (q8_0, q4_0) is a matter of the weight, not of the graph (`quant.rs:51-55, 469`). Gemma 4 E4B for comparison: 3,781 to 3,788 nodes of 34 kinds. So the closed table for the first slice has about 30 entries, most of them views and element by element.
 
 ## 3. What AOT lacks to call a native library
 
-PMP `python-multiplatform-ksp/src/main/python/typedpython/aot/`, `docs/design/typedpython-aot.md` (N-17; there is no `docs/SPEC.md` in PMP's `release` branch).
+PMP `python-multiplatform-ksp/src/main/python/typedpython/aot/`, `docs/design/typedpython-aot.md`, SPEC N-17.
 - **Link.** One C file, host compiler, `-lm` only (`cc.py:78-83`; library `cc.py:100-106`). No input for extra objects, static libraries or target. No Android or iOS step exists; packaging is open (`typedpython-aot.md:1254-1259`).
 - **Arrays.** `list[int]` and `list[float]` cross as counted handles, copied (`typedpython-aot.md:1116-1144`); `bytes` is refused at the boundary (`:602`). No pointer or view.
 - **Typed value.** No declaration of a type the program does not compile; anything else is a compile error (`:616-631`). Needed: an `extern` declaration of a model type with `run(tokens) -> tokens`.
@@ -79,13 +79,14 @@ The on-device expert's loop: `answer(step, prompt, rules, out) -> Result<End>`, 
 
 ## 10. Steps and questions
 
-1. **Plan writer and reader.** Python writes a plan for Qwen3-0.6B q8_0 and q4_0; a Rust reader lists nodes. Done when node counts equal the kept trace's, an op outside the table refuses by name, and the real kernel counts replace section 2's estimate.
+1. **Plan writer and reader.** Python writes a plan for Qwen3-0.6B q8_0 and q4_0; a Rust reader lists nodes. Done when the plan has the nodes of the kept trace (section 2) and an op outside the table is refused by name.
 2. **The issue's slice.** Kernels without pyo3; a Rust program with the loop. Done when on macOS arm64 CPU it gives the same greedy tokens as `generate()` for three prompts, and links no Python.
 3. **q4_0, lengths, refusals** of section 6, same check.
 4. **AOT link.** Link inputs, `extern` type, handle of ids. Done when an `aot-build` program gives the step-2 tokens.
 5. **Measurements** (section 8). 6. Tokenizer. 7. Android, iOS, Windows: link and weights placement.
 
-**Questions for the owner.**
-1. Is step 2, a Rust program before AOT, acceptable as the first slice, or must slice 1 already be a TypedPython program?
-2. Weights beside the program (proposal) or inside one executable, as "compile the weights too" may mean?
-3. INTENT §7 says torchnative is not an export pipeline as the user-facing model. Do you replace that line with this feature?
+Step 2 comes before the AOT link because it shows that the kernels run without Python; the issue's slice is complete with step 4.
+
+INTENT section 7 says that torchnative is not an export pipeline as its user-facing model. This does not change that: the user writes a TypedPython program, and the plan is a part of its build. It gets a sentence there when this is agreed.
+
+**Question for the owner.** The weights beside the program as one mapped file (proposal), or inside the executable? "모델 가중치 자체도 같이 컴파일" may mean inside. On the desktop both are possible (up to 2 GB on Windows); on phones the stores' limits ask for a file beside it.
