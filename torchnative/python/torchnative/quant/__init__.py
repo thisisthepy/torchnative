@@ -107,25 +107,55 @@ def FORMATS():
 # that dynamo treats as a constant, and the op looks the layer up when it runs.
 # What runs is `_C._quantized_linear`, which a capture records as one node, so
 # the replay back end replays the quantised product itself.
-_LAYERS = weakref.WeakValueDictionary()
+_LAYERS = {}  # handle -> the layers that hold this weight, weakly, the oldest first
 _HANDLES = itertools.count(1)
+
+
+def _take_handle(layer):
+    layer._handle = next(_HANDLES)
+    _LAYERS[layer._handle] = weakref.WeakKeyDictionary({layer: None})
+
+
+def _layer(handle):
+    for layer in tuple(_LAYERS[handle]):
+        return layer
+    raise KeyError(handle)
+
+
+def _copy_by_handle(layer, state):
+    """`__setstate__` of a layer that a compiled forward finds by its handle. A copy on the same tensors, as
+    `compile.in_background` makes, shares the handle, for which graphs may be kept, and answers for it once the original is gone
+    (#741). Any other copy, and a layer that was pickled, takes a handle of its own: this one may be another layer's here.
+    A function and not a base class, which would keep `module.__class__ =` from turning a layer into one."""
+    torch.nn.Module.__setstate__(layer, state)
+    if "_handle" not in vars(layer):
+        return
+    held = lambda x: [vars(x).get("qweight"), *x._parameters.values(), *x._buffers.values()]
+    holders = _LAYERS.get(layer._handle, {})
+    for first in tuple(holders):
+        mine, its = held(layer), held(first)
+        if any(x is not None for x in mine) and len(mine) == len(its) and all(x is y for x, y in zip(mine, its)):
+            holders[layer] = None
+            return
+        break
+    _take_handle(layer)
 
 
 @torch.library.custom_op("torchnative::quantized_linear", mutates_args=())
 def _quantized_linear_op(x: torch.Tensor, handle: int) -> torch.Tensor:
-    layer = _LAYERS[handle]
+    layer = _layer(handle)
     return torch._C._quantized_linear(x, layer.qweight, layer.bias)
 
 
 @_quantized_linear_op.register_fake
 def _(x, handle):
-    return x.new_empty((*x.shape[:-1], _LAYERS[handle].out_features))
+    return x.new_empty((*x.shape[:-1], _layer(handle).out_features))
 
 
 @torch.library.custom_op("torchnative::quantized_linear_srq", mutates_args=())
 def _quantized_linear_srq_op(x: torch.Tensor, handle: int) -> torch.Tensor:
     """A layer with fixed ranges for its input and its output, as transformers' Gemma has."""
-    layer = _LAYERS[handle]
+    layer = _layer(handle)
     return torch._C._quantized_linear_srq(
         x, layer.qweight, layer.input_activation_scale, layer.weight_scale, layer.output_activation_scale, layer.bias
     )
@@ -133,7 +163,7 @@ def _quantized_linear_srq_op(x: torch.Tensor, handle: int) -> torch.Tensor:
 
 @_quantized_linear_srq_op.register_fake
 def _(x, handle):
-    return x.new_empty((*x.shape[:-1], _LAYERS[handle].out_features))
+    return x.new_empty((*x.shape[:-1], _layer(handle).out_features))
 
 
 class QuantizedLinear(torch.nn.Module):
@@ -164,6 +194,8 @@ class QuantizedLinear(torch.nn.Module):
     error is not attenuated by a dot product.
     """
 
+    __setstate__ = _copy_by_handle
+
     def __init__(self, in_features, out_features, qweight, bias, fmt):
         super().__init__()
         self.in_features = in_features
@@ -175,8 +207,7 @@ class QuantizedLinear(torch.nn.Module):
         # returns a plain `torch.Tensor` and never a `Parameter`.
         self.qweight = qweight
         self.bias = bias
-        self._handle = next(_HANDLES)
-        _LAYERS[self._handle] = self
+        _take_handle(self)
 
     @classmethod
     def from_linear(cls, mod, fmt):
@@ -297,12 +328,12 @@ class QuantizedLinear(torch.nn.Module):
 
 @torch.library.custom_op("torchnative::quantized_embedding", mutates_args=())
 def _quantized_embedding_op(ids: torch.Tensor, handle: int) -> torch.Tensor:
-    return torch._C._quantized_embedding(ids, _LAYERS[handle].qweight)
+    return torch._C._quantized_embedding(ids, _layer(handle).qweight)
 
 
 @_quantized_embedding_op.register_fake
 def _(ids, handle):
-    return ids.new_empty((*ids.shape, _LAYERS[handle].embedding_dim), dtype=torch.float32)
+    return ids.new_empty((*ids.shape, _layer(handle).embedding_dim), dtype=torch.float32)
 
 
 class QuantizedEmbedding(torch.nn.Embedding):
@@ -320,6 +351,8 @@ class QuantizedEmbedding(torch.nn.Embedding):
     `module.to(device)` leaves the blocks on the CPU, where rows are read, and
     the rows go to the device of the ids.
     """
+
+    __setstate__ = _copy_by_handle
 
     _kinds = {}
 
@@ -340,8 +373,7 @@ class QuantizedEmbedding(torch.nn.Embedding):
         module.qweight = None
         module._adopted = False
         module._pending = (fmt, tuple(readers))
-        module._handle = next(_HANDLES)
-        _LAYERS[module._handle] = module
+        _take_handle(module)
         return module
 
     @classmethod

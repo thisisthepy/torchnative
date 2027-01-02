@@ -598,6 +598,51 @@ index 3194754..bc0178d 100644
 -instantiate_multi_block_sort_long(int64, int64_t) // clang-format on
 +instantiate_multi_block_sort_long(int64, int64_t)
 +instantiate_multi_block_sort_base(int8, int8_t) // clang-format on
+diff --git a/src/metal_src/scaled_dot_product_attention.metal b/src/metal_src/scaled_dot_product_attention.metal
+index eba0ba09..13c49cb9 100644
+--- a/src/metal_src/scaled_dot_product_attention.metal
++++ b/src/metal_src/scaled_dot_product_attention.metal
+@@ -357,7 +357,7 @@
+     o[i] = 0;
+   }
+ 
+-  U max_score = -INFINITY;
++  U max_score = metal::numeric_limits<U>::lowest();  // torchnative #729: minus infinity less itself is NaN
+   U sum_exp_score = 0;
+ 
+   // For each key
+@@ -418,7 +418,8 @@
+   for (int i = 0; i < elem_per_thread; i++) {
+     outputs[simd_lid * BD + simd_gid] = o[i];
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+-    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) / sum_exp_score;
++    // torchnative #729: no weight at all where every key is masked, and the sum is 0.
++    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) / (sum_exp_score == 0 ? U(1) : sum_exp_score);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+   }
+ 
+@@ -613,7 +614,8 @@
+   for (int i = 0; i < elem_per_thread; i++) {
+     outputs[simd_lid * BD + simd_gid] = o[i];
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+-    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) / sum_exp_score;
++    // torchnative #729: no weight at all where every key is masked, and the sum is 0.
++    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) / (sum_exp_score == 0 ? U(1) : sum_exp_score);
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+   }
+ 
+@@ -1886,9 +1888,10 @@
+ };
+ 
+ struct DivOp {
++  // torchnative #729: a row whose keys are all masked has no weight, and x is 0.
+   template <typename T>
+   METAL_FUNC static constexpr T apply(T x, T y) {
+-    return x / y;
++    return y == T(0) ? T(0) : x / y;
+   }
+ };
+ 
 diff --git a/src/metal_src/sort.metal b/src/metal_src/sort.metal
 index d71ab82..78a195f 100644
 --- a/src/metal_src/sort.metal

@@ -3884,6 +3884,16 @@ class _Overloads:
                 key = _GENERATOR_KEY_ALIAS.get(key, key)
             return key, result
 
+        # `torch.gather(input=x, dim=1, index=i)`, `x.any(axis=1, keepdims=True)`: upstream's functions
+        # call the schema's `self` `input`, and its parser takes NumPy's names for two others.
+        other = {"axis": "dim", "keepdims": "keepdim"}
+        if not self.self_bound:
+            other["input"] = "self"
+        if any(k in other and other[k] not in kwargs for k in kwargs):
+            try:
+                return self.resolve(args, {other.get(k, k): v for k, v in kwargs.items()})
+            except TypeError:
+                pass  # the message below names the call as it was written
         owner = "Tensor." if self.self_bound else "torch."
         shown = args[1:] if self.self_bound else args
         raise TypeError(
@@ -7082,6 +7092,38 @@ def _install_tensor_conversions(module, tensorbase, dispatch) -> None:
     tile.__qualname__ = "TensorBase.tile"
     setattr(tensorbase, "tile", tile)
 
+    # `Tensor.take_along_dim`: a composite upstream, `gather` after both sides are
+    # broadcast against each other on every other axis. Beam search takes its
+    # running beams with it.
+    def take_along_dim(self, indices, dim=None):
+        kind = str(indices.dtype)[len("torch."):]
+        if kind != "int64":
+            name = {"int32": "Int", "float32": "Float", "float64": "Double", "float16": "Half", "bool": "Bool"}.get(kind, kind)
+            raise RuntimeError(f"torch.take_along_dim(): dtype of indices should be Long but got {name}")
+        if dim is None:
+            return self.reshape(-1).gather(0, indices.reshape(-1))
+        rank = self.dim()
+        if rank != indices.dim():
+            raise RuntimeError(
+                "torch.take_along_dim(): input and indices should have the same number of dimensions, "
+                f"but got {rank} dimensions for input, and {indices.dim()} dimensions for indices")
+        if not -rank <= dim < rank:
+            raise IndexError(f"Dimension out of range (expected to be in range of [{-rank}, {rank - 1}], but got {dim})")
+        dim %= rank
+        mine, theirs = list(self.shape), list(indices.shape)
+        for axis in reversed(range(rank)):
+            a, b = mine[axis], theirs[axis]
+            if axis == dim or a == b:
+                continue
+            if 1 not in (a, b):
+                raise RuntimeError(
+                    f"The size of tensor a ({a}) must match the size of tensor b ({b}) at non-singleton dimension {axis}")
+            mine[axis] = theirs[axis] = b if a == 1 else a
+        return self.expand(mine).gather(dim, indices.expand(theirs))
+
+    take_along_dim.__qualname__ = "TensorBase.take_along_dim"
+    setattr(tensorbase, "take_along_dim", take_along_dim)
+
     # `Tensor.outer` -- upstream has the member as well as the free function
     # (`hasattr(torch.Tensor, "outer")` is True, measured), and `sam3_video`
     # reaches the free one. Both are installed because a name that exists
@@ -8126,12 +8168,29 @@ def _install_tensor_indexing(module, tensorbase, dispatch) -> None:
                 )
                 for item in index
             ):
-                raise NotImplementedError(
-                    "not implemented in torch._C shim: TensorBase.__setitem__ mixing "
-                    "a tensor index with integer or slice indices -- upstream applies "
-                    "basic indexing first and then aten.index_put_, and this shim "
-                    "does not reproduce that composition yet"
-                )
+                # `x[1, [2, 3]] = v`: upstream indexes with the integers and
+                # slices first, which is a view, and writes that with the
+                # tensors. An integer takes its axis away; a mask covers as
+                # many axes as it has.
+                if any(isinstance(item, bool) for item in index):
+                    raise NotImplementedError(
+                        "not implemented in torch._C shim: TensorBase.__setitem__ with True or "
+                        "False beside a tensor index"
+                    )
+                basic, rest = [], []
+                for at, item in enumerate(index):
+                    if isinstance(item, tensorbase):
+                        covers = item.dim() if str(item.dtype) in ("torch.bool", "torch.uint8") else 1
+                        basic += [slice(None)] * covers
+                        rest.append(item)
+                    elif _is_sequence_index(item):
+                        basic.append(slice(None))
+                        rest.append(_lift_sequence_index(item, self, at))
+                    else:
+                        basic.append(item)
+                        if not isinstance(item, int):
+                            rest.append(slice(None))
+                self, index = self[tuple(basic)], tuple(rest)
             indices = [
                 _lift_sequence_index(item, self, at)
                 if _is_sequence_index(item)
@@ -9501,9 +9560,16 @@ def _install_engine(module) -> None:
 
             handles.append(wanted.register_hook(_capture))
         try:
-            answer = module._eager_backward(
-                root, seed, None, bool(keep_graph), bool(create_graph)
-            )
+            if (root.requires_grad and root.grad_fn is None
+                    and isinstance(seed, module.TensorBase)):
+                # The root is a leaf: no operation produced it, so there is no
+                # tape, and its gradient is the seed (#732). A copy, for `.grad`
+                # is added to in place.
+                answer = {"tensors": [root], "grads": [seed if create_graph else seed.detach().clone()]}
+            else:
+                answer = module._eager_backward(
+                    root, seed, None, bool(keep_graph), bool(create_graph)
+                )
         finally:
             for handle in handles:
                 handle.remove()
@@ -16735,6 +16801,14 @@ def _install_composites(module, varfns, dispatch) -> None:
     tile.__module__ = "torch._C"
     setattr(varfns, "tile", tile)
 
+    def take_along_dim(input, indices, dim=None, *, out=None):
+        _refuse_out("take_along_dim", out)
+        return input.take_along_dim(indices, dim)
+
+    take_along_dim.__module__ = "torch._C"
+    take_along_dim.__qualname__ = "take_along_dim"
+    setattr(varfns, "take_along_dim", take_along_dim)
+
 
     def nonzero(input, *, out=None, as_tuple=False):
         _refuse_out("nonzero", out)
@@ -16940,6 +17014,12 @@ def _install_composites(module, varfns, dispatch) -> None:
                 "std are both plain numbers)"
             )
 
+        # Upstream's two refusals; NaN is refused by both (#732).
+        if not std_is_tensor:
+            if not std >= 0:
+                raise RuntimeError(f"normal expects std >= 0.0, but found std {std:g}")
+        elif std.device.type != "meta" and not bool((std >= 0).all()):
+            raise RuntimeError("normal expects all elements of std >= 0.0")
         if mean_is_tensor and std_is_tensor:
             shape = _broadcast_shape(list(mean.shape), list(std.shape))
             draw_dtype = mean.dtype

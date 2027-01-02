@@ -107,7 +107,7 @@ Nobody runs the real thing because `torch._C` cannot be built for mobile: PyTorc
 ```sh
 uv add --prerelease allow torchnative transformers
 # or, with pypackpack
-ppp core add "torchnative==0.1.0b14"
+ppp core add "torchnative==0.1.0b15"
 ```
 
 `transformers` is not a dependency of torchnative, and every example below imports it. Add it beside
@@ -136,6 +136,20 @@ for piece in streamer:          # yields as the model decodes
 On an M-series desktop the first token arrives in **34 ms**, then **47 tokens/s**. In `float32`
 the tokens are the ones upstream emits; in `bfloat16` they diverge, because upstream disagrees with
 *itself* under a change of accumulation order.
+
+Make it faster without waiting for a compile:
+
+```python
+from torchnative.compile import in_background
+from torchnative.quant import quantize_
+
+quantize_(model, "q8_0")        # or "q4_0"; leave it out to stay in float32
+model = in_background(model)    # returns at once; a thread of its own compiles
+model.generate(**inputs, max_new_tokens=32)   # answers now, and faster once the graphs are there
+```
+
+The graphs are for `generate` on one sequence, on the CPU and on `mps`. Any other call runs as before. With
+`in_background(model, cache_dir="graphs")` the next start reads the graphs instead of compiling.
 
 Adapt at test time, then put the base weights back:
 
@@ -277,7 +291,7 @@ row, is [`docs/platform/STATUS.md`](docs/platform/STATUS.md).
 |---|:--:|:--:|:--:|:--:|:--:|:--:|---|
 | `cpu` | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ | ✅ | the only device that holds a tensor |
 | `meta` | ✅ | ✅ | ⚠️ | ⚠️ | ⚠️ | 🔲 | shape and dtype, no storage |
-| `mps` | ✅ | n/a | 🔲 | n/a | n/a | n/a | candle's Metal backend, on. An op whose kernel would compute on the **CPU under an `mps` label** is refused at the door, naming the op, **87** of them (this cell said 54), listed at runtime by `_C._shim_mps_host_readback_ops()`. A transformer forwards here ([`MPSATTN.md`](docs/devices/MPSATTN.md)) |
+| `mps` | ✅ | n/a | 🔲 | n/a | n/a | n/a | candle's Metal backend, on. An op whose kernel would compute on the **CPU under an `mps` label** is refused at the door, naming the op, **66** of them (this cell said 54), listed at runtime by `_C._shim_mps_host_readback_ops()`. A transformer forwards here ([`MPSATTN.md`](docs/devices/MPSATTN.md)) |
 | `vulkan` | ✅ | ❌ | n/a | 🔲 | 🔲 | n/a | thirty-one ops through real `VkBuffer`s; a pretrained BERT forwards and agrees with upstream ([`VULKAN7.md`](docs/devices/VULKAN7.md)) |
 | NNAPI · CoreML | ✅ *CoreML* | ✅ *NNAPI* | 🔲 | n/a | n/a | n/a | both execute; CoreML reaches the Neural Engine, NNAPI has met only a CPU driver |
 | `cuda` | n/a | n/a | n/a | ⚠️ | ⚠️ | n/a | wired, never compiled or run ([`CUDA.md`](docs/devices/CUDA.md)) |
@@ -315,7 +329,7 @@ roadmap and the API it is heading for are in
 ```sh
 uv add --prerelease allow torchnative transformers
 # or, with pypackpack
-ppp core add "torchnative==0.1.0b14"
+ppp core add "torchnative==0.1.0b15"
 ```
 
 `transformers` is listed because the examples use it; torchnative does not depend on it. The macOS

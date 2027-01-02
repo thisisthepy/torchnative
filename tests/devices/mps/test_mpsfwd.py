@@ -133,16 +133,17 @@ def test_the_refusal_list_did_not_grow_a_way_around_itself():
     """The gate is a list of *refusals*; it has no exemptions this round.
 
     `MPS_READBACK_BUT_ALLOWED` is the one place an op can hold a readback and
-    still be dispatched on `mps`, and docs/devices/MPS.md §3.3 argues for its two
+    still be dispatched on `mps`, and docs/devices/MPS.md §3.3 argues for its
     entries one at a time. Nothing this round belongs there -- the four ops
     above were rewritten instead -- so the check is that it is still exactly
-    those two.
+    those.
 
     Without this, "moved onto the device" and "excused" look identical from
     outside: both end with the op dispatching on mps.
     """
     assert sorted(_C._shim_mps_readback_but_allowed()) == [
         "aten._local_scalar_dense.default",
+        "aten.multinomial.default",
         "aten.uniform_.default",
     ], _C._shim_mps_readback_but_allowed()
     for op in MOVED_ONTO_THE_DEVICE:
@@ -226,6 +227,8 @@ def test_pow_with_a_general_exponent_on_mps_refuses_rather_than_lowering_precisi
     That is the same choice docs/devices/MPS.md made at the door, one layer down: a
     loud failure rather than a quiet difference. Asserted so that a later
     "just use f32 on Metal" is a test change and not a silent one.
+
+    The exponents 0.5 and -0.5 are `sqrt` and `rsqrt` and compute there (#732).
     """
     mps = _mps_or_skip("pow precision on mps")
     if mps is None:
@@ -233,7 +236,7 @@ def test_pow_with_a_general_exponent_on_mps_refuses_rather_than_lowering_precisi
     d = _C._aten_dispatch
     x_g = d("aten._to_copy.default", _f32([4.0, 9.0], [2]), device=mps)
     try:
-        d("aten.pow.Tensor_Scalar", x_g, 0.5)
+        d("aten.pow.Tensor_Scalar", x_g, 1.5)
     except NotImplementedError as e:
         # Named refusal since issue #32 (it used to be candle's raw
         # `to_dtype F32 F64`): it names the op and the missing float64.

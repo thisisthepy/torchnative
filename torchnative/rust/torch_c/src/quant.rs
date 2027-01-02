@@ -692,6 +692,27 @@ pub(crate) fn quantized_embedding_call(py: Python<'_>, args: &Bound<'_, pyo3::ty
     quantized_embedding(py, args.get_item(0)?.extract()?, &args.get_item(1)?)
 }
 
+thread_local! {
+    /// Token ids that were just copied to a GPU, and their values: the next `quantized_embedding` on
+    /// this thread reads its rows on the CPU, and would have to ask the GPU for them (issue #724).
+    /// The tensor is held, so that no other can have its storage.
+    static KNOWN_IDS: std::cell::RefCell<Option<(candle_core::Tensor, Vec<i64>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `_known_ids(there, here)`: `there` was just made from `here`, which is on the CPU, and nobody writes to it
+/// before the model is called with it. Good for one call.
+#[pyfunction]
+#[pyo3(name = "_known_ids")]
+fn known_ids(there: PyTensorBase, here: PyTensorBase) -> PyResult<()> {
+    const OP: &str = "torch._C._known_ids";
+    let (there, here) = (there.tensor()?.clone(), here.tensor()?);
+    if here.device().is_cpu() && here.dims() == there.dims() && here.dtype() == candle_core::DType::I64 {
+        let list = here.flatten_all().and_then(|t| t.to_vec1::<i64>()).map_err(|e| candle_err(OP, e))?;
+        KNOWN_IDS.with(|k| k.replace(Some((there, list))));
+    }
+    Ok(())
+}
+
 fn quantized_embedding(py: Python<'_>, ids: PyTensorBase, weight: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     const OP: &str = "torch._C._quantized_embedding";
     let packed = weight.cast::<crate::packed::PackedIntegers>().ok().map(|packed| packed.get());
@@ -710,11 +731,20 @@ fn quantized_embedding(py: Python<'_>, ids: PyTensorBase, weight: &Bound<'_, PyA
         (None, None) => unreachable!("one of them is the weight"),
     };
     let ids = ids.tensor()?;
-    let list = ids
-        .flatten_all()
-        .and_then(|t| t.to_dtype(candle_core::DType::I64))
-        .and_then(|t| t.to_vec1::<i64>())
-        .map_err(|e| candle_err(OP, e))?;
+    let known = KNOWN_IDS.with(|k| k.take()).filter(|(there, _)| {
+        crate::storage::storage_identity(there) == crate::storage::storage_identity(ids)
+            && there.layout().start_offset() == ids.layout().start_offset()
+            && there.dims() == ids.dims()
+            && there.stride() == ids.stride()
+    });
+    let list = match known {
+        Some((_, list)) => list,
+        None => ids
+            .flatten_all()
+            .and_then(|t| t.to_dtype(candle_core::DType::I64))
+            .and_then(|t| t.to_vec1::<i64>())
+            .map_err(|e| candle_err(OP, e))?,
+    };
     if list.iter().any(|&id| id < 0 || id as usize >= rows) {
         return Err(pyo3::exceptions::PyIndexError::new_err("index out of range in self"));
     }
@@ -789,6 +819,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quantized_from_blob, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_linear_py, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_embedding_py, m)?)?;
+    m.add_function(wrap_pyfunction!(known_ids, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_linear_srq_py, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_mapped, m)?)?;
     m.add_function(wrap_pyfunction!(quantized_packed, m)?)?;

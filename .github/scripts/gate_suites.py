@@ -185,6 +185,7 @@ SUITES = {
     "devices/mps/test_mpsquant.py": BOTH,
     "devices/mps/test_mpsflash.py": BOTH,
     "devices/mps/test_mpsgen.py": BOTH,
+    "devices/mps/test_mpsgenerate.py": BOTH,
     "devices/mps/test_mpscb.py": BOTH,
     "devices/mps/test_mpssetitem.py": BOTH,
     "devices/mps/test_mpsextreme.py": BOTH,
@@ -347,6 +348,7 @@ SUITES = {
     "ops/test_index_by_list.py": BOTH,
     "ops/test_indexsel.py": BOTH,
     "ops/test_last7.py": BOTH,
+    "ops/test_masked_rows.py": BOTH,
     "ops/test_metaemb.py": BOTH,
     "ops/test_metafam.py": BOTH,
     "ops/test_metastride.py": BOTH,
@@ -360,6 +362,7 @@ SUITES = {
     # is asserted through counters, the kernel is routed on the gemm-backed
     # Linux build and skips by name on the Accelerate build.
     "ops/test_skinny_gemm.py": BOTH,
+    "ops/test_special_values.py": BOTH,
     "ops/test_sdpa_decode.py": BOTH,
     "ops/test_sortties.py": ALL,
     "ops/test_strided.py": BOTH,
