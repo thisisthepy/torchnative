@@ -11910,7 +11910,7 @@ pub(crate) fn rms_norm_into(x: &[f32], w: &[f32], eps: f64, power: bool, roots: 
     // is not `f32::sqrt` in the last bit.
     if power {
         for (inverse, &v) in inverses.iter_mut().zip(shifted.iter()) {
-            *inverse = (v as f64).powf(-0.5) as f32;
+            *inverse = v.sqrt().recip();  // as `half_power_on_host` takes `x ** -0.5`
         }
     } else {
         Sqrt::f32_vec(shifted, inverses);
@@ -12677,6 +12677,19 @@ impl PowSide {
     }
 }
 
+/// The CPU half of `x ** 0.5` and, `turned`, of `x ** -0.5`.
+fn half_power_on_host(x: &Tensor, turned: bool, storage: candle_core::DType) -> candle_core::Result<Tensor> {
+    let flat = x.flatten_all()?;
+    let out = if storage == candle_core::DType::F64 {
+        let v = flat.to_vec1::<f64>()?.into_iter().map(f64::sqrt);
+        Tensor::from_vec(if turned { v.map(f64::recip).collect::<Vec<_>>() } else { v.collect() }, x.shape(), &Device::Cpu)?
+    } else {
+        let v = flat.to_dtype(candle_core::DType::F32)?.to_vec1::<f32>()?.into_iter().map(f32::sqrt);
+        Tensor::from_vec(if turned { v.map(f32::recip).collect::<Vec<_>>() } else { v.collect() }, x.shape(), &Device::Cpu)?
+    };
+    out.to_dtype(storage)
+}
+
 fn pow_tensor_scalar(
     py: Python<'_>,
     args: &Bound<'_, PyTuple>,
@@ -12725,18 +12738,20 @@ fn pow_tensor_scalar(
             .map_err(|e| candle_err(OP, e))?;
         return finish(py, ones, tag);
     }
-    // 0.5 and -0.5 are `sqrt` and `rsqrt` upstream, bit for bit, in every float
-    // type but float16 on the CPU: -0.0 stays -0.0, -inf is NaN, and the
-    // reciprocal is rounded twice, where the `powf` below was one unit off in
-    // 29 % of random float32 values (#732). They compute on a device too.
-    let half_power = exponent.as_f64().abs() == 0.5 && base.tag() == tag && tag.is_floating_point();
-    if half_power && !(tag == TorchDType::Float16 && base.tensor()?.device().is_cpu()) {
-        let only = PyTuple::new(py, [required(OP, args, kwargs, 0, "self")?])?;
-        return if exponent.as_f64() > 0.0 {
-            unary_float(py, &only, None, "aten.sqrt.default", Unary::Sqrt)
-        } else {
-            rsqrt_default(py, &only, None, "aten.rsqrt.default")
-        };
+    // 0.5 and -0.5 are a square root upstream, in every float type but float16 on the CPU:
+    // -0.0 stays -0.0, -inf is NaN, and the reciprocal is a second rounding (#732). The
+    // root is the nearest number, which `aten.sqrt` is not on Apple's CPUs. They compute
+    // on a device too.
+    if exponent.as_f64().abs() == 0.5 && base.tag() == tag && tag.is_floating_point() {
+        let (x, storage, turned) = (base.tensor()?, PyDtype::new(tag).storage(OP)?, exponent.as_f64() < 0.0);
+        if !x.device().is_cpu() {
+            let root = x.sqrt().and_then(|t| if turned { t.recip() } else { Ok(t) }).map_err(|e| candle_err(OP, e))?;
+            return finish(py, root, tag);
+        }
+        if tag != TorchDType::Float16 {
+            let out = half_power_on_host(x, turned, storage).map_err(|e| candle_err(OP, e))?;
+            return finish(py, out, tag);
+        }
     }
     // `side_from_scalar` narrows a float exponent into `tag` before the `f64`
     // `powf` call, on the theory (its own doc comment) that upstream narrows
