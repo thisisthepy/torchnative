@@ -169,6 +169,7 @@ for t, v in types.items():
         put("or a bool %s" % t, lambda: x | True)
         put("and tensor %s" % t, lambda: x & other); put("xor tensor %s" % t, lambda: x ^ other)
 put("floor of the smallest", lambda: torch.floor_divide(T([-2**63, -7, 7], "int64"), -1)); put("rest of the smallest", lambda: T([-2**63, -7, 7], "int64") % -1); put("floor by 0", lambda: torch.floor_divide(T([1], "int64"), 0))
+for t in types: put("to bool %s" % t, lambda: T(types[t], t).bool())
 put("numpy names", lambda: (torch.any(T(B, "bool"), axis=1), T(B, "bool").all(axis=0, keepdims=True), torch.sum(T(S, "int64"), axis=1)))
 for t in ("int64", "bool"): put("flip %s" % t, lambda: (T(I if t == "int64" else B, t).flip(1), T(B, t).t().flip([0, 1])))
 put("wrap", lambda: T([2**62, 3, 5, 7], "int64").prod()); put("wrap8", lambda: T([100, 3], "int8").prod(dim=0, dtype=torch.int8))
