@@ -21,10 +21,10 @@ thread_local! {
     static LAST: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
-type Made<T> = Result<T, String>;
+pub(crate) type Made<T> = Result<T, String>;
 
 /// Writes what was made to `out`, or keeps the error for `tn_native_last_error`.
-fn give<T>(made: Made<T>, out: *mut T) -> i32 {
+pub(crate) fn give<T>(made: Made<T>, out: *mut T) -> i32 {
     match made {
         // SAFETY: the caller gives a place for the result.
         Ok(value) => unsafe { out.write(value); 0 },
@@ -37,11 +37,49 @@ fn give<T>(made: Made<T>, out: *mut T) -> i32 {
 
 /// # Safety
 /// `data` points to `count` values, or `count` is 0.
-unsafe fn slice<'a, T>(data: *const T, count: i64) -> &'a [T] {
+pub(crate) unsafe fn slice<'a, T>(data: *const T, count: i64) -> &'a [T] {
     match usize::try_from(count) {
         Ok(count) if count > 0 && !data.is_null() => std::slice::from_raw_parts(data, count),
         _ => &[],
     }
+}
+
+extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+    fn free(memory: *mut c_void);
+}
+
+/// Writes a copy of the values and their number; the caller gives it back with `tn_native_free`.
+pub(crate) unsafe fn give_array<T: Copy>(made: Made<Vec<T>>, out: *mut *mut T, count: *mut i64) -> i32 {
+    let made = made.and_then(|values| {
+        if values.is_empty() {
+            return Ok((std::ptr::null_mut(), 0));
+        }
+        let memory = malloc(std::mem::size_of_val(&values[..])).cast::<T>();
+        if memory.is_null() {
+            return Err("there is no memory for the result".to_string());
+        }
+        memory.copy_from_nonoverlapping(values.as_ptr(), values.len());
+        Ok((memory, values.len() as i64))
+    });
+    match made {
+        Ok((memory, length)) => {
+            count.write(length);
+            give(Ok(memory), out)
+        }
+        Err(why) => give(Err(why), out),
+    }
+}
+
+/// # Safety
+/// `memory` is a result of a function here that says so, and is not used after this.
+#[no_mangle]
+pub unsafe extern "C" fn tn_native_free(memory: *mut c_void) {
+    free(memory);
+}
+
+pub(crate) unsafe fn string<'a>(text: *const c_char, length: i64) -> Made<&'a str> {
+    std::str::from_utf8(slice(text.cast(), length)).map_err(|_| "the text is not UTF-8".to_string())
 }
 
 fn begin(room: i64, open: impl FnOnce() -> Made<Model>) -> Made<*mut Conversation> {

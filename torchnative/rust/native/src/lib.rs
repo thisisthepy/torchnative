@@ -26,6 +26,7 @@ mod skinny_gemm;
 
 pub mod c;
 pub mod run;
+pub mod text;
 
 use std::borrow::Cow;
 use std::sync::{Arc, Once};

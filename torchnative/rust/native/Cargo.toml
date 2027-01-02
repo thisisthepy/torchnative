@@ -23,6 +23,8 @@ gemm = "0.19.0"
 rayon = "1.12"
 half = "2.7"
 memmap2 = "0.9"
+# Text and tokens (`src/text.rs`): the crate behind transformers' fast tokenizers, here with regular expressions in Rust, so without C++.
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 # The plan and weights files, read with the standard library only.
 tn_plan = { path = "../plan" }
 

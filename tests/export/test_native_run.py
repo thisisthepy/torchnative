@@ -107,11 +107,14 @@ _HELD = []      # memory that a library may still read
 class _Talk:
     """The functions of `src/c.rs` as a caller without Rust sees them."""
 
-    def __init__(self, files, room, mapped=None):
+    def load(self):
         name = {"darwin": "libtn_native.dylib", "win32": "tn_native.dll"}.get(sys.platform, "libtn_native.so")
         self.library = ctypes.CDLL(str(pathlib.Path(PROGRAM).with_name(name)))
         for function in ("tn_native_length", "tn_native_most"):
             getattr(self.library, function).restype = ctypes.c_int64
+
+    def __init__(self, files, room, mapped=None):
+        self.load()
         self.pointer = ctypes.c_void_p()
         given = [x for path in files for x in (str(path).encode(), ctypes.c_int64(len(str(path).encode())))]
         if mapped is not None:      # the bytes of both, which the caller holds
@@ -180,6 +183,54 @@ def test_the_c_functions():
                 raise AssertionError("it was opened")
             except ValueError as e:
                 assert why in str(e), e
+
+
+@_needs_program
+def test_text_and_tokens():
+    """`tn_native_encode` and `tn_native_add` against the tokenizer's own `encode` and `decode`; a special token only where it is asked for."""
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    words = Tokenizer(models.BPE())
+    words.pre_tokenizer, words.decoder = pre_tokenizers.ByteLevel(add_prefix_space=False), decoders.ByteLevel()
+    words.train_from_iterator(["the cat sat on the mat", "a hat"] * 3, trainers.BpeTrainer(
+        vocab_size=300, special_tokens=["<|end|>"], initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False))
+    library, i64 = _Talk.__new__(_Talk), ctypes.c_int64
+    library.load()
+    native, data = library.library, words.to_str().encode()
+    handle = ctypes.c_void_p()
+    library._check(native.tn_native_words_open(data, i64(len(data)), ctypes.byref(handle)))
+
+    def result(function, *given):
+        out, count = ctypes.c_void_p(), i64(-1)
+        library._check(function(handle, *given, ctypes.byref(out), ctypes.byref(count)))
+        found = ctypes.string_at(out, count.value * (8 if function is native.tn_native_encode else 1)) if count.value else b""
+        native.tn_native_free(out)
+        return found
+
+    def encode(text, special):
+        found = result(native.tn_native_encode, text.encode(), i64(len(text.encode())), ctypes.c_uint8(special))
+        return list(memoryview(found).cast("q")) if found else []
+
+    end = words.token_to_id("<|end|>")
+    for text in ("the cat", "", " a  hat\n", "고양이 🐈 mat", "the<|end|> mat"):
+        assert encode(text, True) == words.encode(text, add_special_tokens=False).ids, text
+        plain = encode(text, False)
+        assert end not in plain
+        native.tn_native_begin(handle)
+        pieces = [result(native.tn_native_add, i64(t)) for t in plain]
+        assert b"".join(pieces).decode() == text and all(p.decode() is not None for p in pieces)      # each piece is whole characters
+    found = i64(-1)
+    library._check(native.tn_native_token(handle, b"<|end|>", i64(7), ctypes.byref(found)))
+    assert found.value == end and result(native.tn_native_add, i64(end)) == b""
+    for call, why in ((lambda: library._check(native.tn_native_token(handle, b"<|no|>", i64(6), ctypes.byref(found))), "no token"),
+                      (lambda: result(native.tn_native_add, i64(-1)), "-1 is no token"), (lambda: result(native.tn_native_add, i64(1 << 40)), "is no token"),
+                      (lambda: result(native.tn_native_encode, b"\xff", i64(1), ctypes.c_uint8(0)), "not UTF-8"),
+                      (lambda: library._check(native.tn_native_words_open(b"{}", i64(2), ctypes.byref(ctypes.c_void_p()))), "no tokenizer.json")):
+        try:
+            call()
+            raise AssertionError(f"no error about {why!r}")
+        except ValueError as e:
+            assert why in str(e), e
+    native.tn_native_words_close(handle)
 
 
 @_needs_program

@@ -3,7 +3,7 @@
     python -m torchnative.compile.program Qwen/Qwen3-0.6B --quantize q8_0 -o out
 
 writes `out/model.tnplan`, the graphs of the model for a conversation on the CPU, and `out/model.tnweights`, its weights, which the
-program maps. `torchnative/rust/native` has the library that reads them, and `answer.py` there is a program that uses it.
+program maps, and `out/model.tokenizer.json` where the model has one. `torchnative/rust/native` has the library that reads them, and `answer.py` there is a program that uses it.
 """
 
 import argparse
@@ -52,14 +52,26 @@ def main(argv=None):
                         "has: the file then runs on every kind, and takes longer to open or to answer where one has such an order")
     args = parser.parse_args(argv)
     import torch
-    from transformers import AutoModelForCausalLM
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from ..quant import TorchnativeConfig
 
     given = {} if args.quantize is None else {"quantization_config": TorchnativeConfig(args.quantize)}
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.float32, **given).eval()
     report = write_program(model, args.output, packed=not args.any_processor)
-    for name in ("model.tnplan", "model.tnweights"):
+    names = ["model.tnplan", "model.tnweights"]
+    try:
+        words = AutoTokenizer.from_pretrained(args.model)
+        backend = words.backend_tokenizer
+    except (AttributeError, OSError, ValueError):
+        words = backend = None
+    # transformers makes a tokenizer without words for a model that has none
+    if backend is not None and len(words) > len(words.added_tokens_decoder):
+        backend.save(str(args.output / "model.tokenizer.json"))
+        names.append("model.tokenizer.json")
+    else:
+        print("The model has no tokenizer.json: the program works with tokens, not with text.")
+    for name in names:
         print(f"{args.output / name}: {(args.output / name).stat().st_size / 1e6:.1f} MB")
     if report["packed"]:
         print("The weights are ordered for the kind of processor that this computer has (--any-processor: for all).")
