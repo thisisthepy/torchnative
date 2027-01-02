@@ -11583,8 +11583,10 @@ def _sdpa_block_cases(torch_module, c_module, torch_call) -> list[Case]:
             )
 
     # A row whose mask hides every key (issue #729): zeros and a logsumexp of
-    # zero, one row against the keys, a few, and a prompt's many, on each path.
-    for dtype_name in _SDPA_DTYPES:
+    # zero, one row against the keys, a few, and a prompt's many, on each path. The
+    # reduced types are in tests/ops/test_masked_rows.py: their logsumexp differs
+    # from upstream's by 2e-5 in the rows that do see keys.
+    for dtype_name in ("float32", "float64"):
         for q_len, kv_len in [(1, 9), (3, 9), (100, 110)]:
             mask_flat = [0.0] * (q_len * kv_len)
             mask_flat[:kv_len] = [float("-inf")] * kv_len
