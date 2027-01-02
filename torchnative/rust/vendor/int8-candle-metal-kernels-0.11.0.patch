@@ -602,6 +602,15 @@ diff --git a/src/metal_src/scaled_dot_product_attention.metal b/src/metal_src/sc
 index eba0ba09..13c49cb9 100644
 --- a/src/metal_src/scaled_dot_product_attention.metal
 +++ b/src/metal_src/scaled_dot_product_attention.metal
+@@ -357,7 +357,7 @@
+     o[i] = 0;
+   }
+ 
+-  U max_score = -INFINITY;
++  U max_score = metal::numeric_limits<U>::lowest();  // torchnative #729: minus infinity less itself is NaN
+   U sum_exp_score = 0;
+ 
+   // For each key
 @@ -418,7 +418,8 @@
    for (int i = 0; i < elem_per_thread; i++) {
      outputs[simd_lid * BD + simd_gid] = o[i];
