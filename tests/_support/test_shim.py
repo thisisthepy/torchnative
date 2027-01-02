@@ -26903,6 +26903,7 @@ _MPS_READBACK_EXEMPT = {
     "argsort_on_host": _HOST_HALF % "argsort_core",
     "bitwise_scalar_on_host": _HOST_HALF % "bitwise_scalar",
     "floor_divide_scalar_on_host": _HOST_HALF % "floor_divide_scalar",
+    "remainder_scalar_on_host": _HOST_HALF % "remainder_scalar",
     "extremum_other_on_host": _HOST_HALF % "extremum_other",
     "log_softmax_on_host": _HOST_HALF % "log_softmax_default",
     "prod_on_host": _HOST_HALF % "prod",

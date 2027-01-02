@@ -7308,7 +7308,7 @@ fn aten_dispatch_inner(
         "aten.randint.low" => randint(py, args, kwargs, true),
         "aten.randperm.default" => randperm(py, args, kwargs),
         "aten.remainder.Scalar" => {
-            remainder_op(py, args, kwargs, "aten.remainder.Scalar", true)
+            remainder_scalar(py, args, kwargs, "aten.remainder.Scalar")
         }
         "aten.remainder.Tensor" => {
             remainder_op(py, args, kwargs, "aten.remainder.Tensor", false)
@@ -19500,6 +19500,39 @@ fn remainder_i64(a: i64, b: i64) -> PyResult<i64> {
     })
 }
 
+/// `aten::remainder.Scalar`: the CPU's path as before, and integers on Metal by a kernel
+/// (#730; beams ask which token of `beam * vocabulary` was chosen).
+fn remainder_scalar(
+    py: Python<'_>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+    op: &str,
+) -> PyResult<Py<PyAny>> {
+    let input = tensor_arg(op, args, kwargs, 0, "self")?;
+    if input.tensor()?.device().is_cpu() {
+        return remainder_scalar_on_host(py, args, kwargs, op);
+    }
+    let other = scalar_arg(op, args, kwargs, 1, "other")?.ok_or_else(|| missing(op, "other"))?;
+    let tag = input.tag();
+    if tag.is_floating_point() || tag == TorchDType::Bool || !other.is_int() {
+        return Err(not_implemented(format!(
+            "{op}: implemented in torch._C shim for an integer tensor and an integer only on this device. \
+             Move the tensor with .cpu() first"
+        )));
+    }
+    let out = divide_on_device(op, input.tensor()?, other.as_i64(), PyDtype::new(tag).storage(op)?, 4)?;
+    finish(py, out, tag)
+}
+
+fn remainder_scalar_on_host(
+    py: Python<'_>,
+    args: &Bound<'_, PyTuple>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+    op: &str,
+) -> PyResult<Py<PyAny>> {
+    remainder_op(py, args, kwargs, op, true)
+}
+
 /// `aten::remainder.Scalar(Tensor self, Scalar other) -> Tensor` and
 /// `aten::remainder.Tensor(Tensor self, Tensor other) -> Tensor`.
 ///
@@ -26288,15 +26321,17 @@ fn floor_divide_scalar(
             input.tensor()?.device().is_metal().then_some("mps").unwrap_or("this device")
         )));
     }
-    if other.as_i64() == 0 {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err("ZeroDivisionError"));
-    }
     let tag = if input.tag() == TorchDType::Bool { TorchDType::Int64 } else { input.tag() };
-    let out = floor_divide_on_device(OP, input.tensor()?, other.as_i64(), PyDtype::new(tag).storage(OP)?)?;
+    let out = divide_on_device(OP, input.tensor()?, other.as_i64(), PyDtype::new(tag).storage(OP)?, 3)?;
     finish(py, out, tag)
 }
 
-fn floor_divide_on_device(op: &str, x: &Tensor, by: i64, storage: candle_core::DType) -> PyResult<Tensor> {
+/// The quotient towards minus infinity (`kind` 3) or its remainder (4), by a number that is first
+/// brought to the tensor's type, as upstream does.
+fn divide_on_device(op: &str, x: &Tensor, by: i64, storage: candle_core::DType, kind: u32) -> PyResult<Tensor> {
+    if by == 0 {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err("ZeroDivisionError"));
+    }
     if !crate::device::is_metal(x.device()) {
         return Err(refuse_metal_only(op, x.device()));
     }
@@ -26306,8 +26341,8 @@ fn floor_divide_on_device(op: &str, x: &Tensor, by: i64, storage: candle_core::D
             return x.to_dtype(storage);
         }
         let flat = x.to_dtype(candle_core::DType::I64)?.contiguous()?.flatten_all()?;
-        let by = host_const(by, &[], x.device())?.broadcast_as(flat.shape())?.contiguous()?;
-        crate::index_metal::bitwise(&flat, &by, 3)?.reshape(x.shape())?.to_dtype(storage)
+        let by = host_const(by, &[storage, candle_core::DType::I64], x.device())?.broadcast_as(flat.shape())?.contiguous()?;
+        crate::index_metal::bitwise(&flat, &by, kind)?.reshape(x.shape())?.to_dtype(storage)
     })()
     .map_err(|e| candle_err(op, e));
     #[cfg(not(target_vendor = "apple"))]
