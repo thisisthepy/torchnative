@@ -21972,6 +21972,12 @@ fn to_copy_default(
             .tensor()?
             .to_device(&device)
             .map_err(|e| candle_err(OP, e))?;
+        // Metal compares no int32.
+        let moved = if moved.dtype() == candle_core::DType::I32 && !moved.device().is_cpu() {
+            moved.to_dtype(candle_core::DType::I64).map_err(|e| candle_err(OP, e))?
+        } else {
+            moved
+        };
         // A float tensor off the CPU is compared in its own dtype too (issue
         // #49): `widen_f64` there is `Metal contiguous to_dtype F32 F64 not
         // implemented`, an empty tensor included, and `x != 0` does not depend
