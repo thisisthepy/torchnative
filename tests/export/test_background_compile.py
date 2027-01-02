@@ -41,13 +41,13 @@ def _model(fmt=None):
     return model
 
 
-def _ask(model, ids, new=8, cache=None, **kw):
+def _ask(model, ids, new=8, cache=None, sampled=False, **kw):
     if cache is None:
         cache = static_cache(model.config, ids.shape[1] + new)
         for layer in cache.layers:  # `in_background` lets it grow, a plain model does not
             layer.max_cache_len = max(layer.max_cache_len, ids.shape[1] + new)
     return model.generate(ids, attention_mask=torch.ones_like(ids), past_key_values=cache, max_new_tokens=new,
-                          do_sample=False, eos_token_id=None, pad_token_id=0, **kw)
+                          do_sample=sampled, eos_token_id=None, pad_token_id=0, **kw)
 
 
 def _state(model):
@@ -111,6 +111,41 @@ def test_only_the_compiling_thread_is_compiling():
     assert seen == {True: {False}, False: {True}}, seen
     assert not torch.compiler.is_compiling()
     background.stop()
+
+
+def test_a_seed_set_during_the_compile_stays(seconds=90):
+    """Dynamo saves torch's random state before each trace and puts it back after it. A trace beside a caller undid the
+    caller's `torch.manual_seed` and the numbers it had drawn (#688)."""
+    def sampled():
+        torch.manual_seed(5)
+        return _ask(model, ids, sampled=True).tolist()
+
+    plain = _model()
+    ids = _prompts()[1]
+    torch.manual_seed(5)
+    first, second = torch.rand(4), torch.rand(4)
+    model = plain
+    want = sampled()
+    model = in_background(plain)
+    background, _ = _state(model)
+    looks, undone, answers, other = 0, 0, 0, 0
+    until = time.monotonic() + seconds
+    try:
+        while not background._done.is_set() and time.monotonic() < until:
+            for _ in range(40):  # a call would make the compile rest: these only draw
+                torch.manual_seed(5)
+                time.sleep(0.003)
+                one = torch.rand(4)
+                time.sleep(0.003)
+                undone += not (torch.equal(one, first) and torch.equal(torch.rand(4), second))
+                looks += 1
+            other += sampled() != want
+            answers += 1
+        assert background.ready, background.error
+    finally:
+        background.stop()
+    assert looks >= 40 and answers, (looks, answers)
+    assert (undone, other) == (0, 0), f"{undone} of {looks} looks, {other} of {answers} answers"
 
 
 def test_a_torch_without_the_private_name_still_compiles():
@@ -306,7 +341,7 @@ def test_the_compile_rests_while_a_call_runs_and_finishes_under_calls_that_never
         rest = background._gate.rest
         background._gate.rest = lambda: (rest(), steps.append(time.monotonic()))
         while len(steps) < 100:
-            time.sleep(0.001)
+            time.sleep(0.003)
         with background.busy():
             time.sleep(0.5)  # what was going on between two rests ends
             seen = len(steps)
@@ -382,7 +417,7 @@ def test_a_resting_compile_does_not_hold_up_a_compile_in_the_foreground():
         while compile_lock.acquire(blocking=False):  # until the thread rests inside a trace
             compile_lock.release()
             assert time.monotonic() < limit and not background._done.is_set()
-            time.sleep(0.001)
+            time.sleep(0.003)
         time.sleep(0.2)
         assert not compile_lock.acquire(blocking=False), "the thread did not rest inside a trace"
         started = time.monotonic()

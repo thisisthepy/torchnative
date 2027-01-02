@@ -157,7 +157,15 @@ fast.generate(ids, past_key_values=static_cache(model.config, 4096), max_new_tok
 - **A seed set with `torch.manual_seed` may be undone while a model compiles.** Dynamo puts
   the global random state back after each trace, for the whole process. A sampled answer in
   that time can therefore differ from the same seed's answer before or after. It is as in
-  upstream; a `torch.Generator` of your own is not affected.
+  upstream; a `torch.Generator` of your own is not affected. Repaired after 0.1.0b13 (#688).
+- **A call with a drafter beside the compile can fail with a `TypeError`** (#699). Who meets it:
+  a program that calls `generate(..., assistant_model=...)` while `in_background` still compiles
+  the same model or drafter in its thread. What it sees: that call raises
+  `TypeError: _only_accepted() missing 1 required positional argument: 'kwargs'` (or the same for
+  another hook), or, the other way round, the compile ends with one line in the log and the model
+  stays uncompiled. It is a race of a few instructions, seen on the free-threaded build. What helps:
+  make the call again, or draft only when `model.torchnative_compile["background"].wait()` has
+  returned. Plain calls are not affected. Repaired after 0.1.0b13.
 - **MoE models do not run on MPS, and there are no expert tiers on a GPU.** A small Mixtral and a small Qwen3-MoE, both with random weights,
   do not generate there: `generate()` stops with `NotImplementedError` at `topk` (#685).
   0.1.0b12 stops at the same place. So `hot_experts` with the hot ones on `mps` does not work

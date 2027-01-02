@@ -195,6 +195,25 @@ def _compiling_for_itself():
     torch.compiler._compile_session_context = of_this_thread
 
 
+@functools.cache
+def _leaving_the_seed():
+    """Let a compiling thread leave torch's random state alone. Dynamo saves it before each trace and puts it back
+    after it, and a `torch.manual_seed` or a draw of a caller in between was undone (#688). This thread's own calls
+    are greedy, so there is nothing to put back.
+
+    Dynamo asks for `torch.random.set_rng_state` by that name each time. `torch.set_rng_state` stays torch's own."""
+    import torch
+
+    put_back = torch.random.set_rng_state
+
+    @functools.wraps(put_back)
+    def set_rng_state(new_state):
+        if threading.get_ident() not in _resting:
+            put_back(new_state)
+
+    torch.random.set_rng_state = set_rng_state
+
+
 # The room a cache starts with; it doubles from there.
 _FIRST_ROOM = 1024
 
@@ -496,6 +515,7 @@ class BackgroundCompile:
         try:
             _rest_between_steps()
             _compiling_for_itself()
+            _leaving_the_seed()
             _resting[me] = self._gate
             self.engine.translator = me
             while self._next():
