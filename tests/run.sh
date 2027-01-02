@@ -519,6 +519,10 @@ elif [ "$(uname -s)" = "Linux" ]; then
 else
     cargo test --release --quiet || exit $?
 fi
+# The reader of the plan file (#710): a crate of its own, without CPython and without dependencies.
+if [ "${TORCHNATIVE_GATE_NO_CRATE_TESTS:-}" != 1 ]; then
+    cargo test --offline --quiet --manifest-path "$repo_root/torchnative/rust/plan/Cargo.toml" || exit $?
+fi
 gate_phase "crate unit tests"
 
 # Every `test_*.py` under `tests/` (function subfolders: ops/, bindings/, devices/...),

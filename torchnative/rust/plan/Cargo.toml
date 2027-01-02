@@ -1,0 +1,18 @@
+[package]
+name = "tn_plan"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The reader of the plan file (`torchnative/python/torchnative/compile/plan.py` writes it, issue #710, step 1):
+# a recorded model graph in a form that needs no Python. Standard library only, no `unsafe`, and no panic on
+# any input. Deliberately not a dependency of `torch_c` and not in a workspace with it.
+[lib]
+name = "tn_plan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tn-plan"
+path = "src/main.rs"
+
+[dependencies]
