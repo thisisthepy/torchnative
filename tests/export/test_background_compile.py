@@ -109,19 +109,20 @@ def test_a_quantised_model_is_compiled_though_the_original_is_gone():
             background.stop()
 
 
-def test_a_copied_quantised_layer_never_finds_another_layers_weight():
-    """A copy with tensors of its own, and a layer from a file, whose number may be another layer's in this process."""
-    import copy
+def test_a_restored_quantised_layer_never_finds_another_layers_weight():
+    """A layer from a file brings a number that may be another layer's in this process. A copy on the same tensors shares it."""
     from torchnative.quant import _layer
 
     model = _model("q4_0")
     first, second = (layer.mlp.up_proj for layer in model.model.layers)
-    own = copy.deepcopy(first)
-    assert own._handle != first._handle and _layer(own._handle) is own and _layer(first._handle) is first
-    state = {**vars(first), "_handle": second._handle}
-    loaded = type(first).__new__(type(first))
-    loaded.__setstate__(state)
+    copies = []
+    for number in (first._handle, second._handle):
+        copies.append(type(first).__new__(type(first)))
+        copies[-1].__setstate__({**vars(first), "_handle": number})
+    twin, loaded = copies
+    assert twin._handle == first._handle and _layer(twin._handle) is first
     assert loaded._handle not in (first._handle, second._handle) and _layer(loaded._handle) is loaded
+    assert _layer(second._handle) is second
 
 
 def test_only_the_compiling_thread_is_compiling():
